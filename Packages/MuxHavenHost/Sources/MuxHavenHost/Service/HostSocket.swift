@@ -303,20 +303,20 @@ public struct HostServicePaths: Sendable {
     }
 
     public static func catalogueDirectory(namespace: String, base: URL) throws -> URL {
+        try validate(namespace: namespace)
         let root = try PrivateRuntimeDirectory.prepare(at: base.appendingPathComponent("MuxHaven"))
         if namespace == "org.muxhaven.local.app" {
             return try PrivateRuntimeDirectory.prepare(at: root.appendingPathComponent("Sessions"))
         }
         let instances = try PrivateRuntimeDirectory.prepare(at: root.appendingPathComponent("Instances"))
-        guard !namespace.isEmpty, namespace.utf8.count <= 150,
-              namespace.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0) }) else {
-            throw StatusIngressError.unsafeDirectory
-        }
         return try PrivateRuntimeDirectory.prepare(at: instances.appendingPathComponent(namespace))
     }
 
     private static func validate(namespace: String) throws {
-        guard !namespace.isEmpty, namespace.utf8.count <= 150,
+        // "." and ".." are path syntax rather than names; accepting them would
+        // resolve a namespace to its parent or the shared root.
+        guard !namespace.isEmpty, namespace != ".", namespace != "..",
+              namespace.utf8.count <= 150,
               namespace.unicodeScalars.allSatisfy({
                   CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0)
               }) else {

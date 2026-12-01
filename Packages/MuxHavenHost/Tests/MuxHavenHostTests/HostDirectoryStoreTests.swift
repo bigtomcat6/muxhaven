@@ -1036,6 +1036,25 @@ struct HostDirectoryStoreTests {
             _ = try HostServicePaths.managedCatalogueDirectory(namespace: "", build: firstKey, base: support)
         }
 
+        // Dot components are path syntax, not namespaces: both must be caller
+        // errors before any location is created.
+        let unusedSockets = fixture.root.appendingPathComponent("invalid-sockets")
+        let unusedSupport = fixture.root.appendingPathComponent("invalid-support")
+        for namespace in [".", ".."] {
+            #expect(throws: StatusIngressError.unsafeDirectory) {
+                _ = try HostServicePaths.managed(namespace: namespace, build: firstKey, base: unusedSockets)
+            }
+            #expect(throws: StatusIngressError.unsafeDirectory) {
+                _ = try HostServicePaths.managedCatalogueDirectory(namespace: namespace, build: firstKey,
+                                                                   base: unusedSupport)
+            }
+            #expect(throws: StatusIngressError.unsafeDirectory) {
+                _ = try HostServicePaths.catalogueDirectory(namespace: namespace, base: unusedSupport)
+            }
+            #expect(!FileManager.default.fileExists(atPath: unusedSockets.path))
+            #expect(!FileManager.default.fileExists(atPath: unusedSupport.path))
+        }
+
         let moved = sockets.appendingPathComponent(first.directory.lastPathComponent + "-original")
         try FileManager.default.moveItem(at: first.directory, to: moved)
         defer { try? FileManager.default.removeItem(at: moved) }
