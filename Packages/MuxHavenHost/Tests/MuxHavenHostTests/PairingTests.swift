@@ -210,7 +210,7 @@ struct PairingTests {
 
     @Test func inboundRejectionDoesNotCancelOutboundPairing() async throws {
         let fixture = try PairingFixture()
-        let inbound = PairingCoordinator(identity: try fixture.keys.store().loadOrCreate(namespace: "pair-inbound"),
+        let inbound = PairingCoordinator(identity: try fixture.keys.identity(namespace: "pair-inbound"),
                                          hostID: UUID(), binding: fixture.binding,
                                          store: try RemoteAccessStore(directory: fixture.keys.root.appendingPathComponent("trust-inbound")))
         let target = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
@@ -235,7 +235,7 @@ struct PairingTests {
         let clock = ManualPairingClock()
         let client = PairingCoordinator(identity: fixture.clientIdentity, hostID: UUID(), binding: fixture.binding,
                                         store: fixture.clientStore, clock: clock)
-        let inbound = PairingCoordinator(identity: try fixture.keys.store().loadOrCreate(namespace: "pair-inbound"),
+        let inbound = PairingCoordinator(identity: try fixture.keys.identity(namespace: "pair-inbound"),
                                          hostID: UUID(), binding: fixture.binding,
                                          store: try RemoteAccessStore(directory: fixture.keys.root.appendingPathComponent("trust-inbound-expiry")))
         let target = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
@@ -313,7 +313,7 @@ struct PairingTests {
 
     @Test func revocationWinsHandshakeRace() async throws {
         let fixture = try PairingFixture()
-        let restored = try fixture.keys.store().loadOrCreate(namespace: "pair-restored")
+        let restored = try fixture.keys.identity(namespace: "pair-restored")
         try fixture.serverStore.commitPairing(attemptID: UUID(), peer: fixture.clientIdentity.deviceID, label: "Client")
         let listener = try await LANTLS.listen(binding: fixture.binding, identity: fixture.serverIdentity, policy: .registeredPeers(fixture.serverStore))
         let client = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: fixture.clientIdentity, expectedPeer: fixture.serverIdentity.deviceID)
@@ -332,7 +332,7 @@ struct PairingTests {
 
     @Test func revokedReadyPeerDoesNotEndInvitation() async throws {
         let fixture = try PairingFixture()
-        let revoked = try fixture.keys.store().loadOrCreate(namespace: "pair-revoked")
+        let revoked = try fixture.keys.identity(namespace: "pair-revoked")
         let trust = TestCurrentTrust([fixture.clientIdentity.deviceID, revoked.deviceID])
         let gate = PairingStartupGate()
         let server = PairingCoordinator(identity: fixture.serverIdentity, hostID: fixture.hostID, binding: fixture.binding,

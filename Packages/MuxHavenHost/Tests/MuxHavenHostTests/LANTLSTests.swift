@@ -158,9 +158,9 @@ struct LANTLSTests {
 
     @Test func currentTrustRecheckDiscardsOnlyRevokedPeer() async throws {
         let fixture = try DeviceIdentityFixture()
-        let server = try fixture.store().loadOrCreate(namespace: "server")
-        let revoked = try fixture.store().loadOrCreate(namespace: "revoked")
-        let trusted = try fixture.store().loadOrCreate(namespace: "trusted")
+        let server = try fixture.identity(namespace: "server")
+        let revoked = try fixture.identity(namespace: "revoked")
+        let trusted = try fixture.identity(namespace: "trusted")
         let trust = TestCurrentTrust([revoked.deviceID, trusted.deviceID])
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: server, policy: .registeredPeers(trust))
         // Both peers handshake while trusted and wait in the ready queue.
