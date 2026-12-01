@@ -45,7 +45,7 @@ public final class TerminalConnection: Sendable {
         events = continuation
         // A client-initiated close cancels the receiving task, which also ends its
         // stream iteration. Only an end before close is an unexpected disconnection.
-        let closing = Atomic(false)
+        let closing = TerminalConnectionClosing()
         let claudePermissions = ClaudePermissionBridge(host: host, terminalID: terminalID)
         self.claudePermissions = claudePermissions
         Task {
@@ -68,7 +68,7 @@ public final class TerminalConnection: Sendable {
                     // The stream ended without an explicit close. Synchronization loss
                     // keeps the stream open and is reported through onAttachment(nil);
                     // reaching here means the transport itself closed.
-                    if !closing.load(ordering: .acquiring) {
+                    if !closing.isClosing {
                         await onStreamClosed()
                     }
                     await onAttachment(nil)
@@ -85,7 +85,7 @@ public final class TerminalConnection: Sendable {
                 case .message(.focus(let focused)):
                     if let attachment { await host.setFocus(attachment.id, focused: focused) }
                 case .close:
-                    closing.store(true, ordering: .releasing)
+                    closing.close()
                     continuation.finish()
                     break delivery
                 }
@@ -126,6 +126,18 @@ public final class TerminalConnection: Sendable {
                                        decision: ClaudePermissionDecision) async {
         await claudePermissions.answer(requestID, decision: decision)
     }
+}
+
+/// A Sendable reference to the close flag shared by the connection's two tasks.
+///
+/// Swift 6.2 rejects capturing the noncopyable `Atomic` in the receiving task
+/// while the delivery task can also write it. A Mutex-backed reference keeps the
+/// flag shared and Sendable without an isolation escape.
+private final class TerminalConnectionClosing: Sendable {
+    private let closed = Mutex(false)
+
+    func close() { closed.withLock { $0 = true } }
+    var isClosing: Bool { closed.withLock { $0 } }
 }
 
 /// Serializes the attachment identity shared by the connection's main delivery
