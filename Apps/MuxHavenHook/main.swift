@@ -274,14 +274,29 @@ private func permission(_ arguments: [String], until admissionDeadline: Continuo
     // ambient-shell fallback. A missing value still leaves the ordinary status.
     guard let expectedHostIdentity = environment[ClaudePermissionIngress.hostIdentityEnvironmentKey],
           !expectedHostIdentity.isEmpty else { return }
-    let request = ClaudePermissionIngress.Request(requestID: UUID(), envelope: envelope)
-    guard let kind = ClaudePermissionIngressClient.decide(
+    // Peer-only question/safe-permission admission requires this exact
+    // launch-scoped credential. Existing GUI permission admission does not.
+    let launchCredential = environment[MuxHavenEnvironment.agentMessagingToken].flatMap {
+        !$0.isEmpty && $0.utf8.count <= 512
+            && $0.rangeOfCharacter(from: .controlCharacters) == nil ? $0 : nil
+    }
+    let request = ClaudePermissionIngress.Request(requestID: UUID(), envelope: envelope,
+                                                  launchCredential: launchCredential)
+    guard let reply = ClaudePermissionIngressClient.reply(
         request, to: ClaudePermissionIngress.socketURL(statusSocketURL: statusSocket),
         expectedHostIdentity: expectedHostIdentity, until: admissionDeadline,
         onAccepted: { watchdog.cancel() })
     else { return }
+    // A typed question answer is a complete PermissionRequest allow with the
+    // validated questions and answers. It is separate from the #111 allow/deny
+    // shape below, which stays byte-for-byte unchanged.
+    if let questionAnswers = reply.questionAnswers {
+        guard reply.kind == .allow, let data = questionAnswers.hookOutput else { return }
+        try? FileHandle.standardOutput.write(contentsOf: data)
+        return
+    }
     let behavior: String
-    switch kind {
+    switch reply.kind {
     case .allow: behavior = "allow"
     case .deny: behavior = "deny"
     case .accepted, .unavailable, .stop: return
@@ -325,16 +340,32 @@ private func renderAgentSessions(_ sessions: [AgentMessagingSession], json: Bool
         try? FileHandle.standardOutput.write(contentsOf: data + Data([0x0A]))
         return 0
     }
-    var text = "NAME\tID\tHARNESS\tSTATUS\tRECEIVE\tDIRECTORY\tBRANCH\n"
+    var text = "NAME\tID\tHARNESS\tSTATUS\tRECEIVE\tPENDING\tDIRECTORY\tBRANCH\n"
     if sessions.isEmpty { text += "No other live MuxHaven terminals.\n" }
     for session in sessions {
         let branch = session.branch ?? "-"
         let receive = session.canReceive ? "receive" : "no receive"
         text += "\(session.name)\t\(session.shortID)\t\(session.harness.rawValue)\t"
-        text += "\(session.status.rawValue)\t\(receive)\t\(session.directory)\t\(branch)\n"
+        text += "\(session.status.rawValue)\t\(receive)\t\(agentPendingLabel(session.pending))\t"
+        text += "\(session.directory)\t\(branch)\n"
     }
     try? FileHandle.standardOutput.write(contentsOf: Data(text.utf8))
     return 0
+}
+
+/// Fixed human labels only. Untrusted question text stays in `--json`; a
+/// permission request never renders provider input or an ID it does not have.
+private func agentPendingLabel(_ pending: AgentMessagingPending?) -> String {
+    guard let pending else { return "-" }
+    switch pending.kind {
+    case .question:
+        return "question " + (pending.requestID ?? "-")
+    case .permission:
+        guard !pending.humanOnly, let requestID = pending.requestID else {
+            return "permission human-only"
+        }
+        return "permission " + requestID
+    }
 }
 
 private func renderAgentClientError(_ error: AgentMessagingClientError) -> Int32 {
@@ -377,11 +408,40 @@ private func renderAgentResponse(_ response: AgentMessagingResponse, json: Bool)
     return 1
 }
 
-/// `agents list [--json]` / `agents send <short ID or name> <message|->`.
+private func boundedAgentAnswer(_ payload: String,
+                                until deadline: ContinuousClock.Instant) -> AgentMessagingQuestionAnswers? {
+    let data: Data
+    if payload == "-" {
+        guard let input = boundedStdin(until: deadline) else {
+            writeAgentError("The stdin answer was not valid UTF-8, timed out, or exceeded the bound.")
+            return nil
+        }
+        data = input
+    } else {
+        data = Data(payload.utf8)
+    }
+    guard data.count <= AgentMessagingProtocol.maximumAnswerJSONBytes else {
+        writeAgentError("The answer exceeds the \(AgentMessagingProtocol.maximumAnswerJSONBytes)-byte JSON limit.")
+        return nil
+    }
+    guard let answers = try? JSONDecoder().decode(AgentMessagingQuestionAnswers.self, from: data) else {
+        writeAgentError("The answer must be a bounded JSON object mapping zero-based question indexes to a string or an array of strings.")
+        return nil
+    }
+    return answers
+}
+
+/// `agents list [--json]` / `agents send <short ID or name> <message|->` /
+/// `agents answer <short ID or name> <request ID> <json|->|--allow-once|--deny`.
 /// One request per invocation; transport failures after the request are never
 /// retried because the Host may already have delivered it.
 private func agents(_ arguments: [String]) -> Int32 {
-    let usage = "usage: muxhaven-hook agents list [--json] | muxhaven-hook agents send <short ID or name> <message|->"
+    let usage = """
+    usage: muxhaven-hook agents list [--json] | \
+    muxhaven-hook agents send <short ID or name> <message|-> | \
+    muxhaven-hook agents answer <short ID or name> <request ID> <json object|-> | \
+    muxhaven-hook agents answer <short ID or name> <request ID> --allow-once|--deny
+    """
     let environment = ProcessInfo.processInfo.environment
     guard let socketPath = environment[MuxHavenEnvironment.agentMessagingSocket],
           socketPath.hasPrefix("/"), !socketPath.utf8.contains(0),
@@ -424,13 +484,38 @@ private func agents(_ arguments: [String]) -> Int32 {
         }
         operation = .send(target: arguments[1], message: message)
         json = false
+    case "answer":
+        guard arguments.count == 4 else {
+            writeAgentError(usage)
+            return 1
+        }
+        let answer: AgentMessagingAnswer
+        switch arguments[3] {
+        case "--allow-once":
+            answer = .allowOnce
+        case "--deny":
+            answer = .deny
+        default:
+            // No other flag exists. In particular, a saved-policy or
+            // allow-always spelling is rejected before a request exists.
+            guard !arguments[3].hasPrefix("--") else {
+                writeAgentError(usage)
+                return 1
+            }
+            guard let answers = boundedAgentAnswer(arguments[3], until: deadline) else {
+                return 1
+            }
+            answer = .question(answers)
+        }
+        operation = .answer(target: arguments[1], requestID: arguments[2], answer: answer)
+        json = false
     default:
         writeAgentError(usage)
         return 1
     }
     let request = AgentMessagingRequest(identity: identity, operation: operation)
     guard request.isWellFormed else {
-        writeAgentError("The agent messaging request is invalid: target or message exceeds the bound.")
+        writeAgentError("The agent messaging request is invalid or exceeds the bound.")
         return 1
     }
     let remaining = ContinuousClock.now.duration(to: deadline)

@@ -634,6 +634,160 @@ enum OpenCodeV2Decoding {
         return try pendingForm(form)
     }
 
+    /// Peer-only question decoding. This is deliberately separate from the
+    /// native `pendingForm`/`supportedField` path: a real OpenCode question
+    /// always sets `custom: true`, which the native UI keeps on its explicit TUI
+    /// fallback. The peer path retains the question header, text, options and
+    /// custom-answer capability without changing native presentation.
+    static func peerForms(_ data: Data, session: HarnessSessionID)
+        throws -> [OpenCodeAgentMessageQuestionForm] {
+        let elements = try peerElements(data)
+        var forms: [OpenCodeAgentMessageQuestionForm] = []
+        for element in elements {
+            let wire = try JSONDecoder().decode(WireFormInfo.self, from: element)
+            if let form = try peerForm(wire, session: session) {
+                forms.append(form)
+            }
+        }
+        return forms
+    }
+
+    /// Peer-only permission decoding. Only the exact safe literals are
+    /// answerable; every other pending permission becomes a content-free
+    /// human-only candidate. Provider resources, messages, save scopes, source
+    /// identities and metadata never enter the peer projection.
+    static func peerPermissions(_ data: Data, session: HarnessSessionID)
+        throws -> [OpenCodeAgentMessagePermissionCandidate] {
+        let elements = try peerElements(data)
+        return try elements.map { element in
+            let request = try JSONDecoder().decode(WirePermissionRequest.self, from: element)
+            let requestSession = try checkedSessionID(request.sessionID)
+            guard requestSession == session.rawValue else {
+                throw OpenCodeV2DecodingError.malformedResponse
+            }
+            let id = try required(request.id, field: "id")
+            guard let safe = safePermission(request) else { return .humanOnly(id: id) }
+            let permission = OpenCodeAgentMessagePermission(
+                requestID: id,
+                session: session,
+                safe: safe
+            )
+            guard permission.pending.isValid else {
+                throw OpenCodeV2DecodingError.malformedResponse
+            }
+            return .answerable(permission)
+        }
+    }
+
+    private static func peerElements(_ data: Data) throws -> [Data] {
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw OpenCodeV2DecodingError.malformedResponse
+        }
+        guard let envelope = object as? [String: Any],
+              let elements = envelope["data"] as? [Any],
+              elements.count <= 64 else {
+            throw OpenCodeV2DecodingError.malformedResponse
+        }
+        return try elements.map { element in
+            guard JSONSerialization.isValidJSONObject(element) else {
+                throw OpenCodeV2DecodingError.malformedResponse
+            }
+            return try JSONSerialization.data(withJSONObject: element)
+        }
+    }
+
+    private static func peerForm(_ wire: WireFormInfo, session: HarnessSessionID)
+        throws -> OpenCodeAgentMessageQuestionForm? {
+        guard case .session(let owner) = formOwner(wire.sessionID) else { return nil }
+        guard owner == session else { throw OpenCodeV2DecodingError.malformedResponse }
+        guard case .object(let metadata)? = wire.metadata,
+              case .string("question")? = metadata["kind"] else { return nil }
+        guard wire.id.hasPrefix("frm_") else { throw OpenCodeV2DecodingError.malformedResponse }
+        let id = try required(wire.id, field: "id")
+        let title = try required(wire.title, field: "title")
+        guard title.utf8.count <= 4_096, !wire.fields.isEmpty,
+              wire.fields.count <= AgentMessagingProtocol.maximumQuestions else {
+            throw OpenCodeV2DecodingError.malformedResponse
+        }
+
+        var fields: [OpenCodeAgentMessageQuestionField] = []
+        for (index, field) in wire.fields.enumerated() {
+            guard field.key == "q\(index)" else {
+                throw OpenCodeV2DecodingError.malformedResponse
+            }
+            // These shapes are not answerable through the peer API. The whole
+            // form stays human/TUI-only rather than inventing support.
+            guard field.hidden == nil, field.when == nil, field.format == nil,
+                  field.minLength == nil, field.maxLength == nil, field.pattern == nil,
+                  field.minItems == nil, field.maxItems == nil else {
+                return nil
+            }
+            let multiSelect: Bool
+            switch field.type {
+            case "string": multiSelect = false
+            case "multiselect": multiSelect = true
+            default: return nil
+            }
+            let question = try required(field.description ?? "", field: "description")
+            let header = field.title.flatMap { $0.isEmpty ? nil : $0 }
+            let options = try (field.options ?? []).map { option -> OpenCodeAgentMessageQuestionOption in
+                guard !option.value.isEmpty, !option.label.isEmpty else {
+                    throw OpenCodeV2DecodingError.malformedResponse
+                }
+                return OpenCodeAgentMessageQuestionOption(
+                    value: option.value,
+                    label: option.label,
+                    description: option.description.flatMap { $0.isEmpty ? nil : $0 }
+                )
+            }
+            let typed = OpenCodeAgentMessageQuestionField(
+                key: field.key,
+                header: header,
+                question: question,
+                options: options,
+                multiSelect: multiSelect,
+                custom: field.custom ?? false,
+                required: field.required ?? false
+            )
+            guard typed.isValid else { throw OpenCodeV2DecodingError.malformedResponse }
+            fields.append(typed)
+        }
+
+        let form = OpenCodeAgentMessageQuestionForm(
+            id: id,
+            session: session,
+            title: title,
+            fields: fields
+        )
+        guard form.isValid else { throw OpenCodeV2DecodingError.malformedResponse }
+        return form
+    }
+
+    private static func safePermission(_ request: WirePermissionRequest)
+        -> OpenCodeAgentMessageSafePermission? {
+        // A denial message is free text and is never forwarded to a peer. The
+        // provider's `save` scope is only used by `always`; this path never sends
+        // `always`, and it is deliberately not included in the peer projection.
+        guard request.message == nil,
+              request.resources.count == 1,
+              let resource = request.resources.first else { return nil }
+        switch request.action {
+        case "shell":
+            switch resource {
+            case "pwd": return .shellPwd
+            case "git status --short": return .shellGitStatusShort
+            default: return nil
+            }
+        case "read":
+            return resource == "/dev/null" ? .readDevNull : nil
+        default:
+            return nil
+        }
+    }
+
     static func toolDetail(_ data: Data, toolID: String) throws -> OpenCodeToolDetail {
         let decoder = JSONDecoder()
         let response = try decoder.decode(WireDataResponse<JSONValue>.self, from: data)
@@ -2590,6 +2744,7 @@ private struct WireFormInfo: Decodable {
     let id: String
     let sessionID: String
     let title: String
+    let metadata: JSONValue?
     let fields: [WireFormField]
 }
 

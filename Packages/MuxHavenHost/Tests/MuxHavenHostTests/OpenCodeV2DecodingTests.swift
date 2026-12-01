@@ -2089,6 +2089,203 @@ struct OpenCodeV2DecodingTests {
         let wrongNotice = try #require(entriesNotices(wrongShape.entries(ordinal: 0)).first)
         #expect(wrongNotice.instructionPaths == ["kept.md"])
     }
+
+    // MARK: Peer question-form decoding
+
+    @Test func peerQuestionFormRetainsQuestionOptionsCustomAndMultiSelect() throws {
+        let formJSON = """
+        {
+          "id": "frm_q", "sessionID": "ses_root", "title": "Questions",
+          "metadata": {"kind": "question", "tool": {"id": "tool_q", "messageID": "msg_q"}},
+          "fields": [
+            {
+              "key": "q0", "title": "Color", "description": "Pick a color", "type": "string",
+              "options": [
+                {"value": "Red", "label": "Red", "description": "Warm"},
+                {"value": "Blue", "label": "Blue"}
+              ],
+              "custom": true
+            },
+            {
+              "key": "q1", "title": "Tags", "description": "Pick tags", "type": "multiselect",
+              "required": true, "custom": true,
+              "options": [
+                {"value": "Fast", "label": "Fast"},
+                {"value": "Careful", "label": "Careful"}
+              ]
+            }
+          ]
+        }
+        """
+        let forms = try OpenCodeV2Decoding.peerForms(
+            wireData("{\"data\":[\(formJSON)]}"),
+            session: HarnessSessionID("ses_root")
+        )
+        #expect(forms.count == 1)
+        let form = try #require(forms.first)
+        #expect(form.id == "frm_q")
+        #expect(form.session == HarnessSessionID("ses_root"))
+        #expect(form.title == "Questions")
+        #expect(form.fields == [
+            OpenCodeAgentMessageQuestionField(
+                key: "q0", header: "Color", question: "Pick a color",
+                options: [
+                    OpenCodeAgentMessageQuestionOption(value: "Red", label: "Red", description: "Warm"),
+                    OpenCodeAgentMessageQuestionOption(value: "Blue", label: "Blue", description: nil),
+                ],
+                multiSelect: false, custom: true, required: false
+            ),
+            OpenCodeAgentMessageQuestionField(
+                key: "q1", header: "Tags", question: "Pick tags",
+                options: [
+                    OpenCodeAgentMessageQuestionOption(value: "Fast", label: "Fast", description: nil),
+                    OpenCodeAgentMessageQuestionOption(value: "Careful", label: "Careful", description: nil),
+                ],
+                multiSelect: true, custom: true, required: true
+            ),
+        ])
+        let pending = try #require(form.pending)
+        #expect(pending.kind == .question)
+        #expect(pending.requestID == "frm_q")
+        #expect(pending.questions == [
+            AgentMessagingQuestion(
+                header: "Color", question: "Pick a color",
+                options: [
+                    AgentMessagingQuestion.Option(label: "Red", description: "Warm"),
+                    AgentMessagingQuestion.Option(label: "Blue"),
+                ],
+                multiSelect: false, custom: true
+            ),
+            AgentMessagingQuestion(
+                header: "Tags", question: "Pick tags",
+                options: [
+                    AgentMessagingQuestion.Option(label: "Fast"),
+                    AgentMessagingQuestion.Option(label: "Careful"),
+                ],
+                multiSelect: true, custom: true
+            ),
+        ])
+
+        // The native conversation decoder keeps its explicit TUI fallback for
+        // custom question fields; the peer path above is separate.
+        let native = try OpenCodeV2Decoding.form(wireData(formJSON))
+        guard case .unsupported = native.presentation else {
+            Issue.record("native form decoding must keep custom fields on the TUI fallback")
+            return
+        }
+    }
+
+    @Test func peerQuestionFormRejectsOrSkipsShapesThePeerMustNotAnswer() throws {
+        func form(_ metadata: String, fields: String, session: String = "ses_root") -> Data {
+            wireData("""
+            {"data":[{
+              "id":"frm_case","sessionID":"\(session)","title":"Questions",
+              "metadata":\(metadata),"fields":\(fields)
+            }]}
+            """)
+        }
+
+        // Non-question forms are native UI/TUI business, not peer questions.
+        #expect(try OpenCodeV2Decoding.peerForms(
+            form(#"{"kind":"auth"}"#, fields: #"[{"key":"q0","description":"Name","type":"string","custom":true}]"#),
+            session: HarnessSessionID("ses_root")
+        ).isEmpty)
+        #expect(try OpenCodeV2Decoding.peerForms(
+            form(#"{"kind":"question"}"#, fields: #"[{"key":"q0","description":"Name","type":"string","hidden":true,"custom":true}]"#),
+            session: HarnessSessionID("ses_root")
+        ).isEmpty)
+        #expect(try OpenCodeV2Decoding.peerForms(
+            form(#"{"kind":"question"}"#, fields: #"[{"key":"q0","description":"Name","type":"number","custom":true}]"#),
+            session: HarnessSessionID("ses_root")
+        ).isEmpty)
+
+        // Wrong-session or structurally malformed forms fail closed.
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerForms(
+                form(#"{"kind":"question"}"#, fields: #"[{"key":"q1","description":"Name","type":"string","custom":true}]"#),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerForms(
+                form(#"{"kind":"question"}"#, fields: #"[{"key":"q0","description":"Name","type":"string","custom":true}]"#, session: "ses_other"),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerForms(
+                form(#"{"kind":"question"}"#, fields: #"[]"#),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerForms(
+                form(#"{"kind":"question"}"#, fields: #"[{"key":"q0","type":"string","custom":true}]"#),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerForms(
+                form(#"{"kind":"question"}"#, fields: #"[{"key":"q0","description":"Name","type":"string","custom":true,"options":[{"value":"A","label":"A"},{"value":"A","label":"A"}]}]"#),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+    }
+
+    @Test func peerPermissionsAdmitOnlyTheExactSafeLiterals() throws {
+        let data = wireData("""
+        {"data":[
+          {"id":"per_pwd","sessionID":"ses_root","action":"shell","resources":["pwd"],
+           "save":["pwd"],"source":{"type":"tool","id":"tool_1","messageID":"msg_1"}},
+          {"id":"per_git","sessionID":"ses_root","action":"shell","resources":["git status --short"],
+           "save":[]},
+          {"id":"per_devnull","sessionID":"ses_root","action":"read","resources":["/dev/null"],
+           "save":["*"],"source":{"type":"tool","id":"tool_2","messageID":"msg_2"}}
+        ]}
+        """)
+        let candidates = try OpenCodeV2Decoding.peerPermissions(data, session: HarnessSessionID("ses_root"))
+        #expect(candidates == [
+            .answerable(OpenCodeAgentMessagePermission(
+                requestID: "per_pwd", session: HarnessSessionID("ses_root"), safe: .shellPwd)),
+            .answerable(OpenCodeAgentMessagePermission(
+                requestID: "per_git", session: HarnessSessionID("ses_root"), safe: .shellGitStatusShort)),
+            .answerable(OpenCodeAgentMessagePermission(
+                requestID: "per_devnull", session: HarnessSessionID("ses_root"), safe: .readDevNull)),
+        ])
+        #expect(candidates[0].pending == .answerablePermission(requestID: "per_pwd"))
+        #expect(candidates[0].summary == "pwd")
+    }
+
+    @Test func unsafePeerPermissionsBecomeHumanOnlyWithoutProviderDetail() throws {
+        let cases = [
+            #"{"id":"p1","sessionID":"ses_root","action":"shell","resources":["pwd","ls"]}"#,
+            #"{"id":"p2","sessionID":"ses_root","action":"shell","resources":["rm -rf /"]}"#,
+            #"{"id":"p3","sessionID":"ses_root","action":"read","resources":["/dev/null:1-2"]}"#,
+            #"{"id":"p4","sessionID":"ses_root","action":"read","resources":["/etc/passwd"]}"#,
+            #"{"id":"p5","sessionID":"ses_root","action":"shell","resources":["pwd"],"message":"approve me"}"#,
+            #"{"id":"p6","sessionID":"ses_root","action":"webfetch","resources":["https://example.com"]}"#,
+        ]
+        for item in cases {
+            let candidates = try OpenCodeV2Decoding.peerPermissions(
+                wireData("{\"data\":[\(item)]}"),
+                session: HarnessSessionID("ses_root")
+            )
+            #expect(candidates.count == 1)
+            #expect(candidates[0].pending == .humanOnlyPermission)
+            #expect(candidates[0].requestID == nil)
+        }
+
+        // A wrong-session permission is malformed, not answerable and not a
+        // human-only projection for the requested root.
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerPermissions(
+                wireData("""
+                {"data":[{"id":"p7","sessionID":"ses_other","action":"shell","resources":["pwd"]}]}
+                """),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+    }
 }
 
 private func entriesNotices(

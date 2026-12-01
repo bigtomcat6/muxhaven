@@ -77,6 +77,7 @@ actor OpenCodeServiceRegistry {
         var registering = false
         var process: OpenCodeServiceClientIdentity?
         var bound = false
+        var peerLifetime: OpenCodePeerRootLifetime?
     }
     private struct Reservation { let acquire: OpenCodeServiceAcquire; let ticket: OpenCodeServiceTicket }
     let hostGeneration: UUID
@@ -473,24 +474,70 @@ actor OpenCodeServiceRegistry {
         do {
             let ancestry = try await transport.sessionAncestry(sessionID, directory: nil, until: deadline)
             guard let events = entry.events else { return nil }
-            var matches: [(OpenCodeServiceTicket, OpenCodeGenerationEvents.Root)] = []
+            var matches: [OpenCodeAgentMessageTarget] = []
             for leaseID in Array(entry.leases) {
                 guard let lease = leases[leaseID], lease.bound,
-                      let root = await events.boundRoot(lease.ticket),
-                      root.session == ancestry.root, root.directory == ancestry.directory,
+                      let target = await events.peerTarget(lease.ticket),
+                      target.root == ancestry.root, target.directory == ancestry.directory,
                       leases[leaseID]?.ticket == lease.ticket, leases[leaseID]?.bound == true else { continue }
-                matches.append((lease.ticket, root))
+                matches.append(target)
             }
             guard matches.count == 1, let match = matches.first,
                   entries[generation] === entry, entry.state == .ready,
-                  entry.process?.isLive == true else { return nil }
-            return .init(terminalID: match.0.launch.terminalID, root: match.1.session,
-                         directory: match.1.directory, serviceGeneration: generation)
+                  hasLiveAgentMessageLease(match) else { return nil }
+            leases[match.ticket.leaseID]?.peerLifetime = match.lifetime
+            return .init(target: match)
         } catch {
             // An unreadable, moved or raced ancestry chain is unreceptive. It must
             // never fall back to another sender or to a stale service generation.
             return nil
         }
+    }
+
+    /// The exact peer-answer dispatch identity. A second CLI attempt must not
+    /// POST again even when the provider still lists the request after an
+    /// unknown result. Keep claims until the owning generation drains: a
+    /// released lease does not prove the provider forgot the request.
+    private struct AgentMessageAnswerClaimKey: Hashable {
+        let generation: UUID
+        let root: HarnessSessionID
+        let requestID: String
+    }
+
+    private enum AgentMessageAnswerClaim: Equatable {
+        case dispatching
+        case submitted
+        case settled
+        case unknown
+    }
+
+    private var peerAnswerClaims: [AgentMessageAnswerClaimKey: AgentMessageAnswerClaim] = [:]
+    private static let maximumPeerAnswerClaims = 256
+
+    private func answerClaimKey(_ target: OpenCodeAgentMessageTarget,
+                                requestID: String) -> AgentMessageAnswerClaimKey {
+        .init(generation: target.ticket.serviceGeneration, root: target.root,
+              requestID: requestID)
+    }
+
+    /// Fails closed for an already-attempted exact request. A known provider
+    /// settlement keeps the existing not-pending receipt; an unknown outcome
+    /// keeps the unknown receipt. A submitted claim is a distinct existing
+    /// receipt because it must never be described as a fresh submission.
+    private func existingAnswerClaimError(_ key: AgentMessageAnswerClaimKey)
+        -> OpenCodeAgentAnswerError? {
+        switch peerAnswerClaims[key] {
+        case .dispatching, .unknown: return .outcomeUnknown
+        case .submitted: return .alreadySubmitted
+        case .settled: return .notPending
+        case nil: return nil
+        }
+    }
+
+    private func finishAnswerClaim(_ key: AgentMessageAnswerClaimKey, as result: AgentMessageAnswerClaim) {
+        // Do not reinsert a claim if its generation drained during the POST.
+        guard peerAnswerClaims[key] == .dispatching else { return }
+        peerAnswerClaims[key] = result
     }
 
     /// The one live lease bound to the target terminal's exact verified root in
@@ -500,19 +547,20 @@ actor OpenCodeServiceRegistry {
         async -> OpenCodeAgentMessageTarget? {
         guard let entry = entries[generation], entry.state == .ready,
               entry.process?.isLive == true, let events = entry.events else { return nil }
-        var matches: [(OpenCodeServiceTicket, OpenCodeGenerationEvents.Root)] = []
+        var matches: [OpenCodeAgentMessageTarget] = []
         for leaseID in Array(entry.leases) {
             guard let lease = leases[leaseID], lease.bound,
                   lease.ticket.serviceGeneration == generation,
                   lease.ticket.launch.terminalID == terminalID,
-                  let root = await events.boundRoot(lease.ticket),
+                  let target = await events.peerTarget(lease.ticket),
                   leases[leaseID]?.ticket == lease.ticket, leases[leaseID]?.bound == true else { continue }
-            matches.append((lease.ticket, root))
+            matches.append(target)
         }
         guard matches.count == 1, let match = matches.first,
               entries[generation] === entry, entry.state == .ready,
-              entry.process?.isLive == true else { return nil }
-        return .init(ticket: match.0, root: match.1.session, directory: match.1.directory)
+              hasLiveAgentMessageLease(match) else { return nil }
+        leases[match.ticket.leaseID]?.peerLifetime = match.lifetime
+        return match
     }
 
     /// Text-only prompt into the already verified bound root. The caller owns the
@@ -522,7 +570,9 @@ actor OpenCodeServiceRegistry {
     /// or generation replacement cannot turn a planned target into another one.
     /// There is no retry and an accepted response is not delivery or a completed turn.
     func submitAgentMessage(_ text: String, to target: OpenCodeAgentMessageTarget,
+                            attributedTo source: OpenCodeAgentMessageTarget? = nil,
                             admission: @Sendable () async -> OpenCodeAgentMessageAdmission,
+                            commit: @escaping @Sendable (OpenCodeServicePreparedRequest) throws -> Void = { $0.submit() },
                             until deadline: ContinuousClock.Instant) async throws -> OpenCodeAgentMessageAcceptance {
         guard let entry = entries[target.ticket.serviceGeneration], entry.state == .ready,
               let process = entry.process, process.isLive,
@@ -531,8 +581,8 @@ actor OpenCodeServiceRegistry {
               let events = entry.events else {
             throw OpenCodeServiceError.unavailable
         }
-        let bound = await events.boundRoot(target.ticket)
-        guard bound == .some(.init(session: target.root, directory: target.directory)),
+        let bound = await events.peerTarget(target.ticket)
+        guard bound == target,
               entries[target.ticket.serviceGeneration] === entry, entry.state == .ready,
               process.isLive else {
             throw OpenCodeServiceError.unavailable
@@ -540,9 +590,10 @@ actor OpenCodeServiceRegistry {
         let transport = OpenCodeV2HTTPTransport(endpoint: process.endpoint, session: .shared)
         return try await transport.submitAgentMessage(
             .init(text: text, session: target.root, directory: target.directory),
-            admission: admission,
+            admission: { .open },
             submit: { prepared in
-                try await self.submitAgentMessage(prepared, to: target, until: deadline)
+                try await self.submitAgentMessage(prepared, to: target, attributedTo: source, admission: admission,
+                                                  commit: commit, until: deadline)
             },
             until: deadline)
     }
@@ -554,23 +605,203 @@ actor OpenCodeServiceRegistry {
     }
 
     private func submitAgentMessage(_ prepared: OpenCodeServicePreparedRequest, to target: OpenCodeAgentMessageTarget,
+                                    attributedTo source: OpenCodeAgentMessageTarget?,
+                                    admission: @Sendable () async -> OpenCodeAgentMessageAdmission,
+                                    commit: @escaping @Sendable (OpenCodeServicePreparedRequest) throws -> Void,
                                     until deadline: ContinuousClock.Instant) async throws {
         guard let entry = entries[target.ticket.serviceGeneration], entry.state == .ready,
-              let process = entry.process, process.isLive,
-              let events = entry.events else { throw OpenCodeServiceError.unavailable }
-        let root = await events.boundRoot(target.ticket)
+              let process = entry.process, process.isLive else { throw OpenCodeServiceError.unavailable }
         await agentMessageRootLookupBarrierForTesting?()
+        guard await admission() == .open else { throw OpenCodeServiceError.unavailable }
         try Task.checkCancellation()
         guard ContinuousClock.now < deadline else { throw OpenCodeServiceError.startupTimedOut }
-        // Lease removal precedes asynchronous reader unbind. Check membership
-        // after the root read, without yielding before starting the POST.
-        guard root == .some(.init(session: target.root, directory: target.directory)),
-              !stopping, entries[target.ticket.serviceGeneration] === entry, entry.state == .ready,
-              process.isLive, entry.leases.contains(target.ticket.leaseID),
-              let lease = leases[target.ticket.leaseID], lease.ticket == target.ticket, lease.bound else {
+        // The registry owns live leases; the readers own their root lifetimes.
+        // Check both through synchronous POST submission, not across an await.
+        guard !stopping, entries[target.ticket.serviceGeneration] === entry, entry.state == .ready,
+              process.isLive, hasLiveAgentMessageLease(target),
+              source.map(hasLiveAgentMessageLease) ?? true else {
             throw OpenCodeServiceError.unavailable
         }
+        let submit = {
+            guard try target.lifetime.whileLive({ try commit(prepared) }) != nil
+            else { throw OpenCodeServiceError.unavailable }
+        }
+        if let source, source.lifetime !== target.lifetime {
+            guard try source.lifetime.whileLive(submit) != nil else { throw OpenCodeServiceError.unavailable }
+        } else { try submit() }
+    }
+
+    private func hasLiveAgentMessageLease(_ target: OpenCodeAgentMessageTarget) -> Bool {
+        guard !stopping, let entry = entries[target.ticket.serviceGeneration], entry.state == .ready,
+              entry.process?.isLive == true, entry.leases.contains(target.ticket.leaseID),
+              let lease = leases[target.ticket.leaseID], lease.ticket == target.ticket, lease.bound else { return false }
+        return target.lifetime.whileLive({ true }) == true
+            && executionPublications.validates(target.ticket.launch, root: target.root.rawValue)
+    }
+
+    private struct LiveAgentMessageTarget {
+        let entry: Entry
+        let process: OpenCodeServiceProcess
+        let events: OpenCodeGenerationEvents
+    }
+
+    /// Resolves the exact live lease, service generation and bound root. A
+    /// prior `agentMessageTarget` value is evidence, not a reservation.
+    private func liveAgentMessageTarget(_ target: OpenCodeAgentMessageTarget) async
+        -> LiveAgentMessageTarget? {
+        guard !stopping,
+              target.ticket.hostGeneration == hostGeneration,
+              // Only a TUI-owned root is peer-answerable. A native conversation
+              // surface may bind an execution root without a TUI expectation;
+              // the Host's shared gate stays the primary send/switch veto, and
+              // this check keeps the API seam from answering such a root.
+              tuiRoots[target.ticket.launch.terminalID]?.session == target.root,
+              let entry = entries[target.ticket.serviceGeneration], entry.state == .ready,
+              let process = entry.process, process.isLive,
+              entry.leases.contains(target.ticket.leaseID),
+              let lease = leases[target.ticket.leaseID],
+              lease.ticket == target.ticket, lease.bound,
+              let events = entry.events else { return nil }
+        let root = await events.peerTarget(target.ticket)
+        guard root == target,
+              !stopping,
+              tuiRoots[target.ticket.launch.terminalID]?.session == target.root,
+              entries[target.ticket.serviceGeneration] === entry, entry.state == .ready,
+              process.isLive, entry.leases.contains(target.ticket.leaseID),
+              let current = leases[target.ticket.leaseID],
+              current.ticket == target.ticket, current.bound else { return nil }
+        return LiveAgentMessageTarget(entry: entry, process: process, events: events)
+    }
+
+    /// Bounded read-only discovery for one verified TUI-bound root. Provider
+    /// failures, ambiguous ownership and a released/rebound target are all
+    /// unreceptive and return nil without posting anything.
+    func agentMessagePending(for target: OpenCodeAgentMessageTarget,
+                             until deadline: ContinuousClock.Instant)
+        async -> OpenCodeAgentMessagePending? {
+        guard ContinuousClock.now < deadline,
+              let live = await liveAgentMessageTarget(target),
+              ContinuousClock.now < deadline else { return nil }
+        let transport = OpenCodeV2HTTPTransport(endpoint: live.process.endpoint, session: .shared)
+        do {
+            let directory = try await transport.verifiedRootDirectory(target.root, until: deadline)
+            guard directory == target.directory, ContinuousClock.now < deadline else { return nil }
+            let pending = try await transport.peerPending(session: target.root, until: deadline)
+            // The model's own root read, pending lists and lease membership are
+            // all revalidated after the bounded reads.
+            guard await liveAgentMessageTarget(target) != nil,
+                  ContinuousClock.now < deadline else { return nil }
+            return pending
+        } catch {
+            return nil
+        }
+    }
+
+    /// Answers one exact pending request through the already authenticated
+    /// service endpoint. The Host owns the shared native conversation gate; it
+    /// must keep that gate closed from this call's admission through the POST.
+    /// There is one POST and no retry. A settled form (409) or missing
+    /// permission (404) is a definite not-pending result; any failure after
+    /// dispatch without a provider status is an unknown outcome.
+    func answerAgentMessage(_ answer: OpenCodeAgentMessageAnswer,
+                            to target: OpenCodeAgentMessageTarget,
+                            admission: @Sendable () async -> OpenCodeAgentMessageAdmission,
+                            until deadline: ContinuousClock.Instant)
+        async throws -> OpenCodeAgentMessageAcceptance {
+        guard ContinuousClock.now < deadline else { throw OpenCodeServiceError.startupTimedOut }
+        let claimKey = answerClaimKey(target, requestID: answer.requestID)
+        if let existing = existingAnswerClaimError(claimKey) { throw existing }
+        guard let live = await liveAgentMessageTarget(target),
+              ContinuousClock.now < deadline else { throw OpenCodeAgentAnswerError.notPending }
+        let transport = OpenCodeV2HTTPTransport(endpoint: live.process.endpoint, session: .shared)
+
+        do {
+            let directory = try await transport.verifiedRootDirectory(target.root, until: deadline)
+            guard directory == target.directory else { throw OpenCodeAgentAnswerError.notPending }
+        } catch let error as OpenCodeAgentAnswerError {
+            throw error
+        } catch {
+            throw OpenCodeAgentAnswerError.notPending
+        }
+
+        let prepared: OpenCodeServicePreparedRequest
+        do {
+            switch answer {
+            case .question(let requestID, let fields):
+                let forms = try await transport.peerPendingForms(session: target.root, until: deadline)
+                guard let form = forms.first(where: { $0.id == requestID }) else {
+                    throw OpenCodeAgentAnswerError.notPending
+                }
+                guard let provider = form.providerAnswer(fields) else {
+                    throw OpenCodeAgentAnswerError.invalidAnswer
+                }
+                let body = try JSONEncoder().encode(OpenCodeAgentMessageFormReply(answer: provider))
+                prepared = try live.process.prepareAgentMessageQuestionReply(
+                    target.root, formID: requestID, body: body, until: deadline)
+            case .permission(let requestID, let decision):
+                let permissions = try await transport.peerPendingPermissions(
+                    session: target.root, until: deadline)
+                let permission = permissions.compactMap {
+                    candidate -> OpenCodeAgentMessagePermission? in
+                    guard case .answerable(let permission) = candidate else { return nil }
+                    return permission
+                }.first { $0.requestID == requestID }
+                guard permission != nil else { throw OpenCodeAgentAnswerError.notPending }
+                let body = try JSONEncoder().encode(
+                    OpenCodeAgentMessagePermissionReply(decision: decision))
+                prepared = try live.process.prepareAgentMessagePermissionReply(
+                    target.root, requestID: requestID, body: body, until: deadline)
+            }
+        } catch let error as OpenCodeAgentAnswerError {
+            throw error
+        } catch {
+            throw OpenCodeAgentAnswerError.notPending
+        }
+        defer { prepared.cancel() }
+
+        guard await admission() == .open else { throw OpenCodeAgentAnswerError.notPending }
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw OpenCodeAgentAnswerError.notPending }
+
+        // Final synchronous lease/generation/root/membership check. The pending
+        // membership was read just above; the provider remains the final
+        // settlement authority and is never retried.
+        let bound = await live.events.boundRoot(target.ticket)
+        guard bound == .some(.init(session: target.root, directory: target.directory)),
+              !stopping,
+              tuiRoots[target.ticket.launch.terminalID]?.session == target.root,
+              entries[target.ticket.serviceGeneration] === live.entry,
+              live.entry.state == .ready, live.process.isLive,
+              live.entry.leases.contains(target.ticket.leaseID),
+              let lease = leases[target.ticket.leaseID],
+              lease.ticket == target.ticket, lease.bound,
+              ContinuousClock.now < deadline else {
+            throw OpenCodeAgentAnswerError.notPending
+        }
+
+        // Atomic with the POST: the actor cannot re-enter between this check,
+        // the claim insertion and the synchronous submit. A concurrent second
+        // attempt observes `.dispatching` and fails closed.
+        if let existing = existingAnswerClaimError(claimKey) { throw existing }
+        guard peerAnswerClaims.count < Self.maximumPeerAnswerClaims else {
+            throw OpenCodeAgentAnswerError.outcomeUnknown
+        }
+        peerAnswerClaims[claimKey] = .dispatching
         prepared.submit()
+        do {
+            _ = try await prepared.response()
+            guard ContinuousClock.now < deadline else {
+                throw OpenCodeAgentAnswerError.outcomeUnknown
+            }
+            finishAnswerClaim(claimKey, as: .submitted)
+            return .accepted
+        } catch OpenCodeV2TransportError.httpStatus(let status) where status == 404 || status == 409 {
+            finishAnswerClaim(claimKey, as: .settled)
+            throw OpenCodeAgentAnswerError.notPending
+        } catch {
+            finishAnswerClaim(claimKey, as: .unknown)
+            throw OpenCodeAgentAnswerError.outcomeUnknown
+        }
     }
 
     private func agentMessageTransport(forToken token: String)
@@ -883,6 +1114,7 @@ actor OpenCodeServiceRegistry {
     func shutdown() async {
         if let shutdownTask { await shutdownTask.value; return }
         stopping = true
+        for lease in leases.values { lease.peerLifetime?.revoke() }
         let task = Task { await self.finishShutdown() }
         shutdownTask = task
         await task.value
@@ -911,6 +1143,7 @@ actor OpenCodeServiceRegistry {
             }
         }
         for lease in leases.values { lease.expiry.cancel(); claimStore.remove(lease.ticket) }
+        peerAnswerClaims.removeAll()
         leases.removeAll(); requests.removeAll(); pins.removeAll()
         for entry in Array(entries.values) { _ = drain(entry) }
         // Existing ending operations can create a drain after the first
@@ -1066,6 +1299,7 @@ actor OpenCodeServiceRegistry {
         guard ticket.hostGeneration == hostGeneration else { throw OpenCodeServiceError.wrongGeneration }
         guard let lease = leases[ticket.leaseID] else { return nil } // A completed release is idempotent.
         guard lease.ticket == ticket else { throw OpenCodeServiceError.wrongGeneration }
+        lease.peerLifetime?.revoke()
         leases.removeValue(forKey: ticket.leaseID)
         claimStore.remove(ticket)
         if let requestID = lease.requestID { requests.removeValue(forKey: requestID) }
@@ -1107,6 +1341,7 @@ actor OpenCodeServiceRegistry {
         // acquisition fails for the gone generation instead of starting a new core.
         if reuse[entry.key] == entry.generation { reuse.removeValue(forKey: entry.key) }
         entries.removeValue(forKey: entry.generation)
+        peerAnswerClaims = peerAnswerClaims.filter { $0.key.generation != entry.generation }
         let start = entry.start
         let events = entry.events
         start.cancel()

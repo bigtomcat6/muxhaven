@@ -95,6 +95,116 @@ struct ClaudePermissionIngressHostTests {
                 "The human deadline releases the pending question even when the peer disappeared")
     }
 
+    @Test func questionAnswerIsDeliveredOnceWithoutAnExpiryNotification() async throws {
+        let directory = try runtime(); defer { try? FileManager.default.removeItem(at: directory) }
+        let socket = ClaudePermissionIngress.socketURL(
+            statusSocketURL: directory.appendingPathComponent("status.sock"))
+        let closed = Locked<[UUID]>([])
+        let server = ClaudePermissionServer(socketURL: socket,
+                                            admissionTimeout: Self.fixtureAdmissionTimeout)
+        server.admit = { _, _, ack in _ = ack() }
+        server.onClose = { request, _ in closed.mutate { $0.append(request.requestID) } }
+        try server.start(); defer { server.stop() }
+
+        let pair = try connect(socket)
+        defer { close(pair) }
+        let incoming = request()
+        try writeFrame(incoming, to: pair)
+        #expect(try readFrame(pair, until: .now + .seconds(1)).kind == .accepted)
+
+        let answer = try #require(ClaudePermissionIngress.QuestionAnswers(
+            questions: [.init(
+                question: "Which color?", header: "Color",
+                options: [.init(label: "Red", description: "Warm", preview: nil),
+                          .init(label: "Blue", description: "Cool", preview: "# Blue")],
+                multiSelect: false)],
+            answers: ["Blue"]))
+        #expect(server.commitQuestionAnswers(incoming.requestID, answer))
+        let verdict = try readFrame(pair, until: .now + .seconds(1))
+        #expect(verdict.kind == .allow)
+        #expect(verdict.isQuestionAnswer)
+        #expect(verdict.requestID == incoming.requestID)
+        #expect(verdict.questionAnswers == answer)
+        #expect(!server.commitQuestionAnswers(incoming.requestID, answer),
+                "A repeated answer cannot redeem the one-shot waiter")
+        #expect(!server.commitDecision(incoming.requestID, .allow),
+                "A plain allow cannot overwrite the first answer")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!closed.value.contains(incoming.requestID),
+                "A committed answer is not a disconnected or expired question")
+    }
+
+    @Test func questionAnswerBeforeAckOrWrongAttemptIsNotWritten() async throws {
+        let directory = try runtime(); defer { try? FileManager.default.removeItem(at: directory) }
+        let socket = ClaudePermissionIngress.socketURL(
+            statusSocketURL: directory.appendingPathComponent("status.sock"))
+        let entered = AsyncStream<Void>.makeStream()
+        let proceed = AsyncStream<Void>.makeStream()
+        let answer = try #require(ClaudePermissionIngress.QuestionAnswers(
+            questions: [.init(
+                question: "Which color?", header: "Color",
+                options: [.init(label: "Red", description: "Warm", preview: nil),
+                          .init(label: "Blue", description: "Cool", preview: nil)],
+                multiSelect: false)],
+            answers: ["Red"]))
+        let server = ClaudePermissionServer(socketURL: socket,
+                                            admissionTimeout: Self.fixtureAdmissionTimeout)
+        server.admit = { _, _, ack in
+            entered.continuation.yield(())
+            for await _ in proceed.stream { break }
+            _ = ack()
+        }
+        try server.start(); defer { proceed.continuation.finish(); server.stop() }
+
+        let pair = try connect(socket)
+        defer { close(pair) }
+        let incoming = request()
+        try writeFrame(incoming, to: pair)
+        try await nextValue(entered.stream)
+        #expect(!server.commitQuestionAnswers(incoming.requestID, answer),
+                "No answer is written before the ACK")
+        proceed.continuation.yield(())
+        #expect(try readFrame(pair, until: .now + .seconds(1)).kind == .accepted)
+        #expect(!server.commitQuestionAnswers(incoming.requestID, answer, attempt: UUID()),
+                "A different socket attempt cannot claim the waiter")
+        #expect(server.commitQuestionAnswers(incoming.requestID, answer))
+        let answerFrame = try readFrame(pair, until: .now + .seconds(1))
+        #expect(answerFrame.kind == .allow)
+        #expect(answerFrame.isQuestionAnswer)
+    }
+
+    @Test func expiredQuestionAnswerIsNotWritten() async throws {
+        let directory = try runtime(); defer { try? FileManager.default.removeItem(at: directory) }
+        let socket = ClaudePermissionIngress.socketURL(
+            statusSocketURL: directory.appendingPathComponent("status.sock"))
+        let closed = Locked<[UUID]>([])
+        let server = ClaudePermissionServer(socketURL: socket, humanTimeout: .milliseconds(80),
+                                            admissionTimeout: Self.fixtureAdmissionTimeout)
+        server.admit = { _, _, ack in _ = ack() }
+        server.onClose = { request, _ in closed.mutate { $0.append(request.requestID) } }
+        try server.start(); defer { server.stop() }
+
+        let pair = try connect(socket)
+        defer { close(pair) }
+        let incoming = request()
+        try writeFrame(incoming, to: pair)
+        #expect(try readFrame(pair, until: .now + .seconds(1)).kind == .accepted)
+        #expect(try readFrame(pair, until: .now + .seconds(1)).kind == .unavailable)
+        let answer = try #require(ClaudePermissionIngress.QuestionAnswers(
+            questions: [.init(
+                question: "Which color?", header: "Color",
+                options: [.init(label: "Red", description: "Warm", preview: nil),
+                          .init(label: "Blue", description: "Cool", preview: nil)],
+                multiSelect: false)],
+            answers: ["Red"]))
+        #expect(!server.commitQuestionAnswers(incoming.requestID, answer))
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !closed.value.contains(incoming.requestID), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(closed.value.contains(incoming.requestID))
+    }
+
     @Test func malformedRequestGetsNoAcceptedFrame() throws {
         let directory = try runtime(); defer { try? FileManager.default.removeItem(at: directory) }
         let socket = ClaudePermissionIngress.socketURL(

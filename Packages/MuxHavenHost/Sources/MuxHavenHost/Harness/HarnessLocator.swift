@@ -46,7 +46,9 @@ public actor HarnessLocator {
     private var stopped = false
 
     public init(shell: String, cacheLifetime: Duration = .seconds(60)) {
-        self.init(shell: shell, cacheLifetime: cacheLifetime, environment: ProcessInfo.processInfo.environment)
+        self.init(shell: shell, cacheLifetime: cacheLifetime,
+                  environment: AgentMessagingOperatorPolicy.removingPeerAnswers(
+                    from: ProcessInfo.processInfo.environment))
     }
 
     init(shell: String, cacheLifetime: Duration = .seconds(60), environment: [String: String], timeout: Duration = .seconds(15),

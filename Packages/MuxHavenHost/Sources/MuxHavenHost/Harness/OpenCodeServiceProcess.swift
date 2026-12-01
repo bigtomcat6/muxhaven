@@ -354,6 +354,58 @@ final class OpenCodeServiceProcess: @unchecked Sendable {
         return try JSONDecoder().decode(Result.self, from: data).interrupted
     }
 
+    /// Builds one authenticated peer-answer reply without starting network work.
+    /// The caller submits only after its final live lease/root and pending
+    /// membership check, so a release cannot be followed by a stale POST.
+    func prepareAgentMessageQuestionReply(_ root: HarnessSessionID, formID: String,
+                                          body: Data,
+                                          until deadline: ContinuousClock.Instant) throws -> OpenCodeServicePreparedRequest {
+        guard body.count <= AgentMessagingProtocol.maximumRequestBytes else {
+            throw OpenCodeServiceError.invalidRequest
+        }
+        let rootComponent = try Self.pathComponent(root.rawValue)
+        let formComponent = try Self.pathComponent(formID)
+        let parts = try Self.requestParts(
+            endpoint: endpoint,
+            path: "/api/session/" + rootComponent + "/form/" + formComponent + "/reply",
+            method: "POST", body: body, until: deadline
+        )
+        return OpenCodeServicePreparedRequest(
+            request: parts.request, expectedURL: parts.url,
+            configuration: parts.configuration, headersOnly: true,
+            acceptedStatuses: [204]
+        )
+    }
+
+    func prepareAgentMessagePermissionReply(_ root: HarnessSessionID, requestID: String,
+                                            body: Data,
+                                            until deadline: ContinuousClock.Instant) throws -> OpenCodeServicePreparedRequest {
+        guard body.count <= AgentMessagingProtocol.maximumRequestBytes else {
+            throw OpenCodeServiceError.invalidRequest
+        }
+        let rootComponent = try Self.pathComponent(root.rawValue)
+        let requestComponent = try Self.pathComponent(requestID)
+        let parts = try Self.requestParts(
+            endpoint: endpoint,
+            path: "/api/session/" + rootComponent + "/permission/" + requestComponent + "/reply",
+            method: "POST", body: body, until: deadline
+        )
+        return OpenCodeServicePreparedRequest(
+            request: parts.request, expectedURL: parts.url,
+            configuration: parts.configuration, headersOnly: true,
+            acceptedStatuses: [204]
+        )
+    }
+
+    private static func pathComponent(_ value: String) throws -> String {
+        let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard !value.isEmpty,
+              let component = value.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+            throw OpenCodeServiceError.invalidRequest
+        }
+        return component
+    }
+
     private static func seconds(_ duration: Duration) -> Double {
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
@@ -371,7 +423,8 @@ final class OpenCodeServiceProcess: @unchecked Sendable {
     }
 
     private static func requestParts(endpoint: OpenCodeServiceEndpoint, path: String,
-                                     method: String, until deadline: ContinuousClock.Instant) throws -> RequestParts {
+                                     method: String, body: Data? = nil,
+                                     until deadline: ContinuousClock.Instant) throws -> RequestParts {
         let remaining = seconds(ContinuousClock.now.duration(to: deadline))
         guard remaining > 0 else { throw OpenCodeServiceError.startupTimedOut }
         try OpenCodeServiceWire.validateEndpointURL(endpoint.url)
@@ -381,6 +434,10 @@ final class OpenCodeServiceProcess: @unchecked Sendable {
         var request = URLRequest(url: url, timeoutInterval: min(remaining, 2))
         request.httpMethod = method
         request.setValue("Basic " + Data(("opencode:" + endpoint.password).utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = min(remaining, 2)
         return RequestParts(request: request, url: url, configuration: configuration)
@@ -415,6 +472,11 @@ final class OpenCodeServicePreparedRequest: NSObject, URLSessionDataDelegate, @u
     private var buffer = Data()
     private var responseFailure: (any Error)?
     private let headersOnly: Bool
+    /// When set, a headers-only request accepts exactly these statuses. Other
+    /// statuses surface as `OpenCodeV2TransportError.httpStatus` rather than a
+    /// generic service failure, so a settled form (409) or missing permission
+    /// (404) is a definite non-success and never an ambiguous outcome.
+    private let acceptedStatuses: Set<Int>?
     private var receivedAcceptedHeaders = false
     private var completed: Result<Data, any Error>?
     private var continuation: CheckedContinuation<Data, any Error>?
@@ -426,11 +488,12 @@ final class OpenCodeServicePreparedRequest: NSObject, URLSessionDataDelegate, @u
     private var submitted = false
 
     init(request: URLRequest, expectedURL: URL, configuration: URLSessionConfiguration,
-         headersOnly: Bool = false,
+         headersOnly: Bool = false, acceptedStatuses: Set<Int>? = nil,
          completion: (@Sendable (Result<Data, any Error>) -> Void)? = nil) {
         self.request = request
         self.expectedURL = expectedURL
         self.headersOnly = headersOnly
+        self.acceptedStatuses = acceptedStatuses
         self.completion = completion
         super.init()
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
@@ -491,7 +554,9 @@ final class OpenCodeServicePreparedRequest: NSObject, URLSessionDataDelegate, @u
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         if headersOnly {
             if let http = response as? HTTPURLResponse, http.url == expectedURL {
-                if (200..<300).contains(http.statusCode) {
+                let accepted = acceptedStatuses.map { $0.contains(http.statusCode) }
+                    ?? (200..<300).contains(http.statusCode)
+                if accepted {
                     lock.withLock { receivedAcceptedHeaders = true }
                 } else {
                     recordFailure(OpenCodeV2TransportError.httpStatus(http.statusCode))

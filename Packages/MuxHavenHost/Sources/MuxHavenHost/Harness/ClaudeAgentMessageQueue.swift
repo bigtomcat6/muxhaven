@@ -52,15 +52,15 @@ struct ClaudeAgentMessageQueue: Equatable, Sendable {
     }
 
     /// Returns at most one continuation reason for a live Stop with no pending
-    /// permission. The item is removed before the reason is returned.
+    /// permission or question. The item is removed before the reason is returned.
     /// `stop_hook_active` must be explicitly false; a missing or true value is
     /// silent, and a replayed Stop for the same prompt never consumes another
     /// queued item. The Host appends only after positively observing a busy
     /// target, so a turn that has just ended may still receive one continuation.
     mutating func dequeue(for event: ClaudeManagedEvent, terminal: TerminalSessionID,
-                          isLiveLaunch: Bool, hasPendingPermission: Bool) -> String? {
+                          isLiveLaunch: Bool, hasPendingRequest: Bool) -> String? {
         guard terminal == self.terminal,
-              isLiveLaunch, !hasPendingPermission,
+              isLiveLaunch, !hasPendingRequest,
               event.stopHookActive == false,
               let session, event.session == session,
               case let .stop(promptID, _) = event.payload else { return nil }

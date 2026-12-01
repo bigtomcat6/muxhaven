@@ -14,6 +14,10 @@ struct ClaudeManagedEvent: Equatable, Sendable {
         case userPromptSubmit(prompt: String, promptID: String?)
         case postToolUse(promptID: String?)
         case permissionRequest(promptID: String?)
+        /// An `AskUserQuestion` PermissionRequest. It shares the permission
+        /// waiting state with `permissionRequest` but never installs the #111
+        /// Bash/Read GUI banner; its typed questions feed the peer answer path.
+        case questionRequest(promptID: String?)
         case notification(type: String)
         case stop(promptID: String?, hasBackgroundWork: Bool)
         case sessionEnd(reason: String)
@@ -80,7 +84,10 @@ enum ClaudeManagedEventParser {
         case "PermissionRequest":
             guard let tool = object["tool_name"] as? String, !tool.isEmpty,
                   optionalString(object["prompt_id"]), optionalString(object["permission_mode"]) else { return nil }
-            signal = .permissionRequest(promptID: validStringIdentifier(object["prompt_id"] as? String))
+            let promptID = validStringIdentifier(object["prompt_id"] as? String)
+            signal = tool == "AskUserQuestion"
+                ? .questionRequest(promptID: promptID)
+                : .permissionRequest(promptID: promptID)
         case "Notification":
             guard let type = object["notification_type"] as? String,
                   let message = object["message"] as? String, !message.isEmpty,
