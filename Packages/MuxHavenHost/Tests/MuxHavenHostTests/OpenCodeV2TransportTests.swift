@@ -128,6 +128,84 @@ struct OpenCodeV2TransportTests {
         #expect(answer["confirm"] as? Bool == true)
     }
 
+    @Test func peerPendingReadsTheSessionFormAndPermissionWrappers() async throws {
+        let (transport, fixture, session) = makeTransport(port: 12670)
+        defer { session.invalidateAndCancel() }
+        fixture.enqueue("GET", "/api/session/ses_root/form", .json("""
+        {"data":[{
+          "id":"frm_q","sessionID":"ses_root","title":"Questions",
+          "metadata":{"kind":"question"},
+          "fields":[{"key":"q0","title":"Color","description":"Pick a color","type":"string",
+            "options":[{"value":"Red","label":"Red"},{"value":"Blue","label":"Blue"}],
+            "custom":true}]
+        }]}
+        """))
+        fixture.enqueue("GET", "/api/session/ses_root/permission", .json("""
+        {"data":[
+          {"id":"per_pwd","sessionID":"ses_root","action":"shell","resources":["pwd"],"save":[]},
+          {"id":"per_secret","sessionID":"ses_root","action":"read","resources":["/etc/passwd"],"save":[]}
+        ]}
+        """))
+
+        let forms = try await transport.peerPendingForms(session: HarnessSessionID("ses_root"), until: .now + .seconds(10))
+        #expect(forms.map(\.id) == ["frm_q"])
+        #expect(forms.first?.fields.first?.question == "Pick a color")
+        let permissions = try await transport.peerPendingPermissions(session: HarnessSessionID("ses_root"), until: .now + .seconds(10))
+        #expect(permissions.count == 2)
+        #expect(permissions[0] == .answerable(OpenCodeAgentMessagePermission(
+            requestID: "per_pwd", session: HarnessSessionID("ses_root"), safe: .shellPwd)))
+        #expect(permissions[1].pending == .humanOnlyPermission)
+
+        #expect(fixture.requests.map { "\($0.method) \($0.url.path)" } == [
+            "GET /api/session/ses_root/form",
+            "GET /api/session/ses_root/permission",
+        ])
+        let expected = "Basic " + Data(("opencode:" + "synthetic-password").utf8).base64EncodedString()
+        #expect(fixture.requests.allSatisfy { $0.header("Authorization") == expected })
+    }
+
+    @Test func peerPendingStopsAtTheFirstAnswerableQuestionWithoutReadingPermissions() async throws {
+        let (transport, fixture, session) = makeTransport(port: 12671)
+        defer { session.invalidateAndCancel() }
+        fixture.enqueue("GET", "/api/session/ses_root/form", .json("""
+        {"data":[{
+          "id":"frm_q","sessionID":"ses_root","title":"Questions",
+          "metadata":{"kind":"question"},
+          "fields":[{"key":"q0","description":"Pick","type":"string","custom":true}]
+        }]}
+        """))
+
+        let pending = try await transport.peerPending(session: HarnessSessionID("ses_root"), until: .now + .seconds(10))
+        #expect(pending?.requestID == "frm_q")
+        #expect(pending?.pending?.kind == .question)
+        #expect(fixture.requests.map { "\($0.method) \($0.url.path)" } == [
+            "GET /api/session/ses_root/form",
+        ])
+    }
+
+    @Test func peerPendingFallsBackToSafePermissionOrHumanOnly() async throws {
+        let (safeTransport, safeFixture, safeSession) = makeTransport(port: 12672)
+        defer { safeSession.invalidateAndCancel() }
+        safeFixture.enqueue("GET", "/api/session/ses_root/form", .json(#"{"data":[]}"#))
+        safeFixture.enqueue("GET", "/api/session/ses_root/permission", .json("""
+        {"data":[{"id":"per_git","sessionID":"ses_root","action":"shell","resources":["git status --short"]}]}
+        """))
+        let safePending = try await safeTransport.peerPending(session: HarnessSessionID("ses_root"), until: .now + .seconds(10))
+        #expect(safePending?.summary == "git status --short")
+        #expect(safePending?.pending == AgentMessagingPending.answerablePermission(requestID: "per_git"))
+
+        let (humanOnlyTransport, humanOnlyFixture, humanOnlySession) = makeTransport(port: 12673)
+        defer { humanOnlySession.invalidateAndCancel() }
+        humanOnlyFixture.enqueue("GET", "/api/session/ses_root/form", .json(#"{"data":[]}"#))
+        humanOnlyFixture.enqueue("GET", "/api/session/ses_root/permission", .json("""
+        {"data":[{"id":"per_secret","sessionID":"ses_root","action":"read","resources":["/etc/passwd"]}]}
+        """))
+        let humanOnlyPending = try await humanOnlyTransport.peerPending(session: HarnessSessionID("ses_root"), until: .now + .seconds(10))
+        #expect(humanOnlyPending?.requestID == nil)
+        #expect(humanOnlyPending?.pending == AgentMessagingPending.humanOnlyPermission)
+        #expect(!String(describing: humanOnlyPending).contains("/etc/passwd"))
+    }
+
     @Test func forkOmitsBeforeWhenNil() async throws {
         let port = 12512
         let (transport, fixture, session) = makeTransport(port: port)

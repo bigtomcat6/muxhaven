@@ -51,6 +51,7 @@ struct ClaudePermissionHookTests {
         let request = try JSONDecoder().decode(ClaudePermissionIngress.Request.self, from: Data(requestBytes.dropLast()))
         #expect(request.version == 1)
         #expect(request.envelope == expected)
+        #expect(request.launchCredential == "test-launch-token")
         try SocketSandbox.writeFrame(ClaudePermissionIngress.Reply(requestID: request.requestID, kind: .accepted), to: permissionPeer)
         // The admission watchdog must not kill a helper waiting for a human verdict.
         try await Task.sleep(for: .milliseconds(300))
@@ -66,6 +67,56 @@ struct ClaudePermissionHookTests {
         #expect(Set(hookSpecific.keys) == ["hookEventName", "decision"])
         #expect(hookSpecific["hookEventName"] as? String == "PermissionRequest")
         #expect((decision as? [String: String]) == ["behavior": kind.rawValue])
+    }
+
+    @Test func hookWritesTheCompleteQuestionAllowAndNeverADisplaysOnlyRewrite() async throws {
+        let runtime = try makeRuntime()
+        defer { cleanup(runtime) }
+        let statusSocket = runtime.appendingPathComponent("status.sock")
+        let permissionSocket = ClaudePermissionIngress.socketURL(statusSocketURL: statusSocket)
+        let statusListener = try SocketSandbox.listen(at: statusSocket)
+        let permissionListener = try SocketSandbox.listen(at: permissionSocket)
+        defer { close(statusListener); close(permissionListener) }
+        let payload = Data(#"""
+        {"hook_event_name":"PermissionRequest","session_id":"synthetic","prompt_id":"prompt-1","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"Red","description":"Warm"},{"label":"Blue","description":"Cool","preview":"# Blue"}],"multiSelect":false}]}}
+        """#.utf8)
+        let answers = try #require(ClaudePermissionIngress.QuestionAnswers(
+            questions: [.init(
+                question: "Which color?", header: "Color",
+                options: [.init(label: "Red", description: "Warm", preview: nil),
+                          .init(label: "Blue", description: "Cool", preview: "# Blue")],
+                multiSelect: false)],
+            answers: ["Blue"]))
+        let id = TerminalSessionID()
+        let child = try startHook(input: payload, environment: try environment(id: id, statusSocket: statusSocket, runtime: runtime))
+
+        let statusPeer = try SocketSandbox.accept(statusListener, until: .now + .seconds(5))
+        _ = try SocketSandbox.readAll(statusPeer, until: .now + .seconds(5))
+        close(statusPeer)
+
+        let peer = try SocketSandbox.accept(permissionListener, until: .now + .seconds(5))
+        defer { close(peer) }
+        let requestBytes = try SocketSandbox.readFrame(peer, until: .now + .seconds(5))
+        let request = try JSONDecoder().decode(ClaudePermissionIngress.Request.self, from: Data(requestBytes.dropLast()))
+        try SocketSandbox.writeFrame(ClaudePermissionIngress.Reply(
+            requestID: request.requestID, kind: .accepted), to: peer)
+        try SocketSandbox.writeFrame(ClaudePermissionIngress.Reply(
+            version: ClaudePermissionIngress.QuestionAnswers.replyVersion,
+            requestID: request.requestID, kind: .allow, questionAnswers: answers), to: peer)
+
+        let result = try finishHook(child)
+        #expect(result.status == 0)
+        #expect(result.error.isEmpty)
+        let expected = try #require(answers.hookOutput)
+        #expect(result.output == expected)
+        let object = try #require(JSONSerialization.jsonObject(with: result.output) as? [String: Any])
+        let hook = try #require(object["hookSpecificOutput"] as? [String: Any])
+        let decision = try #require(hook["decision"] as? [String: Any])
+        let updated = try #require(decision["updatedInput"] as? [String: Any])
+        #expect(Set(updated.keys) == ["questions", "answers"])
+        #expect(Set(decision.keys) == ["behavior", "updatedInput"])
+        #expect(!result.output.contains(Data(#""response""#.utf8)))
+        #expect(!result.output.contains(Data(#""tool_use_id""#.utf8)))
     }
 
     enum FailOpen: String, Sendable, CaseIterable {
@@ -300,10 +351,12 @@ struct ClaudePermissionHookTests {
 
     enum InvalidClientReply: String, Sendable, CaseIterable {
         case wrongVersion, wrongRequestID, verdictBeforeAck, unavailable, unavailableAfterAck, malformed, eofAfterAck
+        case questionAnswerWithoutPayload, questionAnswerAnswersOnly
     }
 
     enum ClientReplyMode: Sendable {
         case verdict(ClaudePermissionIngress.Reply.Kind)
+        case questionAnswer(ClaudePermissionIngress.QuestionAnswers)
         case invalid(InvalidClientReply)
         case ackThenHold
     }
@@ -346,11 +399,46 @@ struct ClaudePermissionHookTests {
         #expect(elapsed >= .milliseconds(80) && elapsed < .seconds(1), "The ACK must restart a bounded human wait")
     }
 
+    @Test func clientReturnsTypedQuestionAnswersSeparateFromPlainVerdicts() throws {
+        let runtime = try makeRuntime()
+        defer { cleanup(runtime) }
+        let socket = ClaudePermissionIngress.socketURL(statusSocketURL: runtime.appendingPathComponent("status.sock"))
+        let listener = try SocketSandbox.listen(at: socket)
+        defer { close(listener) }
+        let answers = try #require(ClaudePermissionIngress.QuestionAnswers(
+            questions: [.init(
+                question: "Which color?", header: "Color",
+                options: [.init(label: "Red", description: "Warm", preview: nil),
+                          .init(label: "Blue", description: "Cool", preview: "# Blue")],
+                multiSelect: false)],
+            answers: ["Blue"]))
+        let request = request()
+        let reply = try exchange(request, socket: socket, listener: listener,
+                                 mode: .questionAnswer(answers))
+        #expect(reply?.kind == .allow)
+        #expect(reply?.isQuestionAnswer == true)
+        #expect(reply?.questionAnswers == answers)
+        #expect(reply?.isValid == true)
+
+        // The compatibility API only returns plain permit/deny verdicts and
+        // deliberately refuses to reduce a typed answer to a bare allow.
+        let compatibility = try compatibilityDecide(request, socket: socket, listener: listener,
+                                                    mode: .questionAnswer(answers))
+        #expect(compatibility == nil, "compatibility returned \(String(describing: compatibility))")
+    }
+
     /// Runs a synthetic Host peer on its own thread so a blocked `accept` cannot
     /// starve the synchronous client through the cooperative thread pool.
-    private func decide(_ request: ClaudePermissionIngress.Request, socket: URL, listener: Int32,
-                        mode: ClientReplyMode,
-                        identity: String? = nil) throws -> ClaudePermissionIngress.Reply.Kind? {
+    private func exchange(_ request: ClaudePermissionIngress.Request, socket: URL, listener: Int32,
+                          mode: ClientReplyMode,
+                          identity: String? = nil,
+                          using client: (ClaudePermissionIngress.Request, URL, String,
+                                         ContinuousClock.Instant) -> ClaudePermissionIngress.Reply?
+                            = { request, socket, identity, deadline in
+                                ClaudePermissionIngressClient.reply(
+                                    request, to: socket, expectedHostIdentity: identity,
+                                    until: deadline, humanTimeout: .milliseconds(100))
+                            }) throws -> ClaudePermissionIngress.Reply? {
         let expectedHostIdentity: String
         if let identity { expectedHostIdentity = identity }
         else { expectedHostIdentity = try #require(ClaudePermissionIngress.localHostIdentity()) }
@@ -373,6 +461,15 @@ struct ClaudePermissionHookTests {
                     reply.append(try JSONEncoder().encode(ClaudePermissionIngress.Reply(requestID: request.requestID, kind: kind)))
                     reply.append(0x0A)
                     try SocketSandbox.writeAll(reply, to: peer)
+                case let .questionAnswer(answers):
+                    var reply = try JSONEncoder().encode(ack)
+                    reply.append(0x0A)
+                    reply.append(try JSONEncoder().encode(ClaudePermissionIngress.Reply(
+                        version: ClaudePermissionIngress.QuestionAnswers.replyVersion,
+                        requestID: request.requestID, kind: .allow,
+                        questionAnswers: answers)))
+                    reply.append(0x0A)
+                    try SocketSandbox.writeAll(reply, to: peer)
                 case let .invalid(invalid):
                     switch invalid {
                     case .wrongVersion:
@@ -392,6 +489,19 @@ struct ClaudePermissionHookTests {
                         try SocketSandbox.writeFrame(ack, to: peer)
                         close(peer)
                         peerClosed = true
+                    case .questionAnswerWithoutPayload:
+                        try SocketSandbox.writeFrame(ack, to: peer)
+                        let frame: [String: Any] = ["version": 2,
+                                                    "requestID": request.requestID.uuidString,
+                                                    "kind": "allow"]
+                        try SocketSandbox.writeAll(try JSONSerialization.data(withJSONObject: frame) + Data([0x0A]), to: peer)
+                    case .questionAnswerAnswersOnly:
+                        try SocketSandbox.writeFrame(ack, to: peer)
+                        let frame: [String: Any] = ["version": 2,
+                                                    "requestID": request.requestID.uuidString,
+                                                    "kind": "allow",
+                                                    "questionAnswers": ["questions": [], "answers": ["Blue"]]]
+                        try SocketSandbox.writeAll(try JSONSerialization.data(withJSONObject: frame) + Data([0x0A]), to: peer)
                     }
                 case .ackThenHold:
                     try SocketSandbox.writeFrame(ack, to: peer)
@@ -403,11 +513,33 @@ struct ClaudePermissionHookTests {
             }
         }
         thread.start()
-        let result = ClaudePermissionIngressClient.decide(request, to: socket,
-                                                          expectedHostIdentity: expectedHostIdentity,
-                                                          until: deadline, humanTimeout: .milliseconds(100))
+        let result = client(request, socket, expectedHostIdentity, deadline)
         try outcome.wait()
         return result
+    }
+
+    private func decide(_ request: ClaudePermissionIngress.Request, socket: URL, listener: Int32,
+                        mode: ClientReplyMode,
+                        identity: String? = nil) throws -> ClaudePermissionIngress.Reply.Kind? {
+        try exchange(request, socket: socket, listener: listener, mode: mode, identity: identity)
+            .flatMap { reply in
+                if reply.kind == .deny { return .deny }
+                if reply.kind == .allow, reply.questionAnswers == nil { return .allow }
+                return nil
+            }
+    }
+
+    private func compatibilityDecide(_ request: ClaudePermissionIngress.Request, socket: URL,
+                                     listener: Int32, mode: ClientReplyMode,
+                                     identity: String? = nil)
+        throws -> ClaudePermissionIngress.Reply.Kind? {
+        try exchange(request, socket: socket, listener: listener, mode: mode, identity: identity,
+                     using: { request, socket, identity, deadline in
+            guard let kind = ClaudePermissionIngressClient.decide(
+                request, to: socket, expectedHostIdentity: identity, until: deadline,
+                humanTimeout: .milliseconds(100)) else { return nil }
+            return ClaudePermissionIngress.Reply(requestID: request.requestID, kind: kind)
+        }).map(\.kind)
     }
 
     @Test func clientRejectsMissingOrMalformedHostIdentityWithoutConnecting() throws {
@@ -484,6 +616,7 @@ struct ClaudePermissionHookTests {
                 MuxHavenEnvironment.statusSocket: statusSocket.path,
                 MuxHavenEnvironment.terminalRuntime: runtime.path,
                 MuxHavenEnvironment.hook: Self.executable.path,
+                MuxHavenEnvironment.agentMessagingToken: "test-launch-token",
                 ClaudePermissionIngress.hostIdentityEnvironmentKey: identity]
     }
 

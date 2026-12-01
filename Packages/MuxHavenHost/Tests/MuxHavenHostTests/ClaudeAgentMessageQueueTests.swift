@@ -19,7 +19,7 @@ struct ClaudeAgentMessageQueueTests {
                          target: TerminalSessionID? = nil,
                          live: Bool = true, permission: Bool = false) -> String? {
         queue.dequeue(for: event, terminal: target ?? terminal,
-                      isLiveLaunch: live, hasPendingPermission: permission)
+                      isLiveLaunch: live, hasPendingRequest: permission)
     }
 
     @Test func queuedMessagesDeliverInOrderAndAreRemovedBeforeReturning() {

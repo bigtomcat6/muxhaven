@@ -73,7 +73,11 @@ enum ClaudePermissionPayload {
     /// refused instead of sanitized so the rendered text always equals the
     /// admitted command or path. Empty and over-budget text is never truncated.
     static func printable(_ text: String) -> String? {
-        guard !text.isEmpty, text.utf8.count <= maximumSummaryBytes else { return nil }
+        printable(text, maximumBytes: maximumSummaryBytes)
+    }
+
+    static func printable(_ text: String, maximumBytes: Int) -> String? {
+        guard !text.isEmpty, text.utf8.count <= maximumBytes else { return nil }
         for scalar in text.unicodeScalars {
             let value = scalar.value
             if scalar == " " { continue }

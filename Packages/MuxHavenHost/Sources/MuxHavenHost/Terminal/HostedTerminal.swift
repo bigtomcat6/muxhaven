@@ -12,6 +12,14 @@ import Darwin
 import Glibc
 #endif
 
+/// The exact wait a resolving Stop retired, plus whether one queued item was
+/// committed. A cleared wait is returned even when the queue is empty so the
+/// Host can release its helper/watch with the exact request identity.
+struct ClaudeStopDequeueResult: Equatable {
+    let dequeued: Bool
+    let clearedRequestID: UUID?
+}
+
 /// The unchecked boundary is this serial queue; no emulator or process reference escapes it.
 final class HostedTerminal: @unchecked Sendable {
     private let queue = DispatchQueue(label: "MuxHaven.hosted-terminal")
@@ -101,17 +109,82 @@ final class HostedTerminal: @unchecked Sendable {
     func currentClaudePermission() -> ClaudePermissionRequest? {
         queue.sync { state?.statusRouter.managedClaudePermission?.request }
     }
+    func currentClaudeQuestion() -> TerminalStatusRouter.PendingClaudeQuestion? {
+        queue.sync { state?.statusRouter.managedClaudeQuestion }
+    }
+    func claudePeerState() -> (binding: TerminalStatusRouter.ClaudeBinding, agent: AgentStatus, wait: UUID?)? {
+        queue.sync {
+            guard let state, state.session.process.isLive,
+                  let binding = state.statusRouter.liveClaudeBinding,
+                  let agent = state.statusRouter.activity?.status.agent else { return nil }
+            return (binding, agent, state.statusRouter.managedClaudePermission?.requestID
+                    ?? state.statusRouter.managedClaudeQuestion?.requestID)
+        }
+    }
+    func withClaudeNoticeOrigin(_ binding: TerminalStatusRouter.ClaudeBinding, wait: UUID?,
+                               submit: () throws -> Void) rethrows -> Bool {
+        try queue.sync {
+            guard let state, state.session.process.isLive,
+                  state.statusRouter.liveClaudeBinding == binding else { return false }
+            if let wait {
+                let router = state.statusRouter
+                guard router.activity?.status.agent == .waitingForInput,
+                      (router.managedClaudePermission?.requestID ?? router.managedClaudeQuestion?.requestID) == wait
+                else { return false }
+            }
+            try submit()
+            return true
+        }
+    }
+    @discardableResult
+    func offerClaudeQuestion(requestID: UUID, event: ClaudeManagedEvent,
+                             detail: ClaudeQuestionDetail, acknowledge: () -> Bool) -> Bool {
+        queue.sync {
+            guard let state else { return false }
+            return state.statusRouter.offerClaudeQuestion(
+                requestID: requestID, event: event, detail: detail, acknowledge: acknowledge)
+        }
+    }
+    @discardableResult
+    func answerClaudeQuestion(requestID: UUID, answers: [String],
+                              commit: (ClaudePermissionIngress.QuestionAnswers) -> Bool) -> Bool {
+        queue.sync {
+            state?.statusRouter.answerClaudeQuestion(
+                requestID: requestID, answers: answers, commit: commit) ?? false
+        }
+    }
 
-    func withCurrentClaudeStopSession(_ session: HarnessSessionID, dequeue: () -> Bool) -> Bool {
+    /// A resolving Stop may arrive before its status frame. When it matches the
+    /// exact current launch/session/prompt wait, apply that same Stop once so
+    /// the wait is retired, then drain the already-verified queue item. An
+    /// unrelated or stale Stop never retires another wait.
+    func withCurrentClaudeStopSession(_ event: ClaudeManagedEvent,
+                                      binding: TerminalStatusRouter.ClaudeBinding,
+                                      dequeue: () -> Bool) -> ClaudeStopDequeueResult {
         queue.sync {
             guard let state, state.session.process.isLive,
                   let activity = state.session.activity, activity.harness == .claudeCode,
-                  !activity.ended, activity.status.boundSession == session,
-                  activity.status.monitoring != .lost, activity.status.agent != .waitingForInput,
+                  !activity.ended, activity.status.boundSession == event.session,
+                  activity.status.monitoring != .lost,
                   let managed = state.statusRouter.managedClaudeSession,
-                  managed.sessionID == session, managed.state != .ended,
-                  state.statusRouter.managedClaudePermission == nil else { return false }
-            return dequeue()
+                  managed.sessionID == event.session, managed.state != .ended else {
+                return ClaudeStopDequeueResult(dequeued: false, clearedRequestID: nil)
+            }
+            let router = state.statusRouter
+            guard router.liveClaudeBinding == binding else {
+                return ClaudeStopDequeueResult(dequeued: false, clearedRequestID: nil)
+            }
+            let cleared = router.managedClaudePermission?.requestID ?? router.managedClaudeQuestion?.requestID
+            guard router.receiveManagedClaudeStop(event) else {
+                return ClaudeStopDequeueResult(dequeued: false, clearedRequestID: nil)
+            }
+            guard router.managedClaudePermission == nil,
+                  router.managedClaudeQuestion == nil,
+                  let current = state.session.activity,
+                  current.status.agent != .waitingForInput else {
+                return ClaudeStopDequeueResult(dequeued: false, clearedRequestID: cleared)
+            }
+            return ClaudeStopDequeueResult(dequeued: dequeue(), clearedRequestID: cleared)
         }
     }
     /// Writes the exact helper decision inside the terminal queue, then clears
@@ -572,6 +645,10 @@ final class HostedTerminal: @unchecked Sendable {
                 self.statusRouter.ingressLost()
             })
             do {
+                // Child PTYs never inherit the Host launch's peer-answer
+                // opt-in, including a value supplied by a saved launch spec.
+                environment.removeValue(
+                    forKey: AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey)
                 try Self.validateLaunch(launchSpec)
                 if managedClaudeLaunch {
                     // Claude's configured transcript root is the only place an

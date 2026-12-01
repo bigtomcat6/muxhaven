@@ -382,6 +382,68 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
             .filter { $0.owner == .global }
     }
 
+    /// Peer-only pending question discovery for the exact session root. The
+    /// native `forms(session:)` result is unchanged and keeps custom fields on
+    /// its TUI fallback.
+    func peerPendingForms(session: HarnessSessionID,
+                          until deadline: ContinuousClock.Instant) async throws
+        -> [OpenCodeAgentMessageQuestionForm] {
+        let data = try await boundedPeerCall(
+            path: path(["api", "session", session.rawValue, "form"]),
+            timeout: try timeout(until: deadline)
+        )
+        return try OpenCodeV2Decoding.peerForms(data, session: session)
+    }
+
+    /// Peer-only pending permission discovery. Both safe and human-only
+    /// candidates are returned; provider resources never leave this boundary
+    /// for a human-only candidate.
+    func peerPendingPermissions(session: HarnessSessionID,
+                                until deadline: ContinuousClock.Instant) async throws
+        -> [OpenCodeAgentMessagePermissionCandidate] {
+        let data = try await boundedPeerCall(
+            path: path(["api", "session", session.rawValue, "permission"]),
+            timeout: try timeout(until: deadline)
+        )
+        return try OpenCodeV2Decoding.peerPermissions(data, session: session)
+    }
+
+    /// One bounded read of the target's pending work. A question is preferred;
+    /// otherwise the first safe permission or a content-free human-only marker.
+    /// The permission route is not read when a question is already answerable.
+    func peerPending(session: HarnessSessionID,
+                     until deadline: ContinuousClock.Instant) async throws -> OpenCodeAgentMessagePending? {
+        let forms = try await peerPendingForms(session: session, until: deadline)
+        if let form = forms.first { return .question(form) }
+        let permissions = try await peerPendingPermissions(session: session, until: deadline)
+        if let permission = permissions.compactMap({ candidate -> OpenCodeAgentMessagePermission? in
+            guard case .answerable(let permission) = candidate else { return nil }
+            return permission
+        }).first {
+            return .permission(permission)
+        }
+        guard let first = permissions.first, let id = first.noticeID else { return nil }
+        return .humanOnlyPermission(id: id)
+    }
+
+    /// Pending metadata is display data, not a transcript. Keep one bounded
+    /// read so a misbehaving provider cannot turn discovery into an unbounded
+    /// allocation before the typed decode runs.
+    private func boundedPeerCall(path: String, timeout: TimeInterval) async throws -> Data {
+        let data = try await call(path: path, timeout: timeout)
+        guard data.count <= 1_048_576 else {
+            throw OpenCodeV2TransportError.malformedResponse
+        }
+        return data
+    }
+
+    private func timeout(until deadline: ContinuousClock.Instant) throws -> TimeInterval {
+        let remaining = ContinuousClock.now.duration(to: deadline).components
+        let timeout = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+        guard timeout > 0 else { throw OpenCodeServiceError.startupTimedOut }
+        return timeout
+    }
+
     func inbox(_ session: HarnessSessionID) async throws -> [OpenCodeQueuedPrompt] {
         let data = try await call(path: path(["api", "session", session.rawValue, "inbox"]))
         let page = try JSONDecoder().decode(WireInboxPage.self, from: data)

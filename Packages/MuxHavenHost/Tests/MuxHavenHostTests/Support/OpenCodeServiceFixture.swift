@@ -104,7 +104,9 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                      contextFailID: String? = nil,
                      commentInterval: Double? = nil, interruptHold: Bool = false,
                      controlRejectKinds: [String] = [], slowInterpreterStartup: Bool = false,
-                     startupGate: Bool = false, sessionParents: [String: String] = [:]) throws -> OpenCodeServiceFixture {
+                     startupGate: Bool = false, sessionParents: [String: String] = [:],
+                     pendingForm: String? = nil, pendingPermission: String? = nil,
+                     formReplyStatus: String = "204", permissionReplyStatus: String = "204") throws -> OpenCodeServiceFixture {
         try .init(mode: mode, version: version, wireTextBytes: wireTextBytes, tuiReport: tuiReport,
                   tuiTabs: tuiTabs, tuiSelected: tuiSelected, activeSessionID: activeSessionID,
                   tuiReportDelay: tuiReportDelay, tuiOutcome: tuiOutcome, tuiChild: tuiChild,
@@ -114,7 +116,9 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                   logFloor: logFloor, logMissing: logMissing,
                    contextFailID: contextFailID, commentInterval: commentInterval, interruptHold: interruptHold,
                    controlRejectKinds: controlRejectKinds, slowInterpreterStartup: slowInterpreterStartup,
-                   startupGate: startupGate, sessionParents: sessionParents)
+                   startupGate: startupGate, sessionParents: sessionParents,
+                   pendingForm: pendingForm, pendingPermission: pendingPermission,
+                   formReplyStatus: formReplyStatus, permissionReplyStatus: permissionReplyStatus)
     }
     private init(mode: String, version: String, wireTextBytes: Int?, tuiReport: Bool,
                  tuiTabs: [String], tuiSelected: String?, activeSessionID: String?, tuiReportDelay: Double,
@@ -124,7 +128,9 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                  logFloor: Int?, logMissing: Bool, contextFailID: String?, commentInterval: Double?,
                  interruptHold: Bool,
                   controlRejectKinds: [String], slowInterpreterStartup: Bool,
-                   startupGate: Bool, sessionParents: [String: String]) throws {
+                   startupGate: Bool, sessionParents: [String: String],
+                   pendingForm: String?, pendingPermission: String?,
+                   formReplyStatus: String, permissionReplyStatus: String) throws {
         root = try PrivateRuntimeDirectory.prepare(at: FileManager.default.temporaryDirectory.appendingPathComponent("srv-" + UUID().uuidString.prefix(8)))
         executable = root.appendingPathComponent("opencode")
         let gate = sseHold ? root.appendingPathComponent("sse-gate") : nil
@@ -144,6 +150,10 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                 decoding: try JSONSerialization.data(withJSONObject: sessionParents, options: [.sortedKeys]),
                 as: UTF8.self)
         }
+        if let pendingForm { values["FAKE_PENDING_FORM"] = pendingForm }
+        if let pendingPermission { values["FAKE_PENDING_PERMISSION"] = pendingPermission }
+        values["FAKE_FORM_REPLY_STATUS"] = formReplyStatus
+        values["FAKE_PERMISSION_REPLY_STATUS"] = permissionReplyStatus
         if tuiReport { values["FAKE_TUI_REPORT"] = "1" }
         if !tuiTabs.isEmpty { values["FAKE_TUI_TABS"] = tuiTabs.joined(separator: ",") }
         if let tuiSelected { values["FAKE_TUI_SELECTED"] = tuiSelected }
@@ -465,6 +475,14 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                     if parts[2] in parents: info['parentID']=parents[parts[2]]
                     self.send_json({'data':info}); return
                 if len(parts)==4 and parts[:2]==['api','session'] and parts[3] in ('permission','form','inbox'):
+                    if parts[3]=='form':
+                        value=os.environ.get('FAKE_PENDING_FORM','')
+                        if mode in ('wire','wire-gap','wire-foreign') or value: record('get:'+self.path)
+                        self.send_json({'data':[json.loads(value)] if value else []}); return
+                    if parts[3]=='permission':
+                        value=os.environ.get('FAKE_PENDING_PERMISSION','')
+                        if mode in ('wire','wire-gap','wire-foreign') or value: record('get:'+self.path)
+                        self.send_json({'data':[json.loads(value)] if value else []}); return
                     self.send_json({'data':[]}); return
                 if len(parts)==4 and parts[:2]==['api','session'] and parts[3]=='message':
                     if mode!='wire':
@@ -516,7 +534,13 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                 if length: self.rfile.read(length)
                 self.send_json({'data':{}})
             def do_POST(self):
+                length=int(self.headers.get('Content-Length','0'))
+                request_body=self.rfile.read(length) if length else b''
+                path=self.path.split('?')[0]
+                parts=[p for p in path.split('/') if p]
                 record('interrupt:'+self.path)
+                if len(parts)>=6 and parts[:2]==['api','session'] and parts[3] in ('form','permission'):
+                    record('reply-body:'+path+':'+request_body.decode('utf-8','replace'))
                 diagnose('POST:entry')
                 if mode=='hold-interrupt':
                     diagnose('POST:hold')
@@ -526,6 +550,18 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                 if gate and self.path.split('?')[0].endswith('/interrupt'):
                     record('interrupt-held:'+self.path)
                     while not os.path.exists(gate): time.sleep(.01)
+                if len(parts)==6 and parts[:2]==['api','session'] and parts[3]=='form' and parts[5]=='reply':
+                    status=os.environ.get('FAKE_FORM_REPLY_STATUS','204')
+                    if status=='drop':
+                        self.close_connection=True
+                        return
+                    self.send_response(int(status)); self.send_header('Content-Length','0'); self.end_headers(); return
+                if len(parts)==6 and parts[:2]==['api','session'] and parts[3]=='permission' and parts[5]=='reply':
+                    status=os.environ.get('FAKE_PERMISSION_REPLY_STATUS','204')
+                    if status=='drop':
+                        self.close_connection=True
+                        return
+                    self.send_response(int(status)); self.send_header('Content-Length','0'); self.end_headers(); return
                 if mode=='wire' and self.path.split('?')[0]=='/api/session':
                     self.send_json({'data':{'id':'ses_home','location':{'directory':os.getcwd()}}}); return
                 if mode=='slow-interrupt-failure':
