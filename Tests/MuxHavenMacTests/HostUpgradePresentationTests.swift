@@ -225,7 +225,13 @@ struct HostUpgradePresentationTests {
             // the prior informational feedback must not outlive that row.
             let replacement = TerminalSession(title: "Replacement", workingDirectory: "/tmp",
                                               harness: .shell, recordID: source.recordID)
-            model.apply([replacement])
+            // Step-2 selection now exposes the connected catalogue's revision.
+            // Deliver the new lifetime through that same local presentation
+            // contract at a newer revision so the freshness guard accepts it.
+            let latest = try #require(await fixture.facade.sessionCatalogue())
+            model.applyCatalogue(SessionCatalogue(
+                sessions: [replacement], retired: latest.retired,
+                revision: try #require(latest.revision) + 1))
             #expect(model.hostUpgradeNotice == nil)
             model.explainHostUpgrade(source)
             #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeOwnershipUnknown)
