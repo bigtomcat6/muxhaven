@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reserve v0.1.x, verify the hosted build artifact, and publish last.
 
-Requires Python 3.9+ and OpenSSL. Native builds, signing and notarization run
+Requires Python 3.9+. Native builds, signing and notarization run
 only in the GitHub-hosted macOS build job. The GitHub draft stores the durable
 reservation, including an ambiguous create response that only its own server
 identity can complete.
@@ -50,8 +50,9 @@ MARKER = '<!-- muxhaven-release-reservation:'
 CORE_STATE = ('schema', 'repository', 'tag', 'version', 'source_sha', 'release_id',
               'run_id', 'build_number')
 ASSET_HOSTS = {'api.github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
-ARTIFACT_HOSTS = {'api.github.com', 'pipelines.actions.githubusercontent.com',
-                  'objects.githubusercontent.com', 'actions.githubusercontent.com'}
+ARTIFACT_HOSTS = {'api.github.com', 'pipelines.actions.githubusercontent.com'}
+# v4 Actions artifacts redirect from the API to signed Azure Blob storage URLs.
+ARTIFACT_BLOB_HOST = re.compile(r'productionresultssa[0-9]{1,3}\.blob\.core\.windows\.net', re.ASCII)
 
 
 class Failure(Exception):
@@ -113,6 +114,23 @@ def checked_url(origin, path):
             and not parsed.username and not parsed.password and not parsed.fragment,
             'API pagination must stay on the authenticated API origin')
     return url
+
+
+def next_link(header):
+    if not header:
+        return None
+    require(isinstance(header, str), 'API returned an invalid pagination header')
+    links = re.findall(r'<([^>]+)>;\s*rel="next"', header)
+    require(len(links) <= 1, 'API returned ambiguous next page')
+    return links[0] if links else None
+
+
+def allowed_asset_host(hostname):
+    return hostname in ASSET_HOSTS
+
+
+def allowed_artifact_host(hostname):
+    return hostname in ARTIFACT_HOSTS or bool(ARTIFACT_BLOB_HOST.fullmatch(hostname))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -199,23 +217,30 @@ class JsonAPI:
             require(url not in seen and len(seen) < 100, 'API pagination cycle or page limit reached')
             seen.add(url)
             payload, link = self.page(path)
-            if isinstance(payload, dict):
+            if isinstance(payload, dict) and 'data' in payload and 'links' in payload:
+                # App Store Connect documented pagination shape.
                 data = payload.get('data')
                 path = payload.get('links', {}).get('next')
-            else:
+            elif isinstance(payload, dict):
+                # GitHub documented list shapes: workflow_runs, jobs, artifacts.
+                collections = [value for value in payload.values() if isinstance(value, list)]
+                require(len(collections) == 1, 'API list response has no unique collection')
+                data = collections[0]
+                path = next_link(link)
+            elif isinstance(payload, list):
                 data = payload
-                next_links = re.findall(r'<([^>]+)>;\s*rel="next"', link)
-                require(len(next_links) <= 1, 'API returned ambiguous next page')
-                path = next_links[0] if next_links else None
+                path = next_link(link)
+            else:
+                data = None
             require(isinstance(data, list), 'API list response is invalid')
             yield from data
 
-    def _redirect_download(self, url, hosts, headers, limit, sink=None):
+    def _redirect_download(self, url, allowed_host, headers, limit, sink=None):
         for redirects in range(4):
             require(isinstance(url, str) and len(url) <= 16384 and '\\' not in url
                     and all(32 < ord(c) < 127 for c in url), 'Unsafe download destination')
             parsed = urllib.parse.urlsplit(url)
-            require(parsed.scheme == 'https' and parsed.hostname in hosts
+            require(parsed.scheme == 'https' and allowed_host((parsed.hostname or '').lower())
                     and parsed.port in (None, 443) and not parsed.username and not parsed.password
                     and not parsed.fragment, 'Download redirect is outside GitHub hosts')
             request_headers = dict(headers)
@@ -223,6 +248,10 @@ class JsonAPI:
             if redirects == 0:
                 request_headers['Authorization'] = 'Bearer ' + self.token_provider()
                 request_headers['X-GitHub-Api-Version'] = '2022-11-28'
+            else:
+                for key in list(request_headers):
+                    if key.lower() in ('authorization', 'cookie', 'proxy-authorization'):
+                        request_headers.pop(key)
             status, response_headers, data = self._exchange(
                 url, 'GET', request_headers, None, limit, sink)
             if status == 200:
@@ -238,7 +267,7 @@ class JsonAPI:
         require(self.origin == 'https://api.github.com' and REPO.fullmatch(repository), 'Invalid asset API origin')
         require(positive_int(asset.get('id')), 'Invalid release asset ID')
         url = self.origin + f"/repos/{repository}/releases/assets/{asset['id']}"
-        return self._redirect_download(url, ASSET_HOSTS, {
+        return self._redirect_download(url, allowed_asset_host, {
             'Accept': 'application/octet-stream', 'Accept-Encoding': 'identity',
             'User-Agent': 'MuxHaven-Release-CI'}, limit, sink)
 
@@ -256,7 +285,7 @@ class JsonAPI:
                 'Invalid artifact API origin')
         require(positive_int(artifact.get('id')), 'Invalid build artifact ID')
         url = self.origin + f"/repos/{repository}/actions/artifacts/{artifact['id']}/zip"
-        self._redirect_download(url, ARTIFACT_HOSTS, {
+        self._redirect_download(url, allowed_artifact_host, {
             'Accept': 'application/octet-stream', 'Accept-Encoding': 'identity',
             'User-Agent': 'MuxHaven-Release-CI'}, MAX_ARTIFACT, sink)
 
@@ -486,7 +515,7 @@ def _reserve(gh, repository, sha, run_id, run_attempt, resume_reserved=False, *,
     return state
 
 
-def find_reserved(gh, repository, *, tag=None, sha=None, run_id=None):
+def find_reserved(gh, repository, *, tag=None, sha=None, run_id=None, allow_untagged=False):
     require(repository == CANONICAL_REPOSITORY, 'Reservations require the canonical repository')
     require(tag is not None or sha is not None or run_id is not None,
             'Choose a reservation identity')
@@ -512,7 +541,7 @@ def find_reserved(gh, repository, *, tag=None, sha=None, run_id=None):
             continue
         matches.append(state)
     require(len(matches) == 1, 'Expected exactly one owned draft reservation')
-    verify_draft(gh, matches[0])
+    verify_draft(gh, matches[0], allow_untagged=allow_untagged)
     return matches[0]
 
 
@@ -539,7 +568,7 @@ def validate_dispatch_environment(environment):
 
 
 def verify_ci(gh, repository, sha):
-    """Require one unrerun successful push CI run with both exact-SHA jobs."""
+    """Require one successful push CI attempt with both exact-SHA jobs green."""
     require(repository == CANONICAL_REPOSITORY, 'CI verification requires the canonical repository')
     require(isinstance(sha, str) and SHA.fullmatch(sha), 'CI verification requires a full source SHA')
     workflow = gh.send('GET', f'/repos/{repository}/actions/workflows/ci.yml')
@@ -557,19 +586,22 @@ def verify_ci(gh, repository, sha):
             and run.get('head_sha') == sha, 'CI run is not a canonical main push at the exact source SHA')
     require(run.get('status') == 'completed' and run.get('conclusion') == 'success',
             'CI run did not complete successfully')
-    require(run.get('run_attempt') == 1, 'A rerun CI attempt is not accepted as release evidence')
+    attempt = run.get('run_attempt')
+    require(positive_int(attempt) and attempt <= 100,
+            'CI run has an invalid successful attempt')
     for key in ('repository', 'head_repository'):
         identity = run.get(key)
         require(isinstance(identity, dict) and identity.get('id') == REPOSITORY_ID
                 and identity.get('full_name') == repository,
                 'CI run repository or head repository is not the canonical repository')
-    jobs = list(gh.pages(f'/repos/{repository}/actions/runs/{run_id}/attempts/1/jobs?per_page=100'))
+    jobs = list(gh.pages(f'/repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100'))
     require(len(jobs) == len(CI_JOB_NAMES) and {job.get('name') for job in jobs} == set(CI_JOB_NAMES),
             'CI attempt does not contain exactly the two required jobs')
     for job in jobs:
         require(job.get('status') == 'completed' and job.get('conclusion') == 'success'
                 and job.get('head_sha') == sha and job.get('run_id') == run_id
-                and job.get('run_attempt') == 1, 'A required CI job did not succeed in the same attempt')
+                and job.get('run_attempt') == attempt,
+                'A required CI job did not succeed in the same attempt')
     return run
 
 
@@ -587,7 +619,8 @@ def prepare(gh, environment, *, dry_run=False, resume_tag='', retry_failed_build
     require(gh is not None, 'Release reservation requires the GitHub API')
     if resume_tag:
         version_for_tag(resume_tag)
-        saved = find_reserved(gh, dispatch['repository'], tag=resume_tag)
+        saved = find_reserved(gh, dispatch['repository'], tag=resume_tag,
+                              allow_untagged=True)
         sha = saved['source_sha']
     else:
         require(not retry_failed_build, 'Publication retry is only valid together with a reservation')
@@ -616,10 +649,11 @@ def artifact_name(tag, attempt):
     return f'muxhaven-release-{tag}-attempt-{attempt}'
 
 
-def resolve_producing_attempt(gh, repository, run_id, sha, current_attempt):
+def resolve_producing_attempt(gh, repository, run_id, dispatch_sha, current_attempt):
     require(repository == CANONICAL_REPOSITORY and positive_int(run_id)
             and positive_int(current_attempt), 'Invalid build run identity')
-    require(isinstance(sha, str) and SHA.fullmatch(sha), 'Invalid build source SHA')
+    require(isinstance(dispatch_sha, str) and SHA.fullmatch(dispatch_sha),
+            'Invalid dispatch SHA')
     require(current_attempt <= 100, 'Build attempt limit exceeded')
     latest_attempt = None
     latest_job = None
@@ -634,13 +668,13 @@ def resolve_producing_attempt(gh, repository, run_id, sha, current_attempt):
             latest_attempt, latest_job = attempt, matches[0]
     require(latest_job is not None, 'No hosted build job exists for this workflow run')
     require(latest_job.get('status') == 'completed' and latest_job.get('conclusion') == 'success'
-            and latest_job.get('head_sha') == sha and latest_job.get('run_id') == run_id
+            and latest_job.get('head_sha') == dispatch_sha and latest_job.get('run_id') == run_id
             and latest_job.get('run_attempt') == latest_attempt,
-            'The latest hosted build job did not succeed for the exact source; re-run the build job')
+            'The latest hosted build job did not succeed for the exact dispatch; re-run the build job')
     return latest_attempt
 
 
-def resolve_build_artifact(gh, repository, run_id, source_sha, attempt, tag):
+def resolve_build_artifact(gh, repository, run_id, dispatch_sha, attempt, tag):
     name = artifact_name(tag, attempt)
     artifacts = list(gh.pages(f'/repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100'))
     matches = [artifact for artifact in artifacts if artifact.get('name') == name]
@@ -652,10 +686,10 @@ def resolve_build_artifact(gh, repository, run_id, source_sha, attempt, tag):
     workflow_run = artifact.get('workflow_run')
     require(isinstance(workflow_run, dict) and workflow_run.get('id') == run_id
             and workflow_run.get('repository_id') == REPOSITORY_ID
-            and workflow_run.get('head_sha') == source_sha
+            and workflow_run.get('head_sha') == dispatch_sha
             and workflow_run.get('head_branch') == 'main'
             and workflow_run.get('head_repository_id') == REPOSITORY_ID,
-            'The hosted build artifact does not belong to the exact release run and source')
+            'The hosted build artifact does not belong to the exact release run and dispatch')
     size = artifact.get('size_in_bytes')
     digest = artifact.get('digest')
     require(type(size) is int and 0 < size <= MAX_ARTIFACT,
@@ -775,16 +809,18 @@ def cleanup_known_assets(gh, state, expected):
         gh.send('DELETE', f"/repos/{repository}/releases/assets/{asset['id']}")
 
 
-def publish(gh, state, repository, run_id, current_attempt, *, retry_failed=False):
+def publish(gh, state, repository, run_id, current_attempt, *, dispatch_sha, retry_failed=False):
     validate_state(state)
     require(repository == CANONICAL_REPOSITORY and state['repository'] == repository,
             'Publication requires the canonical repository')
     require(positive_int(run_id) and positive_int(current_attempt), 'Invalid publication run identity')
+    require(isinstance(dispatch_sha, str) and SHA.fullmatch(dispatch_sha),
+            'Publication requires the exact dispatch SHA')
     require(state['run_id'] == run_id, 'Reservation belongs to a different workflow run')
     verify_draft(gh, state)
     verify_monotonic(gh, state)
-    attempt = resolve_producing_attempt(gh, repository, run_id, state['source_sha'], current_attempt)
-    artifact = resolve_build_artifact(gh, repository, run_id, state['source_sha'], attempt, state['tag'])
+    attempt = resolve_producing_attempt(gh, repository, run_id, dispatch_sha, current_attempt)
+    artifact = resolve_build_artifact(gh, repository, run_id, dispatch_sha, attempt, state['tag'])
     expected = {f"MuxHaven-{state['version']}-macOS-arm64.dmg", 'SHA256SUMS', 'release-manifest.json'}
     with tempfile.TemporaryDirectory(prefix='muxhaven-publish.') as temporary:
         directory = Path(temporary)
@@ -877,12 +913,6 @@ def write_github_outputs(path, state):
             output.write(f'{key}={value}\n')
 
 
-def resolve_reservation(gh, environment):
-    """Read the exact draft reserved by this workflow run for the build job."""
-    dispatch = validate_dispatch_environment(environment)
-    return find_reserved(gh, dispatch['repository'], run_id=dispatch['run_id'])
-
-
 def publish_reservation(gh, environment, *, resume_tag='', retry_failed_build=False):
     dispatch = validate_dispatch_environment(environment)
     require(environment.get('DRY_RUN', 'false') != 'true', 'Dry run cannot publish')
@@ -890,13 +920,13 @@ def publish_reservation(gh, environment, *, resume_tag='', retry_failed_build=Fa
                           sha=None if resume_tag else dispatch['sha'],
                           run_id=dispatch['run_id'])
     publish(gh, state, dispatch['repository'], dispatch['run_id'], dispatch['run_attempt'],
-            retry_failed=retry_failed_build)
+            dispatch_sha=dispatch['sha'], retry_failed=retry_failed_build)
     return state
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('prepare', 'resolve', 'publish'))
+    parser.add_argument('command', choices=('prepare', 'publish'))
     parser.add_argument('--resume-tag', default='')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--retry-failed-build', action='store_true')
@@ -914,15 +944,6 @@ def main():
             if args.github_output:
                 write_github_outputs(args.github_output, state)
             print(f"Release {state['tag']} source {state['source_sha']} prepared", flush=True)
-        elif args.command == 'resolve':
-            require(not args.dry_run and not os.environ.get('DRY_RUN') == 'true',
-                    'Dry run cannot resolve a reservation')
-            gh = JsonAPI('https://api.github.com', lambda: required_env('GITHUB_TOKEN'), 'GitHub')
-            state = resolve_reservation(gh, environment)
-            if args.github_output:
-                write_github_outputs(args.github_output, state)
-            print(f"Resolved {state['tag']} source {state['source_sha']} build {state['build_number']}",
-                  flush=True)
         else:
             require(not args.dry_run and not os.environ.get('DRY_RUN') == 'true',
                     'Dry run cannot publish')

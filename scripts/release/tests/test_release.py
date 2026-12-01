@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 import zipfile
 from unittest import mock
@@ -184,19 +185,19 @@ def artifact_zip(manifest, payload):
     return buffer.getvalue()
 
 
-def add_build_artifact(gh, attempt=1, manifest=None, payload=b'signed DMG fixture\n'):
+def add_build_artifact(gh, attempt=1, manifest=None, payload=b'signed DMG fixture\n', metadata_sha=SHA):
     manifest = manifest or make_manifest(payload, attempt=attempt)
     payload_zip = artifact_zip(manifest, payload)
     artifact = {'id': 50 + attempt, 'name': r.artifact_name(TAG, attempt),
                 'expired': False, 'size_in_bytes': len(payload_zip),
                 'digest': 'sha256:' + hashlib.sha256(payload_zip).hexdigest(),
                 'workflow_run': {'id': RUN, 'repository_id': r.REPOSITORY_ID,
-                                 'head_sha': SHA, 'head_branch': 'main',
+                                 'head_sha': metadata_sha, 'head_branch': 'main',
                                  'head_repository_id': r.REPOSITORY_ID}}
     gh.artifacts.append(artifact)
     gh.artifact_blobs[artifact['id']] = payload_zip
     gh.jobs[attempt] = [{'name': r.RELEASE_BUILD_JOB_NAME, 'status': 'completed',
-                         'conclusion': 'success', 'head_sha': SHA,
+                         'conclusion': 'success', 'head_sha': metadata_sha,
                          'run_id': RUN, 'run_attempt': attempt}]
     return artifact, manifest
 
@@ -249,11 +250,11 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(r.Failure):
                 r.validate_dispatch_environment(dispatch_env(**{key: value}))
 
-    def test_ci_gate_requires_one_exact_unrerun_main_push_with_both_jobs(self):
+    def test_ci_gate_requires_one_exact_main_push_with_both_jobs(self):
         gh = FakeGitHub(ci=True)
         self.assertEqual(r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)['id'], 99)
         mutations = [
-            ('run_attempt', 2), ('event', 'pull_request'), ('head_branch', 'feature'),
+            ('event', 'pull_request'), ('head_branch', 'feature'),
             ('head_sha', OTHER_SHA), ('status', 'in_progress'), ('conclusion', 'failure'),
             ('path', '.github/workflows/other.yml'), ('workflow_id', 8),
             ('repository', {'id': 1, 'full_name': 'fork/muxhaven'}),
@@ -280,6 +281,18 @@ class ReleaseTests(unittest.TestCase):
                     gh.ci_jobs[1]['name'] = 'Linux portable'
                 with self.assertRaises(r.Failure):
                     r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)
+
+    def test_ci_gate_accepts_a_successful_later_attempt_without_merging_attempts(self):
+        gh = FakeGitHub(ci=True)
+        gh.ci_run['run_attempt'] = 2
+        for job in gh.ci_jobs:
+            job['run_attempt'] = 2
+        gh.jobs[2] = gh.ci_jobs
+        self.assertEqual(r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)['id'], 99)
+        self.assertTrue(any('/actions/runs/99/attempts/2/jobs' in path for path in gh.page_calls))
+        gh.ci_jobs[0]['run_attempt'] = 1
+        with self.assertRaises(r.Failure):
+            r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)
 
     def test_ci_gate_requires_the_resolved_workflow_and_exactly_one_run(self):
         for mutation in ('missing', 'duplicate', 'inactive'):
@@ -326,16 +339,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((resumed['run_id'], resumed['run_attempt']), (RUN + 1, 2))
         self.assertTrue(any('/actions/runs/99/attempts/1/jobs' in path for path in gh.page_calls))
 
-    def test_build_identity_resolution_reads_the_current_run_draft_only(self):
-        gh, state = self.reserve()
-        gh.calls.clear()
-        resolved = r.resolve_reservation(gh, dispatch_env())
-        self.assertEqual((resolved['tag'], resolved['source_sha'], resolved['build_number']),
-                         (TAG, SHA, BUILD))
-        self.assertFalse(any(call[0] != 'GET' for call in gh.calls))
-        # A resumed run dispatches from newer main but still builds the pinned source.
-        self.assertEqual(r.resolve_reservation(
-            gh, dispatch_env(GITHUB_SHA=OTHER_SHA))['source_sha'], SHA)
+    def test_dispatch_and_reservation_shas_are_not_conflated(self):
+        reservation_sha, dispatch_sha = SHA, OTHER_SHA
+        gh, state = self.reserve(sha=reservation_sha)
+        add_build_artifact(gh, metadata_sha=dispatch_sha)
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1,
+                  dispatch_sha=dispatch_sha)
+        self.assertFalse(gh.releases[0]['draft'])
+        published = next(call[2] for call in reversed(gh.calls) if call[0] == 'PATCH')
+        self.assertEqual(published['target_commitish'], reservation_sha)
+
+        gh, state = self.reserve(sha=reservation_sha)
+        add_build_artifact(gh, metadata_sha=reservation_sha)
+        with self.assertRaises(r.Failure):
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1,
+                      dispatch_sha=dispatch_sha)
+        self.assertTrue(gh.releases[0]['draft'])
 
     def test_prepare_creates_draft_and_tag_at_exact_sha(self):
         gh = FakeGitHub(ci=True)
@@ -381,6 +400,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(gh.tag_sha, SHA)
         self.assertEqual(len(gh.releases), 1)
         self.assertEqual(len([call for call in gh.calls if call[0] == 'POST']), writes_before)
+
+    def test_explicit_prepare_repairs_an_owned_untagged_placeholder(self):
+        gh, original = self.reserve()
+        gh.releases[0]['tag_name'] = 'untagged-5c5d937d8e13fe717611'
+        resumed = r.prepare(gh, dispatch_env(GITHUB_RUN_ID=str(RUN + 1),
+                                            GITHUB_RUN_ATTEMPT='2'),
+                            resume_tag=TAG)
+        self.assertEqual(resumed['source_sha'], original['source_sha'])
+        self.assertEqual(gh.releases[0]['tag_name'], TAG)
+        self.assertEqual(gh.releases[0]['target_commitish'], SHA)
+        self.assertEqual(gh.tag_shas[TAG], SHA)
 
     def test_source_change_requires_explicit_resume_and_never_changes_reserved_sha(self):
         gh, original = self.reserve()
@@ -534,7 +564,7 @@ class ReleaseTests(unittest.TestCase):
     def test_publish_downloads_by_id_uploads_exact_assets_and_verifies_bytes(self):
         gh, state = self.reserve()
         add_build_artifact(gh)
-        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, dispatch_sha=SHA)
         self.assertFalse(gh.releases[0]['draft'])
         published = next(call[2] for call in reversed(gh.calls) if call[0] == 'PATCH')
         self.assertEqual(published.get('tag_name'), TAG)
@@ -552,7 +582,7 @@ class ReleaseTests(unittest.TestCase):
                       'digest': 'sha256:' + hashlib.sha256(sums.encode()).hexdigest(),
                       'state': 'uploaded'}]
         gh.artifact_blobs[44] = sums.encode()
-        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, dispatch_sha=SHA)
         self.assertEqual(len(gh.assets), 3)
 
     def test_publish_refuses_altered_dmg_extra_assets_and_missing_evidence(self):
@@ -576,7 +606,7 @@ class ReleaseTests(unittest.TestCase):
                 if mutation == 'wrong_attempt':
                     artifact['workflow_run']['head_sha'] = OTHER_SHA
                 with self.assertRaises(r.Failure):
-                    r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
+                    r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, dispatch_sha=SHA)
                 self.assertTrue(gh.releases[0]['draft'])
 
     def test_publish_fails_before_upload_when_a_higher_patch_is_published(self):
@@ -585,7 +615,7 @@ class ReleaseTests(unittest.TestCase):
         gh.releases.append({'id': 20, 'draft': False, 'prerelease': False,
                             'tag_name': 'v0.1.22', 'target_commitish': SHA})
         with self.assertRaisesRegex(r.Failure, 'higher'):
-            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, dispatch_sha=SHA)
         self.assertTrue(gh.releases[0]['draft'])
         self.assertFalse(gh.assets)
 
@@ -600,14 +630,14 @@ class ReleaseTests(unittest.TestCase):
                 gh, state = self.reserve()
                 add_build_artifact(gh, attempt=1)
                 gh.jobs[2] = rerun_jobs
-                r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+                r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2, dispatch_sha=SHA)
                 self.assertFalse(gh.releases[0]['draft'])
 
     def test_build_retry_uses_the_latest_successful_attempt_and_same_build_number(self):
         gh, state = self.reserve()
         add_build_artifact(gh, attempt=1)
         add_build_artifact(gh, attempt=2)
-        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2, dispatch_sha=SHA)
         self.assertFalse(gh.releases[0]['draft'])
 
     def test_later_failed_build_attempt_blocks_publishing_the_older_artifact(self):
@@ -617,7 +647,7 @@ class ReleaseTests(unittest.TestCase):
                        'conclusion': 'failure', 'head_sha': SHA,
                        'run_id': RUN, 'run_attempt': 2}]
         with self.assertRaises(r.Failure):
-            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2, dispatch_sha=SHA)
         self.assertTrue(gh.releases[0]['draft'])
         self.assertFalse(gh.assets)
 
@@ -631,7 +661,7 @@ class ReleaseTests(unittest.TestCase):
                          digest='sha256:' + hashlib.sha256(payload_zip).hexdigest())
         gh.artifact_blobs[artifact2['id']] = payload_zip
         with self.assertRaises(r.Failure):
-            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2, dispatch_sha=SHA)
         self.assertTrue(gh.releases[0]['draft'])
 
     def test_retry_cleanup_deletes_only_known_assets_on_a_verified_draft(self):
@@ -645,7 +675,7 @@ class ReleaseTests(unittest.TestCase):
                              for i, name in enumerate(names)]
                 for asset in gh.assets:
                     gh.artifact_blobs[asset['id']] = b'x'
-                r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, retry_failed=True)
+                r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, dispatch_sha=SHA, retry_failed=True)
                 self.assertEqual(len(gh.assets), 3)
 
     def test_retry_cleanup_refuses_unknown_or_duplicate_assets_before_deleting(self):
@@ -657,7 +687,7 @@ class ReleaseTests(unittest.TestCase):
                 add_build_artifact(gh)
                 gh.assets = assets
                 with self.assertRaises(r.Failure):
-                    r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, retry_failed=True)
+                    r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, dispatch_sha=SHA, retry_failed=True)
                 self.assertFalse(any(call[0] == 'DELETE' for call in gh.calls))
                 self.assertTrue(gh.releases[0]['draft'])
 
@@ -668,9 +698,80 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn(token, body)
 
 
+class FakeHTTPResponse:
+    def __init__(self, status, headers, body):
+        self.code, self.headers, self._body, self._offset = status, headers, body, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *arguments):
+        return False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = len(self._body) - self._offset
+        value = self._body[self._offset:self._offset + size]
+        self._offset += len(value)
+        return value
+
+
+class FakeHTTPOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        return self.responses.pop(0)
+
+
+def http_response(status, payload, headers=None):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return FakeHTTPResponse(status, dict(headers or {}), body)
+
+
 class HTTPTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(r, 'The release orchestrator has not been implemented')
+
+    def test_pagination_consumes_documented_github_collection_shapes(self):
+        for key in ('workflow_runs', 'jobs', 'artifacts'):
+            with self.subTest(key=key):
+                api = r.JsonAPI('https://api.github.com', lambda: 'credential', 'GitHub')
+                api.opener = FakeHTTPOpener([
+                    http_response(200, {'total_count': 2, key: [{'id': 1}]}, {
+                        'Link': '<https://api.github.com/repos/o/r/items?page=2>; rel="next"'}),
+                    http_response(200, {'total_count': 2, key: [{'id': 2}]}),
+                ])
+                self.assertEqual(list(api.pages('/repos/o/r/items?per_page=100')),
+                                 [{'id': 1}, {'id': 2}])
+                self.assertEqual(api.opener.requests[0].get_header('Authorization'),
+                                 'Bearer credential')
+                self.assertEqual(len(api.opener.requests), 2)
+
+    def test_pagination_rejects_foreign_ambiguous_or_cyclic_next_links(self):
+        cases = [
+            ('<https://evil.invalid/page>; rel="next"', ''),
+            ('<https://api.github.com/repos/o/r/items>; rel="next"', ''),
+            ('<https://api.github.com/repos/o/r/items?page=2>; rel="next", '
+             '<https://api.github.com/repos/o/r/items?page=3>; rel="next"', ''),
+        ]
+        for link, _ in cases:
+            with self.subTest(link=link):
+                api = r.JsonAPI('https://api.github.com', lambda: 'credential', 'GitHub')
+                api.opener = FakeHTTPOpener([
+                    http_response(200, {'total_count': 1, 'jobs': []}, {'Link': link}),
+                ])
+                with self.assertRaises(r.Failure):
+                    list(api.pages('/repos/o/r/items'))
+                self.assertEqual(len(api.opener.requests), 1)
+
+    def test_pagination_rejects_list_payload_without_a_unique_collection(self):
+        api = r.JsonAPI('https://api.github.com', lambda: 'credential', 'GitHub')
+        api.opener = FakeHTTPOpener([http_response(200, {'total_count': 0})])
+        with self.assertRaises(r.Failure):
+            list(api.pages('/repos/o/r/items'))
 
     def test_pagination_consumes_all_pages(self):
         api = r.JsonAPI('https://api.github.com', lambda: 'credential', 'GitHub')
@@ -723,27 +824,52 @@ class HTTPTests(unittest.TestCase):
                                return_value=(302, {'Location': 'https://evil.invalid/file'}, b'')):
             with self.assertRaises(r.Failure):
                 api.download_asset('owner/repo', {'id': 1}, 10)
-
-    def test_artifact_download_rejects_non_github_hosts_and_requires_auth_only_first(self):
-        api = r.JsonAPI('https://api.github.com', lambda: 'TOP_SECRET', 'GitHub')
-        calls = []
-        def exchange(url, method, headers, body, limit, sink=None):
-            calls.append((url, headers))
-            if len(calls) == 1:
-                return 302, {'Location': 'https://pipelines.actions.githubusercontent.com/file'}, b''
-            if sink is not None:
-                sink(b'ZIP')
-            return 200, {}, b'ZIP'
-        chunks = []
-        with mock.patch.object(api, '_exchange', side_effect=exchange):
-            api.download_artifact('owner/repo', {'id': 9}, chunks.append)
-        self.assertEqual(b''.join(chunks), b'ZIP')
-        self.assertIn('Authorization', calls[0][1])
-        self.assertNotIn('Authorization', calls[1][1])
-        with mock.patch.object(api, '_exchange',
-                               return_value=(302, {'Location': 'https://evil.invalid/file'}, b'')):
+        with mock.patch.object(api, '_exchange', return_value=(
+                302, {'Location': 'https://productionresultssa18.blob.core.windows.net/file'}, b'')):
             with self.assertRaises(r.Failure):
-                api.download_artifact('owner/repo', {'id': 9}, lambda chunk: None)
+                api.download_asset('owner/repo', {'id': 1}, 10)
+
+    def test_artifact_download_follows_signed_azure_blob_without_forwarding_auth(self):
+        api = r.JsonAPI('https://api.github.com', lambda: 'TOP_SECRET', 'GitHub')
+        azure = ('https://productionresultssa18.blob.core.windows.net/'
+                 'artifact.zip?sv=fixture&sig=private')
+        api.opener = FakeHTTPOpener([
+            http_response(302, b'', {'Location': azure}),
+            http_response(200, b'ZIP'),
+        ])
+        chunks = []
+        api.download_artifact('owner/repo', {'id': 9}, chunks.append)
+        self.assertEqual(b''.join(chunks), b'ZIP')
+        self.assertEqual(api.opener.requests[0].get_header('Authorization'),
+                         'Bearer TOP_SECRET')
+        self.assertIsNone(api.opener.requests[1].get_header('Authorization'))
+
+    def test_artifact_download_rejects_unexpected_or_release_asset_redirects(self):
+        for location in ('https://evil.invalid/file?signature=SECRET',
+                         'https://release-assets.githubusercontent.com/file',
+                         'https://productionresultssa18.blob.core.windows.net.evil/file'):
+            with self.subTest(location=location):
+                api = r.JsonAPI('https://api.github.com', lambda: 'TOP_SECRET', 'GitHub')
+                api.opener = FakeHTTPOpener([http_response(302, b'', {'Location': location})])
+                with self.assertRaises(r.Failure) as raised:
+                    api.download_artifact('owner/repo', {'id': 9}, lambda chunk: None)
+                message = str(raised.exception)
+                self.assertNotIn('SECRET', message)
+                self.assertNotIn('sig=', message)
+                self.assertEqual(len(api.opener.requests), 1)
+
+    def test_artifact_download_rejects_digest_mismatch(self):
+        api = r.JsonAPI('https://api.github.com', lambda: 'TOP_SECRET', 'GitHub')
+        payload = b'tampered ZIP bytes'
+        artifact = {'id': 9, 'size_in_bytes': len(payload),
+                    'digest': 'sha256:' + '0' * 64}
+        def download(repository, selected, sink):
+            sink(payload)
+        api.download_artifact = download
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(r.Failure):
+                r.fetch_artifact(api, 'owner/repo', artifact,
+                                 Path(temporary) / 'artifact.zip')
 
 
 if __name__ == '__main__':

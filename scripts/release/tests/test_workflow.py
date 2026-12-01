@@ -93,10 +93,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn(token, build)
         self.assertIn('scripts/release/prepare-build.sh', build)
         self.assertIn('scripts/release/package-dmg.sh', build)
-        self.assertIn('scripts/release/release.py resolve', build)
-        self.assertIn('MUXHAVEN_SOURCE_SHA: ${{ steps.identity.outputs.source_sha }}', build)
-        self.assertIn('MUXHAVEN_BUILD_NUMBER: ${{ steps.identity.outputs.build_number }}', build)
-        self.assertNotIn('needs.reserve.outputs', build)
+        self.assertNotIn('release.py resolve', build)
+        self.assertNotIn('steps.identity', build)
+        self.assertIn('needs.reserve.outputs.source_sha', build)
+        self.assertIn('needs.reserve.outputs.build_number', build)
+        self.assertIn('git rev-parse HEAD', build)
+        self.assertIn("MUXHAVEN_SOURCE_SHA: ${{ inputs.dry_run == true && github.sha || needs.reserve.outputs.source_sha }}",
+                      build)
 
     def test_five_environment_secrets_only_enter_the_packaging_step(self):
         build = job_block('build')
@@ -113,25 +116,23 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertNotIn(name, before)
         self.assertIn('      contents: read', build)
         self.assertNotIn('contents: write', build)
-        self.assertEqual(build.count('GITHUB_TOKEN'), 1)
-        resolve = build.split('      - name: Resolve the pinned reservation identity', 1)[1]
-        resolve = resolve.split('      - name:', 1)[0]
-        self.assertIn('GITHUB_TOKEN: ${{ github.token }}', resolve)
-        self.assertNotIn('GITHUB_TOKEN', build.split('      - name: Sign, notarize and package the DMG', 1)[1])
+        self.assertNotIn('GITHUB_TOKEN', build)
         self.assertNotIn('RELEASE_GITHUB_TOKEN', SOURCE)
         self.assertNotIn('ASC_PRIVATE_KEY_BASE64', SOURCE)
         self.assertNotIn('set -x', build)
 
     def test_real_and_dry_run_artifacts_have_exact_distinct_names(self):
         build = job_block('build')
-        self.assertIn('name: muxhaven-release-${{ steps.identity.outputs.tag }}-attempt-${{ github.run_attempt }}',
+        self.assertIn('name: muxhaven-release-${{ needs.reserve.outputs.tag }}-attempt-${{ github.run_attempt }}',
                       build)
-        self.assertIn('name: muxhaven-preview-${{ steps.identity.outputs.version }}', build)
+        self.assertIn('name: muxhaven-preview-0.1.21', build)
         self.assertEqual(build.count('actions/upload-artifact@'), 2)
         self.assertIn('if: inputs.dry_run != true', build)
         self.assertIn('if: inputs.dry_run == true', build)
         self.assertIn('path: ${{ runner.temp }}/muxhaven-release-assets/', build)
-        self.assertIn('MuxHaven-${{ steps.identity.outputs.version }}-macOS-arm64.dmg', build)
+        self.assertIn('MuxHaven-0.1.21-macOS-arm64.dmg', build)
+        self.assertIn("inputs.dry_run == true && 'v0.1.21' || needs.reserve.outputs.tag", build)
+        self.assertIn("inputs.dry_run == true && '60' || needs.reserve.outputs.build_number", build)
         publish = job_block('publish')
         self.assertIn("inputs.dry_run != true", publish)
 
@@ -142,7 +143,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('--github-output "$GITHUB_OUTPUT"', reserve)
         self.assertIn('--resume-tag "$RESUME_TAG"', reserve)
         self.assertIn('--dry-run', reserve)
-        self.assertIn('scripts/release/release.py resolve', job_block('build'))
+        self.assertNotIn('release.py resolve', SOURCE)
         self.assertIn('scripts/release/release.py publish', publish)
         self.assertIn('--retry-failed-build', publish)
         for token in ('cloud-upload', 'preflight.py', 'ci_post_', 'Xcode Cloud',

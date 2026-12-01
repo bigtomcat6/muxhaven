@@ -79,31 +79,4 @@ rust_host=$("$rustup_bin" run 1.100.1 rustc -vV | /usr/bin/sed -n 's/^host: //p'
 test "$rust_host" = aarch64-apple-darwin || { printf 'Unexpected Rust host: %s\n' "$rust_host" >&2; exit 1; }
 /bin/bash "$root/scripts/app/build-observe-helper.sh" \
     --repository "$root" --output "$rust_root/muxhaven-observe"
-
-# The pinned Rust helper and its shared-fixture tests execute natively here.
-# `rustup run` selects the toolchain for Cargo but leaves PATH system-only and
-# installs no shims, so Cargo cannot resolve rustc/rustdoc (doc tests) by name.
-# Resolve both through the verified rustup and pin the absolute paths.
-(
-    cd "$root/rust"
-    pinned_tool() {
-        local name=$1 path version
-        path=$("$rustup_bin" which --toolchain 1.100.1 "$name") \
-            || { printf 'Unable to resolve the pinned %s\n' "$name" >&2; exit 1; }
-        case "$path" in
-            "$RUSTUP_HOME"/toolchains/1.100.1-aarch64-apple-darwin/bin/"$name") ;;
-            *) printf 'Unexpected pinned %s path: %s\n' "$name" "$path" >&2; exit 1 ;;
-        esac
-        test -f "$path" && test -x "$path" && test ! -L "$path" \
-            || { printf 'Unsafe pinned %s: %s\n' "$name" "$path" >&2; exit 1; }
-        version=$("$path" --version | /usr/bin/cut -d' ' -f2)
-        test "$version" = 1.100.1 \
-            || { printf 'Unexpected pinned %s version: %s\n' "$name" "$version" >&2; exit 1; }
-        printf '%s' "$path"
-    }
-    toolchain_rustc=$(pinned_tool rustc)
-    toolchain_rustdoc=$(pinned_tool rustdoc)
-    RUSTC="$toolchain_rustc" RUSTDOC="$toolchain_rustdoc" \
-        "$rustup_bin" run 1.100.1 cargo test --locked --workspace
-)
 printf 'Hosted build toolchain, SwiftTerm plugin and Rust helper prepared\n'

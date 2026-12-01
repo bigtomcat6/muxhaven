@@ -992,11 +992,15 @@ class HostedBuildPrepTests(unittest.TestCase):
                       "static.rust-lang.org/rustup/archive/1.29.3/",
                       "63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f",
                       "shasum -a 256",
+                      "--component rustfmt --component clippy",
+                      "target add aarch64-apple-darwin",
                       "build-observe-helper.sh",
                       '--output "$rust_root/muxhaven-observe"',
-                      '"$rustup_bin" run 1.100.1 cargo test --locked --workspace',
                       "MACOSX_DEPLOYMENT_TARGET=26.0"):
             self.assertIn(token, script)
+        self.assertNotIn("cargo test", script,
+                         "release preparation must not repeat the Rust test suite")
+        self.assertNotIn("pinned_tool", script)
         self.assertFalse((ROOT / "ci_scripts").exists(),
                          "Cloud ci_scripts must not remain in the hosted release tree")
 

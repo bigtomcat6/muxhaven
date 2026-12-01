@@ -80,35 +80,21 @@ jobs:
       contents: read
     env:
       MACOSX_DEPLOYMENT_TARGET: '26.0'
+      MUXHAVEN_RELEASE_TAG: ${{ inputs.dry_run == true && 'v0.1.21' || needs.reserve.outputs.tag }}
+      MUXHAVEN_RELEASE_VERSION: ${{ inputs.dry_run == true && '0.1.21' || needs.reserve.outputs.version }}
+      MUXHAVEN_SOURCE_SHA: ${{ inputs.dry_run == true && github.sha || needs.reserve.outputs.source_sha }}
+      MUXHAVEN_BUILD_NUMBER: ${{ inputs.dry_run == true && '60' || needs.reserve.outputs.build_number }}
     steps:
-      - name: Check out the exact dispatch source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Resolve the pinned reservation identity
-        id: identity
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ inputs.dry_run }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$DRY_RUN" == true ]]; then
-            printf 'tag=v0.1.21\nversion=0.1.21\nsource_sha=%s\nbuild_number=60\n' \
-              "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          else
-            python3 scripts/release/release.py resolve --github-output "$GITHUB_OUTPUT"
-          fi
       - name: Check out the pinned reserved source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ steps.identity.outputs.source_sha }}
+          ref: ${{ inputs.dry_run == true && github.sha || needs.reserve.outputs.source_sha }}
           persist-credentials: false
       - name: Verify the checked-out pinned source
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ steps.identity.outputs.source_sha }}"
+          test "$(git rev-parse HEAD)" = "$MUXHAVEN_SOURCE_SHA"
       - name: Select Xcode 26.3
         shell: bash
         run: |
@@ -125,11 +111,6 @@ jobs:
         shell: bash
         run: /bin/bash scripts/release/prepare-build.sh
       - name: Archive the unsigned release app
-        env:
-          MUXHAVEN_RELEASE_TAG: ${{ steps.identity.outputs.tag }}
-          MUXHAVEN_RELEASE_VERSION: ${{ steps.identity.outputs.version }}
-          MUXHAVEN_SOURCE_SHA: ${{ steps.identity.outputs.source_sha }}
-          MUXHAVEN_BUILD_NUMBER: ${{ steps.identity.outputs.build_number }}
         shell: bash
         run: |
           set -euo pipefail
@@ -145,10 +126,6 @@ jobs:
             archive
       - name: Sign, notarize and package the DMG
         env:
-          MUXHAVEN_RELEASE_TAG: ${{ steps.identity.outputs.tag }}
-          MUXHAVEN_RELEASE_VERSION: ${{ steps.identity.outputs.version }}
-          MUXHAVEN_SOURCE_SHA: ${{ steps.identity.outputs.source_sha }}
-          MUXHAVEN_BUILD_NUMBER: ${{ steps.identity.outputs.build_number }}
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -164,7 +141,7 @@ jobs:
         if: inputs.dry_run != true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: muxhaven-release-${{ steps.identity.outputs.tag }}-attempt-${{ github.run_attempt }}
+          name: muxhaven-release-${{ needs.reserve.outputs.tag }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/muxhaven-release-assets/
           if-no-files-found: error
           compression-level: 0
@@ -172,8 +149,8 @@ jobs:
         if: inputs.dry_run == true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: muxhaven-preview-${{ steps.identity.outputs.version }}
-          path: ${{ runner.temp }}/muxhaven-release-assets/MuxHaven-${{ steps.identity.outputs.version }}-macOS-arm64.dmg
+          name: muxhaven-preview-0.1.21
+          path: ${{ runner.temp }}/muxhaven-release-assets/MuxHaven-0.1.21-macOS-arm64.dmg
           if-no-files-found: error
           compression-level: 0
 
