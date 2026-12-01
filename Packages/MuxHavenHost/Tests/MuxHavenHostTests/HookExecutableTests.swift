@@ -123,13 +123,15 @@ struct HookExecutableTests {
 
     /// Captures a `Process` termination exactly when Foundation reports it, so
     /// assertions never read `terminationStatus` from a still-running process.
+    /// All access to the recorded result is protected by the lock.
     private final class ProcessTermination: @unchecked Sendable {
+        typealias Result = (observedAt: DispatchTime, reason: Process.TerminationReason, status: Int32)
         private let lock = NSLock()
-        private var recorded: (reason: Process.TerminationReason, status: Int32)?
+        private var recorded: Result?
         private let done = DispatchSemaphore(value: 0)
 
         func record(_ process: Process) {
-            let value = (process.terminationReason, process.terminationStatus)
+            let value = (DispatchTime.now(), process.terminationReason, process.terminationStatus)
             lock.withLock { recorded = value }
             done.signal()
         }
@@ -138,7 +140,7 @@ struct HookExecutableTests {
             done.wait(timeout: timeout) == .success
         }
 
-        var value: (reason: Process.TerminationReason, status: Int32)? {
+        var value: Result? {
             lock.withLock { recorded }
         }
     }
@@ -536,6 +538,7 @@ struct HookExecutableTests {
         let termination = ProcessTermination()
         child.terminationHandler = { termination.record($0) }
         try child.run()
+        let livenessDeadline = DispatchTime.now() + .milliseconds(900)
         // Kill and confirm termination on every exit path, including a thrown
         // require. Reading `terminationStatus` or the read end is only safe
         // after the handler has observed termination.
@@ -551,7 +554,7 @@ struct HookExecutableTests {
         // this fixture proves an unread output pipe cannot defeat the watchdog.
         // Allow 650 ms beyond the watchdog for hosted launch and scheduling while
         // still failing a watchdog delayed past one second.
-        guard termination.wait(until: .now() + .milliseconds(900)) else {
+        guard termination.wait(until: livenessDeadline) else {
             _ = kill(child.processIdentifier, SIGKILL)
             let reaped = termination.wait(until: .now() + .seconds(2))
             Issue.record(reaped
@@ -560,6 +563,9 @@ struct HookExecutableTests {
             return
         }
         let result = try #require(termination.value)
+        // An already-signaled semaphore can succeed even after the deadline.
+        #expect(result.observedAt <= livenessDeadline,
+                "The hook's termination was observed after the 900 ms liveness bound")
         #expect(result.reason == .exit)
         #expect(result.status == 1)
         #expect(try output.fileHandleForReading.readToEnd()?.count == filled)
