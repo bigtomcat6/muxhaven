@@ -1,1 +1,0 @@
-../scripts/release/cloud-upload.py

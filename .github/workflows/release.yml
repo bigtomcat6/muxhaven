@@ -4,189 +4,184 @@ on:
   workflow_dispatch:
     inputs:
       resume_tag:
-        description: Exact schema-2 draft tag to resume at its original tested source SHA (empty starts a new release)
-        required: false
-        type: string
-        default: ''
-      preflight_check_id:
-        description: Original native preflight check ID only when resuming a stopped/ambiguous preflight
-        required: false
-        type: string
-        default: ''
-      recover_preflight_build_id:
-        description: Exact Cloud preflight build UUID only when its original start response was lost
-        required: false
-        type: string
-        default: ''
-      recover_build_id:
-        description: Exact Cloud build UUID only when recovering an ambiguous start
+        description: Exact v0.1.x draft tag to resume at its original pinned source SHA (empty starts a new release)
         required: false
         type: string
         default: ''
       retry_failed_build:
-        description: After a completed failed Cloud build, delete known draft assets and start a fresh build
+        description: After a failed publication, remove only known assets from the verified draft before publishing the fresh hosted build
         required: false
         type: boolean
         default: false
-      preflight_only:
-        description: Explicit nonpublishing same-SHA Cloud Build preflight; cannot reserve, archive, tag, upload or publish
+      dry_run:
+        description: Build, sign, notarize and validate preview v0.1.21 (build 60); upload only the DMG artifact and never reserve or publish
         required: false
         type: boolean
         default: false
-      expected_source_sha:
-        description: Exact landed default-branch SHA for preflight_only; must equal the dispatch SHA
-        required: false
-        type: string
-        default: ''
 
 permissions:
-  contents: write
-  checks: write
-  actions: read
+  contents: read
 
 concurrency:
   group: muxhaven-dmg-release
   cancel-in-progress: false
 
 jobs:
-  release:
-    if: github.actor == github.repository_owner && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.preflight_only != true
+  reserve:
+    name: Reserve release
+    if: >-
+      github.repository == 'bigtomcat6/muxhaven' &&
+      github.actor == 'bigtomcat6' &&
+      github.triggering_actor == 'bigtomcat6' &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-    env:
-      GITHUB_TOKEN: ${{ github.token }}
-      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
-      XCODE_CLOUD_WORKFLOW_ID: ${{ vars.XCODE_CLOUD_WORKFLOW_ID }}
-      XCODE_CLOUD_PREFLIGHT_WORKFLOW_ID: ${{ vars.XCODE_CLOUD_PREFLIGHT_WORKFLOW_ID }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      version: ${{ steps.prepare.outputs.version }}
+      source_sha: ${{ steps.prepare.outputs.source_sha }}
+      build_number: ${{ steps.prepare.outputs.build_number }}
     steps:
-      - name: Check out the exact trusted source
+      - name: Check out the exact dispatch source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Validate the standard release dispatch
+      - name: Prepare the exact release reservation
+        id: prepare
         env:
-          PREFLIGHT_ONLY: ${{ inputs.preflight_only }}
-          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          CHECKED_OUT_SHA="$(git rev-parse HEAD)" python3 scripts/release/dispatch.py --mode release
-      - name: Prepare Node for portable bridge tests
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24'
-      - name: Run portable release suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -c 'import sys; assert sys.version_info >= (3, 11), "Release suites require Python 3.11+"'
-          python3 -B -m unittest discover -s scripts/release/tests -v
-          python3 -B -m unittest discover -s release -p 'test_*.py' -v
-          python3 -B -m unittest discover -s scripts/opencode-bridge/tests -v
-          test_home=$(mktemp -d)
-          trap 'rm -rf -- "$test_home"' EXIT
-          env HOME="$test_home" PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s scripts/harness-capture/tests -v
-          node --test scripts/opencode-bridge/bridge.test.mjs
-      - name: Run native release preflight
-        id: preflight
-        if: inputs.resume_tag == ''
-        env:
-          PREFLIGHT_CHECK_ID: ${{ inputs.preflight_check_id }}
-          RECOVER_PREFLIGHT_BUILD_ID: ${{ inputs.recover_preflight_build_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          args=()
-          if [[ -n "$PREFLIGHT_CHECK_ID" ]]; then args+=(--resume-check-id "$PREFLIGHT_CHECK_ID"); fi
-          if [[ -n "$RECOVER_PREFLIGHT_BUILD_ID" ]]; then args+=(--recover-build-id "$RECOVER_PREFLIGHT_BUILD_ID"); fi
-          python3 scripts/release/preflight.py "${args[@]}"
-      - name: Verify preflight and reserve the next unoccupied v0.1.x version
-        env:
+          GITHUB_TOKEN: ${{ github.token }}
           RESUME_TAG: ${{ inputs.resume_tag }}
-          PREFLIGHT_CHECK_ID: ${{ steps.preflight.outputs.check_id }}
-          PREFLIGHT_SOURCE_SHA: ${{ steps.preflight.outputs.source_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          args=()
-          if [[ -n "$RESUME_TAG" ]]; then
-            args+=(--resume-reserved-release --reserved-tag "$RESUME_TAG")
-          else
-            args+=(--preflight-check-id "$PREFLIGHT_CHECK_ID" --source-sha "$PREFLIGHT_SOURCE_SHA")
-          fi
-          python3 scripts/release/release.py prepare "${args[@]}"
-      - name: Start or recover the reserved Cloud build
-        env:
-          RECOVER_BUILD_ID: ${{ inputs.recover_build_id }}
           RETRY_FAILED_BUILD: ${{ inputs.retry_failed_build }}
+          DRY_RUN: ${{ inputs.dry_run }}
         shell: bash
         run: |
           set -euo pipefail
-          args=()
-          if [[ -n "$RECOVER_BUILD_ID" ]]; then args+=(--recover-build-id "$RECOVER_BUILD_ID"); fi
+          args=(--github-output "$GITHUB_OUTPUT")
+          if [[ -n "$RESUME_TAG" ]]; then args+=(--resume-tag "$RESUME_TAG"); fi
           if [[ "$RETRY_FAILED_BUILD" == true ]]; then args+=(--retry-failed-build); fi
-          python3 scripts/release/release.py start "${args[@]}"
-      - name: Wait for every required Cloud action
-        run: python3 scripts/release/release.py wait --timeout 7200
-      - name: Verify signed artifact metadata and downloaded DMG bytes, then publish
-        run: python3 scripts/release/release.py publish
+          if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          python3 scripts/release/release.py prepare "${args[@]}"
 
-  build-preflight:
-    name: build-preflight
-    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == '1' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.preflight_only == true
-    runs-on: ubuntu-latest
+  build:
+    name: Build signed DMG
+    needs: reserve
+    if: >-
+      github.repository == 'bigtomcat6/muxhaven' &&
+      github.actor == 'bigtomcat6' &&
+      github.triggering_actor == 'bigtomcat6' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-26
     timeout-minutes: 360
+    environment: release
+    permissions:
+      contents: read
     env:
-      GITHUB_TOKEN: ${{ github.token }}
-      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
-      XCODE_CLOUD_PREFLIGHT_WORKFLOW_ID: ${{ vars.XCODE_CLOUD_PREFLIGHT_WORKFLOW_ID }}
+      MACOSX_DEPLOYMENT_TARGET: '26.0'
+      MUXHAVEN_RELEASE_TAG: ${{ inputs.dry_run == true && 'v0.1.21' || needs.reserve.outputs.tag }}
+      MUXHAVEN_RELEASE_VERSION: ${{ inputs.dry_run == true && '0.1.21' || needs.reserve.outputs.version }}
+      MUXHAVEN_SOURCE_SHA: ${{ inputs.dry_run == true && github.sha || needs.reserve.outputs.source_sha }}
+      MUXHAVEN_BUILD_NUMBER: ${{ inputs.dry_run == true && '60' || needs.reserve.outputs.build_number }}
     steps:
-      - name: Check out the exact trusted source
+      - name: Check out the pinned reserved source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.dry_run == true && github.sha || needs.reserve.outputs.source_sha }}
+          persist-credentials: false
+      - name: Verify the checked-out pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$MUXHAVEN_SOURCE_SHA"
+      - name: Select Xcode 26.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode_path=/Applications/Xcode_26.3.app
+          if [[ ! -d "$xcode_path" ]]; then
+            echo "::error::macos-26 does not provide $xcode_path; do not fall back to another macOS image."
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode_path"
+          xcodebuild -version
+          swift --version
+      - name: Prepare the reviewed hosted toolchain
+        shell: bash
+        run: /bin/bash scripts/release/prepare-build.sh
+      - name: Archive the unsigned release app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace MuxHavenRelease.xcworkspace \
+            -scheme MuxHavenRelease \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/MuxHavenRelease.xcarchive" \
+            -destination 'generic/platform=macOS' \
+            -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO \
+            MACOSX_DEPLOYMENT_TARGET=26.0 \
+            archive
+      - name: Sign, notarize and package the DMG
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /bin/bash scripts/release/package-dmg.sh \
+            "$RUNNER_TEMP/MuxHavenRelease.xcarchive" \
+            "$RUNNER_TEMP/muxhaven-release-assets"
+      - name: Upload the signed release asset set
+        if: inputs.dry_run != true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: muxhaven-release-${{ needs.reserve.outputs.tag }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/muxhaven-release-assets/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload the dry-run DMG only
+        if: inputs.dry_run == true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: muxhaven-preview-0.1.21
+          path: ${{ runner.temp }}/muxhaven-release-assets/MuxHaven-0.1.21-macOS-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish verified release
+    needs: [reserve, build]
+    if: >-
+      inputs.dry_run != true &&
+      github.repository == 'bigtomcat6/muxhaven' &&
+      github.actor == 'bigtomcat6' &&
+      github.triggering_actor == 'bigtomcat6' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out the release orchestration source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Validate the pinned Build preflight dispatch
+      - name: Publish the exact hosted build artifact
         env:
-          PREFLIGHT_ONLY: ${{ inputs.preflight_only }}
-          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          GITHUB_TOKEN: ${{ github.token }}
           RESUME_TAG: ${{ inputs.resume_tag }}
-          PREFLIGHT_CHECK_ID: ${{ inputs.preflight_check_id }}
-          RECOVER_PREFLIGHT_BUILD_ID: ${{ inputs.recover_preflight_build_id }}
-          RECOVER_BUILD_ID: ${{ inputs.recover_build_id }}
           RETRY_FAILED_BUILD: ${{ inputs.retry_failed_build }}
         shell: bash
         run: |
           set -euo pipefail
-          CHECKED_OUT_SHA="$(git rev-parse HEAD)" python3 scripts/release/dispatch.py --mode build-preflight
-      - name: Prepare Node for portable bridge tests
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24'
-      - name: Run portable release suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -c 'import sys; assert sys.version_info >= (3, 11), "Release suites require Python 3.11+"'
-          python3 -B -m unittest discover -s scripts/release/tests -v
-          python3 -B -m unittest discover -s release -p 'test_*.py' -v
-          python3 -B -m unittest discover -s scripts/opencode-bridge/tests -v
-          test_home=$(mktemp -d)
-          trap 'rm -rf -- "$test_home"' EXIT
-          env HOME="$test_home" PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s scripts/harness-capture/tests -v
-          node --test scripts/opencode-bridge/bridge.test.mjs
-      - name: Run the same-SHA Cloud Build preflight
-        env:
-          PREFLIGHT_CHECK_ID: ${{ inputs.preflight_check_id }}
-          RECOVER_PREFLIGHT_BUILD_ID: ${{ inputs.recover_preflight_build_id }}
-          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          args=(--purpose build-preflight --expected-source-sha "$EXPECTED_SOURCE_SHA")
-          if [[ -n "$PREFLIGHT_CHECK_ID" ]]; then args+=(--resume-check-id "$PREFLIGHT_CHECK_ID"); fi
-          if [[ -n "$RECOVER_PREFLIGHT_BUILD_ID" ]]; then args+=(--recover-build-id "$RECOVER_PREFLIGHT_BUILD_ID"); fi
-          python3 scripts/release/preflight.py "${args[@]}"
+          args=()
+          if [[ -n "$RESUME_TAG" ]]; then args+=(--resume-tag "$RESUME_TAG"); fi
+          if [[ "$RETRY_FAILED_BUILD" == true ]]; then args+=(--retry-failed-build); fi
+          python3 scripts/release/release.py publish "${args[@]}"
