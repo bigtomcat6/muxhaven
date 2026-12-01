@@ -245,19 +245,51 @@ struct PairingTests {
 
     @Test func revocationWinsHandshakeRace() async throws {
         let fixture = try PairingFixture()
+        let restored = try fixture.keys.store().loadOrCreate(namespace: "pair-restored")
         try fixture.serverStore.commitPairing(attemptID: UUID(), peer: fixture.clientIdentity.deviceID, label: "Client")
         let listener = try await LANTLS.listen(binding: fixture.binding, identity: fixture.serverIdentity, policy: .registeredPeers(fixture.serverStore))
         let client = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: fixture.clientIdentity, expectedPeer: fixture.serverIdentity.deviceID)
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(3))
-        while await listener.statistics().readyChannels == 0, clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        try #require(await listener.statistics().readyChannels == 1)
+        try await waitForReadyChannels(listener, atLeast: 1)
         try fixture.serverStore.revokeInbound(fixture.clientIdentity.deviceID)
-        await #expect(throws: (any Error).self) { _ = try await listener.acceptNext() }
+        let accept = Task { try await listener.acceptNext() }
+        // The queued channel is discarded without returning it or stopping the listener.
+        try await waitForListenerIdle(listener)
+        try fixture.serverStore.commitPairing(attemptID: UUID(), peer: restored.deviceID, label: "Restored")
+        let fresh = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: restored, expectedPeer: fixture.serverIdentity.deviceID)
+        let accepted = try #require(try await accept.value)
+        #expect(accepted.peer.deviceID == restored.deviceID)
         #expect(try !fixture.serverStore.isCurrentlyTrusted(fixture.clientIdentity.deviceID))
-        await client.close(); await listener.stop()
+        await client.close(); await fresh.close(); await accepted.close(); await listener.stop()
+    }
+
+    @Test func revokedReadyPeerDoesNotEndInvitationOrPendingApproval() async throws {
+        let fixture = try PairingFixture()
+        let revoked = try fixture.keys.store().loadOrCreate(namespace: "pair-revoked")
+        let trust = TestCurrentTrust([fixture.clientIdentity.deviceID, revoked.deviceID])
+        let gate = PairingStartupGate()
+        let server = PairingCoordinator(identity: fixture.serverIdentity, hostID: fixture.hostID, binding: fixture.binding,
+                                        store: fixture.serverStore, clock: MonotonicPairingClock(), startListener: { binding, identity in
+            let listener = try await LANTLS.listen(binding: binding, identity: identity, policy: .registeredPeers(trust))
+            await gate.holdFirst(listener)
+            return listener
+        })
+        let beginning = Task { try await server.begin(endpoint: fixture.serviceEndpoint) }
+        let listener = await gate.arrived()
+        // The peer handshakes while trusted, then waits in the ready queue.
+        let revokedChannel = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: revoked, expectedPeer: fixture.serverIdentity.deviceID)
+        try await waitForReadyChannels(listener, atLeast: 1)
+        trust.ids.withLock { $0.remove(revoked.deviceID) }
+        await gate.release()
+        let invitation = try await beginning.value
+        try await waitForListenerIdle(listener)
+        #expect(await server.currentInvitation() != nil)
+        let channel = try await LANTLS.connect(endpoint: invitation.pairingEndpoint, identity: fixture.clientIdentity, expectedPeer: invitation.deviceID)
+        try await PairingWire.write(.request(secret: invitation.secret, label: "Client"), to: channel)
+        let pending = try await waitForApproval(server)
+        try await server.approve(attemptID: pending.attemptID, peer: pending.peer)
+        #expect(try fixture.serverStore.isTrustedInbound(fixture.clientIdentity.deviceID))
+        #expect(await server.lastCommit?.peer == pending.peer)
+        await revokedChannel.close(); await channel.close(); await server.cancel()
     }
 }
 

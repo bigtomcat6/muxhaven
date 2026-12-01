@@ -391,18 +391,30 @@ public final class TLSListener: @unchecked Sendable {
 
     public func acceptNext() async throws -> TLSChannel? {
         return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            let channel = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TLSChannel?, any Error>) in
-                queue.async {
-                    if self.stopped { continuation.resume(returning: nil) }
-                    else if !self.ready.isEmpty { continuation.resume(returning: self.ready.removeFirst()) }
-                    else if self.waiter != nil { continuation.resume(throwing: LANTLSError.busy) }
-                    else { self.waiter = continuation }
+            while true {
+                try Task.checkCancellation()
+                guard let channel = try await nextReadyChannel() else { return nil }
+                do {
+                    try await channel.recheckCurrentTrust()
+                    return channel
+                } catch {
+                    // A peer that fails its post-handshake recheck or disconnects loses
+                    // only its own channel. Listener failure, stop or cancellation ends accept.
+                    await channel.close()
                 }
             }
-            try await channel?.recheckCurrentTrust()
-            return channel
         } onCancel: { self.queue.async { self.shutdown(CancellationError()) } }
+    }
+
+    private func nextReadyChannel() async throws -> TLSChannel? {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                if self.stopped { continuation.resume(returning: nil) }
+                else if !self.ready.isEmpty { continuation.resume(returning: self.ready.removeFirst()) }
+                else if self.waiter != nil { continuation.resume(throwing: LANTLSError.busy) }
+                else { self.waiter = continuation }
+            }
+        }
     }
 
     public func stop() async {

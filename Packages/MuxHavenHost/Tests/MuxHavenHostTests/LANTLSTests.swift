@@ -138,7 +138,7 @@ struct LANTLSTests {
         #expect(!channel.peer.earlyDataAccepted && !accepted.peer.earlyDataAccepted)
         await channel.close(); await accepted.close(); await listener.stop()
     }
-    @Test func currentTrustIsRecheckedAndReadyQueueIsBounded() async throws {
+    @Test func readyQueueIsBounded() async throws {
         let fixture = try DeviceIdentityFixture()
         let identity = try fixture.store().loadOrCreate(namespace: "identity")
         let trust = TestCurrentTrust([identity.deviceID])
@@ -151,11 +151,29 @@ struct LANTLSTests {
         try await Task.sleep(for: .milliseconds(100))
         #expect(await listener.statistics().establishedClients == 4)
         #expect(await listener.statistics().readyChannels == 4)
-        trust.ids.withLock { $0.removeAll() }
-        await #expect(throws: LANTLSError.untrustedPeer) { _ = try await listener.acceptNext() }
         for client in clients { await client.close() }
         await listener.stop()
         #expect(await listener.statistics().establishedClients == 0)
+    }
+
+    @Test func currentTrustRecheckDiscardsOnlyRevokedPeer() async throws {
+        let fixture = try DeviceIdentityFixture()
+        let server = try fixture.store().loadOrCreate(namespace: "server")
+        let revoked = try fixture.store().loadOrCreate(namespace: "revoked")
+        let trusted = try fixture.store().loadOrCreate(namespace: "trusted")
+        let trust = TestCurrentTrust([revoked.deviceID, trusted.deviceID])
+        let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: server, policy: .registeredPeers(trust))
+        // Both peers handshake while trusted and wait in the ready queue.
+        let revokedClient = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: revoked, expectedPeer: server.deviceID)
+        try await waitForReadyChannels(listener, atLeast: 1)
+        let trustedClient = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: trusted, expectedPeer: server.deviceID)
+        try await waitForReadyChannels(listener, atLeast: 2)
+        trust.ids.withLock { $0.remove(revoked.deviceID) }
+        // The revoked peer is discarded alone; the trusted peer is still handed out.
+        let accepted = try #require(await listener.acceptNext())
+        #expect(accepted.peer.deviceID == trusted.deviceID)
+        #expect(await listener.statistics().establishedClients == 1)
+        await revokedClient.close(); await trustedClient.close(); await accepted.close(); await listener.stop()
     }
 
     @Test func closedConnectionCannotBeReused() async throws {
@@ -301,6 +319,29 @@ private func withTLSDeadline(_ operation: @escaping @Sendable () async throws ->
         defer { group.cancelAll() }
         try await group.next()
     }
+}
+
+/// Polls observed listener state instead of scheduling the tested interleaving.
+func waitForReadyChannels(_ listener: TLSListener, atLeast count: Int) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(5))
+    while clock.now < deadline {
+        if await listener.statistics().readyChannels >= count { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    throw TLSRegressionDeadline.exceeded
+}
+
+/// Waits until no ready or established peer remains after a per-peer discard.
+func waitForListenerIdle(_ listener: TLSListener) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(5))
+    while clock.now < deadline {
+        let statistics = await listener.statistics()
+        if statistics.readyChannels == 0, statistics.establishedClients == 0 { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    throw TLSRegressionDeadline.exceeded
 }
 
 /// Independent BSD TCP check proves the selected address, without a free-port probe or TLS bypass.
