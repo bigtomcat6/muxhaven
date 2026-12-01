@@ -83,7 +83,11 @@ struct PTYTerminationTests {
                 try fixture.queue.sync { try fixture.state.terminate() }
             }
             try await fixture.waitForExit(timeout: .seconds(1))
-            #expect(ContinuousClock.now - start < .seconds(4))
+            // The repeated calls start at t=0 and end around t=3 s. A mutation
+            // that restarts the escalation clock on each call would finish after
+            // another 3.5 s; 5 s still distinguishes that from hosted scheduling
+            // delaying the timer tick.
+            #expect(ContinuousClock.now - start < .seconds(5))
             fixture.queue.sync {
                 #expect(fixture.state.terminationMaster == -1)
                 #expect(fixture.state.terminationError == nil)

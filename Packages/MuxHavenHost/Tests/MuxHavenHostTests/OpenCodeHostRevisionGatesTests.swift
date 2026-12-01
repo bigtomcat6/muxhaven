@@ -37,10 +37,7 @@ private struct SyntheticOpenCodeRelease {
             exec /bin/sleep 20
             """.utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-        try Data("export PATH=\"$HOME/bin:/usr/bin:/bin\"\n".utf8)
-            .write(to: directory.appendingPathComponent(".zprofile"))
-        try Data("export PATH=\"$HOME/bin:/usr/bin:/bin\"\n".utf8)
-            .write(to: directory.appendingPathComponent(".zshrc"))
+        try installLoginShellStartup("export PATH=\"$HOME/bin:/usr/bin:/bin\"\n", in: directory)
         self.directory = directory
         self.database = database
         self.executable = executable
@@ -246,7 +243,8 @@ private final class RevisionGateScenario {
         let versionResolver = RevisionVersionResolver(version: version)
         let coordinator = HostRecordUpgradeCoordinator(
             directory: directory, peers: facade, catalogueBase: files.root,
-            resolveOpenCodeVersion: { await versionResolver.resolve($0) })
+            resolveOpenCodeVersion: { await versionResolver.resolve($0) },
+            nativeRecoveryValidation: fixtureRecoveryValidation(home: release.directory))
         self.files = files
         self.release = release
         self.directory = directory

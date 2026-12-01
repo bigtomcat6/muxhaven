@@ -47,7 +47,7 @@ jobs:
       - name: Build Swift package
         run: swift build
       - name: Test Swift package
-        run: swift test
+        run: swift test --no-parallel
 
   linux:
     name: Linux portable

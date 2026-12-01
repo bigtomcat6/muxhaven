@@ -45,6 +45,42 @@ struct RecoveryHistoryFixture {
     }
 }
 
+/// Writes the same login-shell startup for every shell a fixture can select or
+/// the test account may provide. Controlled recovery fixtures use `/bin/bash`;
+/// the account shell on GitHub runners is also bash, while a local account may
+/// use zsh. A home with only one shell's file would not cover both paths.
+func installLoginShellStartup(_ contents: String, in directory: URL) throws {
+    for name in [".zshrc", ".zprofile", ".bash_profile", ".profile"] {
+        try Data(contents.utf8).write(to: directory.appendingPathComponent(name))
+    }
+}
+
+/// Fixture-only provider discovery: a fixed shell and a minimal ambient
+/// environment. Passing an explicit base keeps ZDOTDIR, HOME and provider paths
+/// from the test account out of `HarnessLocator`, while the returned validation
+/// still runs the real executable and SQLite recovery checks.
+func fixtureRecoveryValidation(
+    home: URL
+) -> HostRecordUpgradeCoordinator.NativeRecoveryValidation {
+    { target, configuration in
+        try await PersistentTerminalHost.validateNativeRecovery(
+            target, configuration, shell: "/bin/bash",
+            baseEnvironment: fixtureRecoveryEnvironment(home: home))
+    }
+}
+
+func fixtureRecoveryEnvironment(home: URL) -> [String: String] {
+    ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "dumb"]
+}
+
+/// A target-PTY environment tied to the fixture HOME. Setting ZDOTDIR here also
+/// keeps a hostile ambient ZDOTDIR from replacing the fixture's startup.
+func fixtureLaunchEnvironment(home: URL) -> [String: String] {
+    ["HOME": home.path, "ZDOTDIR": home.path,
+     "PATH": home.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
+     "TERM": "xterm-256color"]
+}
+
 struct OpenCodeLegacyRecoveryTests {
     private static let family = """
     INSERT INTO session VALUES('ses-child','ses-middle','project','$DIRECTORY');
@@ -229,10 +265,12 @@ struct OpenCodeLegacyRecoveryTests {
     func executableDiscoveryFailureHasARecoveryCategory(shellFails: Bool) async throws {
         let fixture = try RecoveryHistoryFixture(""); defer { fixture.remove() }
         // A private login-shell home cannot find a harness, without consulting global settings.
-        try Data((shellFails ? "exit 4\n" : "PATH=/nonexistent\n").utf8).write(to: fixture.directory.appendingPathComponent(".zshrc"))
+        try installLoginShellStartup(shellFails ? "exit 4\n" : "PATH=/nonexistent\n",
+                                     in: fixture.directory)
         let issue: OpenCodeRecoveryIssue = shellFails ? .discoveryUnavailable : .openCodeUnavailable
+        let validate = fixtureRecoveryValidation(home: fixture.directory)
         await #expect(throws: TerminalHostError.launchFailed(issue.rawValue)) {
-            try await PersistentTerminalHost.validateNativeRecovery(fixture.target("ses-root"), nil)
+            try await validate(fixture.target("ses-root"), nil)
         }
     }
 }
