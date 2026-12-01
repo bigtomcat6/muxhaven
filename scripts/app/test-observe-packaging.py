@@ -71,12 +71,6 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("shasum -a 256", prepare)
         self.assertIn('build-observe-helper.sh"', prepare)
         self.assertIn('--output "$rust_root/muxhaven-observe"', prepare)
-        self.assertIn('"$rustup_bin" run 1.100.1 cargo test --locked --workspace',
-                      prepare)
-        self.assertIn('toolchain_rustc=$(pinned_tool rustc)', prepare)
-        self.assertIn('toolchain_rustdoc=$(pinned_tool rustdoc)', prepare)
-        self.assertIn('RUSTC="$toolchain_rustc" RUSTDOC="$toolchain_rustdoc"',
-                      prepare)
         self.assertIn("--component rustfmt --component clippy", prepare)
         self.assertNotIn("source ./", prepare)
         self.assertNotIn("$HOME/.cargo/env", prepare)
@@ -86,128 +80,26 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("CARGO_HOME:-$HOME/.cargo", test_build)
 
 
-class HostedRustTestTests(unittest.TestCase):
-    """Drive the hosted Rust step shape: system-only PATH, no rustup shims.
+class HostedRustBuildTests(unittest.TestCase):
+    """The hosted step builds the locked helper without repeating Cargo tests.
 
-    Cargo resolves rustc (and rustdoc for doc tests) by name unless RUSTC and
-    RUSTDOC are set. The fixture tools reject a missing binary exactly like
-    Cargo, so this test is red when the hosted step forgets the export.
+    Release preparation runs once per dispatch on a clean runner. The reviewed
+    build entry is the only Cargo build path and CI already gates the Rust
+    suite, so preparation must not start a second Cargo test run.
     """
 
-    def hosted_rust_test_block(self):
-        text = PREPARE_BUILD.read_text()
-        marker = "# The pinned Rust helper and its shared-fixture tests execute natively here.\n"
-        start = text.index(marker) + len(marker)
-        start = text.index("\n(", start) + 1
-        end = text.index("\n)\n", start) + len("\n)\n")
-        block = text[start:end]
-        self.assertTrue(block.startswith("("), block)
-        return block
-
-    def make_toolchain(self, bin_directory):
-        (bin_directory / "rustc").write_text(
-            "#!/bin/sh\n"
-            "case \"$1\" in\n"
-            "    --version) printf 'rustc 1.100.1 (fixture)\\n' ;;\n"
-            "    -vV) printf 'rustc 1.100.1 (fixture)\\n'; "
-            "printf 'host: aarch64-apple-darwin\\n' ;;\n"
-            "    *) exit 2 ;;\n"
-            "esac\n")
-        (bin_directory / "rustdoc").write_text(
-            "#!/bin/sh\n"
-            "case \"$1\" in\n"
-            "    --version) printf 'rustdoc 1.100.1 (fixture)\\n' ;;\n"
-            "    *) exit 2 ;;\n"
-            "esac\n")
-        for tool in ("rustc", "rustdoc"):
-            (bin_directory / tool).chmod(0o755)
-
-    def make_cargo(self, path):
-        path.write_text(
-            "#!/bin/sh\n"
-            "rustc=${RUSTC:-rustc}\n"
-            "if ! \"$rustc\" -vV >/dev/null 2>&1; then\n"
-            "    printf 'error: could not execute process `rustc -vV` (never executed)\\n' >&2\n"
-            "    printf '\\nCaused by:\\n  No such file or directory (os error 2)\\n' >&2\n"
-            "    exit 101\n"
-            "fi\n"
-            "rustdoc=${RUSTDOC:-rustdoc}\n"
-            "if ! \"$rustdoc\" --version >/dev/null 2>&1; then\n"
-            "    printf 'error: could not execute process `rustdoc` (never executed)\\n' >&2\n"
-            "    exit 101\n"
-            "fi\n"
-            "printf '%s\\n' \"$*\" > \"$FAKE_CARGO_LOG\"\n"
-            "printf 'RUSTC=%s\\nRUSTDOC=%s\\n' \"$rustc\" \"$rustdoc\" >> \"$FAKE_CARGO_LOG\"\n")
-        path.chmod(0o755)
-
-    def make_rustup(self, path):
-        path.write_text(
-            "#!/bin/sh\n"
-            "set -eu\n"
-            "if [ \"${1:-}\" = which ]; then\n"
-            "    [ \"${2:-}\" = --toolchain ] && [ \"${3:-}\" = 1.100.1 ] || exit 2\n"
-            "    case \"${4:-}\" in\n"
-            "        rustc|rustdoc) printf '%s\\n' \"$FAKE_BIN/${4}\" ;;\n"
-            "        *) exit 2 ;;\n"
-            "    esac\n"
-            "elif [ \"${1:-}\" = run ] && [ \"${2:-}\" = 1.100.1 ] && [ \"${3:-}\" = cargo ]; then\n"
-            "    shift 3\n"
-            "    exec \"$FAKE_CARGO\" \"$@\"\n"
-            "else\n"
-            "    exit 2\n"
-            "fi\n")
-        path.chmod(0o755)
-
-    def make_environment(self, root):
-        repository = root / "repository"
-        (repository / "rust").mkdir(parents=True)
-        rustup_home = root / "rustup"
-        bin_directory = (rustup_home /
-                         "toolchains/1.100.1-aarch64-apple-darwin/bin")
-        bin_directory.mkdir(parents=True)
-        self.make_toolchain(bin_directory)
-        cargo = root / "cargo"
-        self.make_cargo(cargo)
-        rustup = root / "rustup-bin"
-        self.make_rustup(rustup)
-        cargo_log = root / "cargo-invocations.log"
-        env = {
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": str(root / "home"),
-            "RUSTUP_HOME": str(rustup_home),
-            "CARGO_HOME": str(root / "cargo-home"),
-            "rustup_bin": str(rustup),
-            "root": str(repository),
-            "FAKE_BIN": str(bin_directory),
-            "FAKE_CARGO": str(cargo),
-            "FAKE_CARGO_LOG": str(cargo_log),
-        }
-        return env, bin_directory, cargo_log
-
-    def run_block(self, env):
-        return subprocess.run(
-            ["/bin/bash", "-c", "set -euo pipefail\n" + self.hosted_rust_test_block()],
-            capture_output=True, text=True, timeout=60, env=env)
-
-    def test_hosted_rust_tests_need_no_shims_under_sanitized_path(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            env, bin_directory, cargo_log = self.make_environment(
-                Path(temporary).resolve())
-            result = self.run_block(env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            lines = cargo_log.read_text().splitlines()
-            self.assertEqual(lines[0], "test --locked --workspace")
-            self.assertEqual(lines[1], "RUSTC=%s" % (bin_directory / "rustc"))
-            self.assertEqual(lines[2], "RUSTDOC=%s" % (bin_directory / "rustdoc"))
-
-    def test_hosted_rust_test_rejects_tools_outside_the_pinned_toolchain(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            env, _, _ = self.make_environment(Path(temporary).resolve())
-            env["FAKE_BIN"] = "/usr/bin"
-            result = self.run_block(env)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Unexpected pinned rustc path: /usr/bin/rustc",
-                          result.stderr)
+    def test_hosted_prep_invokes_the_locked_build_without_cargo_tests(self):
+        prepare = PREPARE_BUILD.read_text()
+        helper = BUILD_HELPER.read_text()
+        self.assertIn('/bin/bash "$root/scripts/app/build-observe-helper.sh" \\\n'
+                      '    --repository "$root" --output "$rust_root/muxhaven-observe"',
+                      prepare)
+        self.assertIn('"$cargo" build --locked --release --target', helper)
+        self.assertNotIn("cargo test", helper + prepare,
+                         "release preparation repeated the Rust test suite")
+        self.assertNotIn("pinned_tool", prepare)
+        self.assertNotIn("RUSTDOC", prepare)
+        self.assertNotIn("RUSTC=", prepare)
 
 
 class BuildEntryTests(unittest.TestCase):
