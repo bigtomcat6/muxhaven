@@ -60,11 +60,17 @@ struct DeviceIdentityTests {
             var keychain: SecKeychain?
             try #require(SecKeychainOpen(URL(fileURLWithPath: path).appendingPathComponent("test.keychain-db").path, &keychain) == errSecSuccess)
             let reopened = try #require(keychain)
+            let namespace = try #require(environment["MUXHAVEN_IDENTITY_TEST_NAMESPACE"])
+            let syntheticDesktop = HostPeerCodeIdentity(
+                trust: .init(kind: .adHoc, identifier: namespace, teamIdentifier: nil),
+                codeDirectoryHash: String(repeating: "d", count: 40),
+                executable: URL(fileURLWithPath: path).appendingPathComponent("Desktop/MuxHaven.app/Contents/MacOS/MuxHaven"))
             let store = DeviceIdentityStore(
                 directory: URL(fileURLWithPath: path).appendingPathComponent("settings"),
-                keychain: reopened,
-                hasPairedRecords: { _ in true })
-            let identity = try store.loadEnrolled(namespace: #require(environment["MUXHAVEN_IDENTITY_TEST_NAMESPACE"]))
+                keychain: SecurityDeviceKeychain(keychain: reopened),
+                verifier: StubDeviceIdentityCodeVerifier(running: syntheticDesktop),
+                hasPairedRecords: { _ in throw DeviceIdentityError.invalidSettings })
+            let identity = try store.loadEnrolled(namespace: namespace)
             #expect(identity.deviceID.fingerprint == environment["MUXHAVEN_IDENTITY_TEST_PIN"])
             #expect(Data(SHA256.hash(data: identity.certificateDER)).base64EncodedString() == environment["MUXHAVEN_IDENTITY_TEST_CERT"])
             var key: SecKey?
@@ -120,11 +126,12 @@ struct DeviceIdentityTests {
         let enrolled = try fixture.store().enroll(fixture.enrollmentEvidence)
         try FileManager.default.removeItem(at: fixture.desktopBundle)
         let before = (fixture.verifier.desktopCalls, fixture.verifier.hostCalls)
-        // The background Host knows only its settings directory, Keychain handle and
-        // namespace. It neither locates the desktop nor supplies enrollment evidence.
+        // The exact Host authenticates itself without locating the desktop or
+        // reading the pairing roster.
+        fixture.verifier.running = fixture.runningHost
         let store = DeviceIdentityStore(directory: fixture.settingsDirectory,
-                                        keychain: fixture.keychain,
-                                        hasPairedRecords: { _ in true })
+                                        keychain: fixture.boundary, verifier: fixture.verifier,
+                                        hasPairedRecords: { _ in throw DeviceIdentityError.invalidSettings })
         let reopened = try store.loadEnrolled(namespace: fixture.namespace)
         #expect(reopened.deviceID == enrolled.deviceID)
         #expect(reopened.certificateDER == enrolled.certificateDER)
@@ -138,13 +145,123 @@ struct DeviceIdentityTests {
         #expect(throws: DeviceIdentityError.signedProductionACLUnverified) {
             try fixture.store(boundary: recording).enroll(fixture.enrollmentEvidence)
         }
-        // The verified desktop/Host evidence was checked, but no Keychain item or
-        // enrollment marker may be created while the effective signed ACL cannot
-        // be proven to pin the exact code hash after a same-path replacement.
-        #expect(fixture.verifier.desktopCalls == 1)
-        #expect(fixture.verifier.hostCalls == 1)
+        // Refuse from the authenticated running code, before consulting paths.
+        #expect(fixture.verifier.desktopCalls == 0)
+        #expect(fixture.verifier.hostCalls == 0)
         #expect(recording.creations == 0 && recording.lookups == 0)
         #expect(!FileManager.default.fileExists(atPath: fixture.settingsDirectory.path))
+    }
+
+    @Test(arguments: [false, true]) func signedProductionCannotReopenOrRenewCompletedMarkers(hasPrincipals: Bool) throws {
+        let fixture = try Fixture(lane: .production)
+        var fields: [String: Any] = [
+            "spkiDER": Data([1]).base64EncodedString(),
+            "certificateDER": Data([2]).base64EncodedString()
+        ]
+        if hasPrincipals {
+            fields["principals"] = [fixture.desktopExecutable, fixture.hostExecutable].map {
+                ["kind": "developerID", "executable": $0.path, "identifier": fixture.namespace]
+            }
+        }
+        let marker = try writeMarker(in: fixture, fields: fields)
+        let before = try Data(contentsOf: marker)
+        let boundary = MissingKeychain()
+        let store = fixture.store(boundary: boundary)
+        #expect(throws: DeviceIdentityError.signedProductionACLUnverified) {
+            try store.loadEnrolled(namespace: fixture.namespace)
+        }
+        #expect(throws: DeviceIdentityError.signedProductionACLUnverified) {
+            try store.renewEnrolled(namespace: fixture.namespace, now: Date())
+        }
+        #expect(throws: DeviceIdentityError.signedProductionACLUnverified) {
+            try store.loadEnrolled(namespace: HostDeploymentNamespace.development)
+        }
+        #expect(boundary.lookups == 0 && boundary.creations == 0)
+        #expect(try Data(contentsOf: marker) == before)
+    }
+
+    @Test(arguments: [false, true]) func refusesUnboundSameTagKey(interrupted: Bool) throws {
+        let fixture = try Fixture()
+        let tag = Data(("com.muxhaven.device-identity." + namespaceDigest(fixture.namespace)).utf8)
+        // Only a synthetic key in the explicitly scoped fixture Keychain.
+        let oldKey = try fixture.boundary.createKey(tag: tag, trustedApplications: [fixture.desktopExecutable.path])
+        let marker = interrupted ? try writeMarker(in: fixture, fields: ["version": 1, "principals": [
+            ["kind": "adHoc", "executable": fixture.desktopExecutable.path, "identifier": fixture.namespace,
+             "codeDirectoryHash": String(repeating: "d", count: 40)],
+            ["kind": "adHoc", "executable": fixture.hostExecutable.path, "identifier": fixture.hostTrust.hostExecutable.identifier,
+             "codeDirectoryHash": fixture.hostTrust.hostExecutableIdentity.codeDirectoryHash]
+        ]]) : nil
+        let before = try marker.map { try Data(contentsOf: $0) }
+        let boundary = RecordingKeychain(underlying: fixture.boundary)
+        #expect(throws: DeviceIdentityError.enrollmentMismatch) {
+            try fixture.store(boundary: boundary).enroll(fixture.enrollmentEvidence)
+        }
+        #expect(boundary.creations == 0 && boundary.certificateWrites == 0)
+        #expect(try marker.map { try Data(contentsOf: $0) } == before)
+        let stored = try fixture.boundary.key(tag: tag)
+        let preserved = try #require(stored)
+        #expect(SecKeyCopyPublicKey(preserved) == SecKeyCopyPublicKey(oldKey))
+    }
+
+    @Test func completedLegacyMarkerNeverAuthorizesKeyAccess() throws {
+        let fixture = try Fixture()
+        let marker = try writeMarker(in: fixture, fields: [
+            "spkiDER": Data([1]).base64EncodedString(), "certificateDER": Data([2]).base64EncodedString()
+        ])
+        let before = try Data(contentsOf: marker)
+        let boundary = MissingKeychain()
+        #expect(throws: DeviceIdentityError.enrollmentMismatch) {
+            try fixture.store(boundary: boundary).loadEnrolled(namespace: fixture.namespace)
+        }
+        #expect(boundary.lookups == 0 && boundary.creations == 0)
+        #expect(try Data(contentsOf: marker) == before)
+    }
+
+    @Test func reopenRequiresAuthenticatedEnrolledProcess() throws {
+        let fixture = try Fixture()
+        _ = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let boundary = MissingKeychain()
+        let store = fixture.store(boundary: boundary)
+        let host = fixture.runningHost
+        fixture.verifier.running = .init(trust: host.trust, codeDirectoryHash: String(repeating: "f", count: 40),
+                                         executable: host.executable)
+        #expect(throws: DeviceIdentityError.enrollmentMismatch) {
+            try store.renewEnrolled(namespace: fixture.namespace, now: Date())
+        }
+        fixture.verifier.running = nil
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
+            try store.loadEnrolled(namespace: fixture.namespace)
+        }
+        #expect(boundary.lookups == 0 && boundary.creations == 0)
+    }
+
+    @Test func keyAndCertificateLookupsStayInTheWriteKeychain() throws {
+        let fixture = try Fixture()
+        let other = try Fixture()
+        let identity = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let name = namespaceDigest(fixture.namespace)
+        let tag = Data(("com.muxhaven.device-identity." + name).utf8)
+        let label = "MuxHaven Device " + name
+        #expect(try fixture.boundary.key(tag: tag) != nil)
+        #expect(try fixture.boundary.certificate(label: label, matching: identity.certificateDER) != nil)
+        #expect(try other.boundary.key(tag: tag) == nil)
+        #expect(try other.boundary.certificate(label: label, matching: identity.certificateDER) == nil)
+        #expect(throws: DeviceIdentityError.enrolledKeyMissing) {
+            try fixture.store(boundary: other.boundary).loadEnrolled(namespace: fixture.namespace)
+        }
+    }
+
+    private func namespaceDigest(_ namespace: String) -> String {
+        SHA256.hash(data: Data(namespace.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func writeMarker(in fixture: Fixture, fields: [String: Any]) throws -> URL {
+        try FileManager.default.createDirectory(at: fixture.settingsDirectory, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        let marker = fixture.settingsDirectory.appendingPathComponent(namespaceDigest(fixture.namespace) + ".json")
+        try JSONSerialization.data(withJSONObject: fields).write(to: marker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+        return marker
     }
 
     @Test func enrollmentTrustsOnlyVerifiedPrincipals() throws {
@@ -175,10 +292,9 @@ struct DeviceIdentityTests {
         let first = try fixture.store().enroll(fixture.enrollmentEvidence)
         let next = try fixture.additionalHostBuild()
         let evidence = DeviceIdentityEnrollmentEvidence(namespace: fixture.namespace,
-                                                        desktopBundle: fixture.desktopBundle,
-                                                        desktopTrust: fixture.desktopTrust,
                                                         hostBundle: next.bundle,
-                                                        hostTrust: next.trust)
+                                                        hostTrust: next.trust,
+                                                        publicationIsUnchanged: { true })
         let recording = RecordingKeychain(underlying: fixture.boundary)
         // Changing the active managed build cannot rewrite the existing key's
         // effective ACL through this unattended path. Keep the one key and fail
@@ -218,25 +334,21 @@ struct DeviceIdentityTests {
         var malformed = development.enrollmentEvidence
         malformed = DeviceIdentityEnrollmentEvidence(
             namespace: malformed.namespace,
-            desktopBundle: malformed.desktopBundle,
-            desktopTrust: malformed.desktopTrust,
             hostBundle: malformed.hostBundle,
             hostTrust: HostSupportBundleTrust(
                 main: malformed.hostTrust.main,
                 hostExecutable: malformed.hostTrust.hostExecutable,
                 hookExecutable: malformed.hostTrust.hookExecutable,
                 hostExecutableIdentity: HostExecutableCodeIdentity(
-                    architecture: .arm64, codeDirectoryHash: String(repeating: "d", count: 39))))
+                    architecture: .arm64, codeDirectoryHash: String(repeating: "d", count: 39))),
+            publicationIsUnchanged: { true })
         #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
             try development.store().enroll(malformed)
         }
 
-        let production = try Fixture(lane: .production)
-        let evidence = production.enrollmentEvidence
+        let evidence = development.enrollmentEvidence
         let wrongTeam = DeviceIdentityEnrollmentEvidence(
             namespace: evidence.namespace,
-            desktopBundle: evidence.desktopBundle,
-            desktopTrust: evidence.desktopTrust,
             hostBundle: evidence.hostBundle,
             hostTrust: HostSupportBundleTrust(
                 main: evidence.hostTrust.main,
@@ -245,15 +357,40 @@ struct DeviceIdentityTests {
                     identifier: evidence.hostTrust.hostExecutable.identifier,
                     teamIdentifier: "ZZZZZ99999"),
                 hookExecutable: evidence.hostTrust.hookExecutable,
-                hostExecutableIdentity: evidence.hostTrust.hostExecutableIdentity))
+                hostExecutableIdentity: evidence.hostTrust.hostExecutableIdentity),
+            publicationIsUnchanged: { true })
         #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
-            try production.store().enroll(wrongTeam)
+            try development.store().enroll(wrongTeam)
         }
 
         development.verifier.host.removeAll()
         #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
             try development.store().enroll(development.enrollmentEvidence)
         }
+    }
+
+    @Test func rejectsChangedDesktopOrPublicationBeforeCreatingKey() throws {
+        let fixture = try Fixture()
+        let boundary = RecordingKeychain(underlying: fixture.boundary)
+        let store = fixture.store(boundary: boundary)
+        let loaded = try #require(fixture.verifier.running)
+        fixture.verifier.desktop = .init(trust: loaded.trust, codeDirectoryHash: String(repeating: "f", count: 40),
+                                         executable: loaded.executable)
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
+            try store.enroll(fixture.enrollmentEvidence)
+        }
+        fixture.verifier.desktop = loaded
+        let evidence = fixture.enrollmentEvidence
+        let replaced = DeviceIdentityEnrollmentEvidence(namespace: evidence.namespace, hostBundle: evidence.hostBundle,
+                                                        hostTrust: evidence.hostTrust, publicationIsUnchanged: { false })
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) { try store.enroll(replaced) }
+        let host = evidence.hostTrust
+        fixture.verifier.host[fixture.hostBundle.standardizedFileURL] = .init(
+            main: host.main, hostExecutable: host.hostExecutable, hookExecutable: host.hookExecutable,
+            hostExecutableIdentity: .init(architecture: .arm64, codeDirectoryHash: String(repeating: "e", count: 40)))
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) { try store.enroll(evidence) }
+        #expect(boundary.lookups == 0 && boundary.creations == 0)
+        #expect(!FileManager.default.fileExists(atPath: fixture.settingsDirectory.path))
     }
 
     @Test func hashesCanonicalSPKINotCertificate() throws {
@@ -409,6 +546,7 @@ struct DeviceIdentityTests {
         let underlying: any DeviceKeychain
         var lookups = 0
         var creations = 0
+        var certificateWrites = 0
         var trustedApplications: [String] = []
         init(underlying: any DeviceKeychain) { self.underlying = underlying }
         func key(tag: Data) throws -> SecKey? { lookups += 1; return try underlying.key(tag: tag) }
@@ -421,6 +559,7 @@ struct DeviceIdentityTests {
             try underlying.certificate(label: label, matching: der)
         }
         func storeCertificate(_ certificate: SecCertificate, label: String) throws {
+            certificateWrites += 1
             try underlying.storeCertificate(certificate, label: label)
         }
     }

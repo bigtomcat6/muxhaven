@@ -16,66 +16,43 @@ implicit authority instead of an explicitly verified publication.
 
 ## Boundary
 
-`DeviceIdentityStore` now consumes `DeviceIdentityEnrollmentEvidence`:
-
-- `namespace`;
-- the running desktop App bundle and its verified `HostCodeSignatureTrust`;
-- the exact published managed Host bundle and the `HostSupportBundleTrust`
-  returned by `HostCodeSignatureVerifier.supportBundle(at:expectation:)`,
-  including the arm64 Host CodeDirectory hash.
-
-`enroll(_:)` re-verifies both bundles, requires one consistent publisher/package,
-derives the desktop main executable from the signed bundle's `Info.plist`, and
-derives only `Contents/MacOS/muxhaven-host` from the verified Host publication.
-The development lane creates one nonextractable key whose ACL contains exactly
-those two executable paths. The marker records the two principal identities so
-a later enrollment cannot silently claim different principals.
+`DeviceIdentityStore.enroll(_:)` authenticates the loaded desktop code and
+requires its on-disk bundle to match. The package-only
+`DeviceIdentityEnrollmentEvidence` handoff requires the namespace, bundle URL,
+exact `HostSupportBundleTrust` (including the arm64 Host CodeDirectory hash),
+and a check against the tree captured in the same deployment verification.
+A later static code read must match that evidence; it cannot establish new
+authority. Only the isolated development lane creates a nonextractable key.
+The completed marker binds the key's SPKI to both exact code principals.
 
 The background Host calls `loadEnrolled(namespace:)`: it opens the durable
-settings directory and Keychain handle, never locates the desktop, never creates
-a missing key, and never replaces an enrolled identity when access fails.
+settings directory and explicit Keychain handle. It verifies its loaded code
+against a completed marker. It never locates the desktop, reads the roster,
+creates a missing key or replaces an enrolled identity when access fails.
 `renewEnrolled(namespace:now:)` renews the certificate with the same key.
 
-The signed production lane validates the same evidence and then throws
-`DeviceIdentityError.signedProductionACLUnverified` before any settings or
-Keychain write. A path-derived `SecTrustedApplication` does not prove that the
+Authenticated Developer ID code gets
+`DeviceIdentityError.signedProductionACLUnverified` on enroll, reopen and
+renew, before any settings or Keychain access. Unknown code also fails closed.
+A path-derived `SecTrustedApplication` does not prove that the
 effective ACL rejects a same-path executable with a different code hash. That
 lane remains fail-closed until a disposable signed Keychain trial establishes the
 exact effective ACL behavior.
 
 ## Desktop and Host call sites
 
-Desktop, on an explicit owner-scoped LAN enrollment:
-
-```swift
-let desktopTrust = try HostCodeSignatureVerifier.trust(
-    of: Bundle.main.bundleURL,
-    expectation: HostCodeSignatureExpectation(
-        identifier: namespace, kind: expectedKind, teamIdentifier: nil))
-let published = try await deployment.inspectPublished(publishedBundleURL)
-let hostIdentifier = "\(published.namespace).hostruntime.\(published.key.rawValue)"
-let hostTrust = try HostCodeSignatureVerifier.supportBundle(
-    at: published.bundleURL,
-    expectation: HostCodeSignatureExpectation(
-        identifier: hostIdentifier,
-        kind: expectedKind, teamIdentifier: desktopTrust.teamIdentifier))
-let identity = try store.enroll(DeviceIdentityEnrollmentEvidence(
-    namespace: published.namespace,
-    desktopBundle: Bundle.main.bundleURL,
-    desktopTrust: desktopTrust,
-    hostBundle: published.bundleURL,
-    hostTrust: hostTrust))
-```
-
-The published runtime and its build identity must first come from
-`HostRuntimeDeployment`, which remains responsible for the exact publication
-path, manifest and staged tree. The identity store does not reimplement that
-deployment policy.
+Owner integration must carry the `trust` and `identity` from the same
+`HostRuntimeDeployment.verifiedPublished` result into the handoff. The
+`publicationIsUnchanged` closure must check the current tree against that
+captured identity. `inspectPublished` alone drops this evidence; do not call
+it and then recreate trust independently from the returned path. This fix does
+not change deployment or add a desktop or Host LAN call site. Identity errors
+must make LAN unavailable, not make local Host startup fail.
 
 Background Host:
 
 ```swift
-let identity = try store.loadEnrolled(namespace: signedNamespace)
+let identity = try store.loadEnrolled(namespace: managedNamespace)
 ```
 
 ## Invariants
@@ -91,11 +68,13 @@ let identity = try store.loadEnrolled(namespace: signedNamespace)
   implemented: a disposable `SecKeychainItemSetAccess` probe did not return
   within 120 seconds, so the signed trial must settle whether an unattended
   owner-driven update exists at all.
-- Production Developer ID and development ad-hoc lanes cannot cross: the
-  production namespace requires a Developer ID publisher, and every other
-  namespace requires ad-hoc principals.
+- Developer ID code cannot select development by changing the requested
+  namespace. Only the known development namespace is admitted with exact
+  dynamically authenticated ad-hoc code.
+- Unbound same-tag keys and legacy or interrupted markers are refused and
+  preserved; the store does not repair, delete or replace them.
 
-## Verification
+## First-pass verification (historical)
 
 - Focused: `swift test --filter DeviceIdentityTests` — 15 tests passed.
 - Focused: `swift test --filter 'LANTLSTests|PairingTests'` — 25 tests passed.

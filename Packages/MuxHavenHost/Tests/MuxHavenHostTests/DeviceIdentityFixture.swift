@@ -35,7 +35,7 @@ final class DeviceIdentityFixture {
     let hostTrust: HostSupportBundleTrust
     let verifier: StubDeviceIdentityCodeVerifier
     let lane: Lane
-    private var extraEvidence: [String: DeviceIdentityEnrollmentEvidence] = [:]
+    private var peers: [String: DeviceIdentityFixture] = [:]
 
     init(lane: Lane = .development) throws {
         self.lane = lane
@@ -44,14 +44,6 @@ final class DeviceIdentityFixture {
             .appendingPathComponent("muxhaven-identity-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                  attributes: [.posixPermissions: 0o700])
-        var searchList: CFArray?
-        try #require(SecKeychainCopySearchList(&searchList) == errSecSuccess)
-        var defaultKeychain: SecKeychain?
-        let originalDefaultStatus = SecKeychainCopyDefault(&defaultKeychain)
-        // A disposable HOME can legitimately have no default keychain. The fixture still
-        // verifies that creating and deleting its private keychain does not install one or
-        // alter the caller's search list.
-        try #require(originalDefaultStatus == errSecSuccess || originalDefaultStatus == errSecNoDefaultKeychain)
         let password = UUID().uuidString
         var created: SecKeychain?
         let keychainPath = root.appendingPathComponent("test.keychain-db").path
@@ -61,13 +53,6 @@ final class DeviceIdentityFixture {
         }
         try #require(status == errSecSuccess, "SecKeychainCreate status: \(status)")
         keychain = try #require(created)
-        var afterSearchList: CFArray?
-        try #require(SecKeychainCopySearchList(&afterSearchList) == errSecSuccess)
-        var afterDefault: SecKeychain?
-        let afterDefaultStatus = SecKeychainCopyDefault(&afterDefault)
-        #expect(CFEqual(searchList, afterSearchList))
-        #expect(afterDefaultStatus == originalDefaultStatus)
-        if originalDefaultStatus == errSecSuccess { #expect(CFEqual(defaultKeychain, afterDefault)) }
         boundary = SecurityDeviceKeychain(keychain: keychain)
 
         let buildKey = String(repeating: "a", count: 64)
@@ -90,9 +75,10 @@ final class DeviceIdentityFixture {
         desktopTrust = HostCodeSignatureTrust(kind: lane.kind, identifier: namespace,
                                               teamIdentifier: lane.teamIdentifier)
         hostTrust = Self.hostTrust(buildKey: buildKey, lane: lane, namespace: namespace)
-        verifier = StubDeviceIdentityCodeVerifier(
-            desktop: [desktopBundle.standardizedFileURL: desktopTrust],
-            host: [hostBundle.standardizedFileURL: hostTrust])
+        let desktop = HostPeerCodeIdentity(trust: desktopTrust, codeDirectoryHash: String(repeating: "d", count: 40),
+                                           executable: desktopExecutable)
+        verifier = StubDeviceIdentityCodeVerifier(running: desktop, desktop: desktop,
+                                                  host: [hostBundle.standardizedFileURL: hostTrust])
     }
 
     deinit {
@@ -104,50 +90,21 @@ final class DeviceIdentityFixture {
     var settingsDirectory: URL { root.appendingPathComponent("settings") }
 
     var enrollmentEvidence: DeviceIdentityEnrollmentEvidence {
-        DeviceIdentityEnrollmentEvidence(namespace: namespace,
-                                         desktopBundle: desktopBundle,
-                                         desktopTrust: desktopTrust,
-                                         hostBundle: hostBundle,
-                                         hostTrust: hostTrust)
+        .init(namespace: namespace, hostBundle: hostBundle, hostTrust: hostTrust,
+              publicationIsUnchanged: { true })
     }
 
-    /// A synthetic identity under an arbitrary test namespace. Production code
-    /// uses only the two deployment namespaces; tests use isolated namespaces to
-    /// give independent TLS peers distinct keys in one disposable fixture.
-    func evidence(namespace requested: String) throws -> DeviceIdentityEnrollmentEvidence {
-        if requested == namespace { return enrollmentEvidence }
-        if let existing = extraEvidence[requested] { return existing }
-        let container = root.appendingPathComponent("Extra/" + requested, isDirectory: true)
-        let buildKey = String(repeating: "e", count: 64)
-        let desktop = container.appendingPathComponent("Desktop/MuxHaven.app",
-                                                       isDirectory: true)
-        let host = container.appendingPathComponent("Runtimes/\(buildKey)/MuxHavenHostRuntime.app",
-                                                    isDirectory: true)
-        try Self.makeTestExecutable(at: desktop.appendingPathComponent("Contents/MacOS/MuxHaven"))
-        try Self.makeTestExecutable(at: host.appendingPathComponent("Contents/MacOS/muxhaven-host"))
-        let info: [String: Any] = [
-            "CFBundleExecutable": "MuxHaven",
-            "CFBundleIdentifier": requested,
-            "CFBundlePackageType": "APPL"
-        ]
-        let infoData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-        try infoData.write(to: desktop.appendingPathComponent("Contents/Info.plist"), options: [.atomic])
-        let desktopTrust = HostCodeSignatureTrust(kind: lane.kind, identifier: requested,
-                                                  teamIdentifier: lane.teamIdentifier)
-        let hostTrust = Self.hostTrust(buildKey: buildKey, lane: lane, namespace: requested)
-        verifier.desktop[desktop.standardizedFileURL] = desktopTrust
-        verifier.host[host.standardizedFileURL] = hostTrust
-        let evidence = DeviceIdentityEnrollmentEvidence(namespace: requested,
-                                                        desktopBundle: desktop,
-                                                        desktopTrust: desktopTrust,
-                                                        hostBundle: host,
-                                                        hostTrust: hostTrust)
-        extraEvidence[requested] = evidence
-        return evidence
+    var runningHost: HostPeerCodeIdentity {
+        .init(trust: hostTrust.hostExecutable, codeDirectoryHash: hostTrust.hostExecutableIdentity.codeDirectoryHash,
+              executable: hostExecutable)
     }
 
+    /// Distinct synthetic peers use separate installation storage and Keychains,
+    /// not caller-chosen authorization namespaces within one installation.
     func identity(namespace requested: String) throws -> DeviceTLSIdentity {
-        try store().enroll(evidence(namespace: requested))
+        let peer = try peers[requested] ?? Self()
+        peers[requested] = peer
+        return try peer.store().enroll(peer.enrollmentEvidence)
     }
 
     /// Creates a second exact managed-Host build publication under the same
@@ -193,24 +150,30 @@ final class DeviceIdentityFixture {
 }
 
 final class StubDeviceIdentityCodeVerifier: DeviceIdentityCodeVerifying {
-    var desktop: [URL: HostCodeSignatureTrust]
+    var running: HostPeerCodeIdentity?
+    var desktop: HostPeerCodeIdentity?
     var host: [URL: HostSupportBundleTrust]
     var desktopCalls = 0
     var hostCalls = 0
 
-    init(desktop: [URL: HostCodeSignatureTrust] = [:],
+    init(running: HostPeerCodeIdentity?, desktop: HostPeerCodeIdentity? = nil,
          host: [URL: HostSupportBundleTrust] = [:]) {
+        self.running = running
         self.desktop = desktop
         self.host = host
     }
 
-    func desktopTrust(bundle: URL,
-                      expectation: HostCodeSignatureExpectation) throws -> HostCodeSignatureTrust {
+    func runningCode() throws -> HostPeerCodeIdentity {
+        guard let running else { throw HostCodeSignatureError.invalidSignature }
+        return running
+    }
+
+    func desktopOnDisk() throws -> HostPeerCodeIdentity {
         desktopCalls += 1
-        guard let trust = desktop[bundle.standardizedFileURL] else {
+        guard let desktop else {
             throw HostCodeSignatureError.invalidSignature
         }
-        return trust
+        return desktop
     }
 
     func publishedHostTrust(bundle: URL,

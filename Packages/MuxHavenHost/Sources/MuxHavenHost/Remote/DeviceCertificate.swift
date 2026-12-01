@@ -4,12 +4,11 @@ import MuxHavenCore
 public enum DeviceIdentityError: Error, Equatable {
     case unsupportedPlatform, invalidNamespace, invalidCertificate, invalidKey
     case enrolledKeyMissing, enrollmentMismatch, certificateMissing, unsafeSettings, invalidSettings
-    /// The enrollment evidence did not describe the exact verified production
-    /// App plus managed Host publication, or the code verifier disagreed.
+    /// The loaded code or managed publication did not match the admitted trust lane.
     case invalidEnrollmentEvidence
     /// The background Host reopened before any completed enrollment existed.
     case notEnrolled
-    /// Signed production enrollment stays closed until a disposable signed trial
+    /// Signed production identity use stays closed until a disposable signed trial
     /// proves the effective Keychain ACL pins the exact code hash and rejects a
     /// same-path replacement. `SecTrustedApplicationCreateFromPath` alone does
     /// not establish that.
