@@ -15,10 +15,11 @@ private final class HostServiceDiscoveryFixture {
     let temporary: URL
     let namespace: String
 
-    init(namespace: String = "org.muxhaven.test." + UUID().uuidString.prefix(8)) throws {
+    init(namespace: String = "org.muxhaven.test." + UUID().uuidString.prefix(8),
+         supportName: String = "Support") throws {
         root = URL(fileURLWithPath: "/private/tmp")
             .appendingPathComponent("hsd-" + UUID().uuidString.prefix(12), isDirectory: true)
-        support = root.appendingPathComponent("Support", isDirectory: true)
+        support = root.appendingPathComponent(supportName, isDirectory: true)
         cache = root.appendingPathComponent("Cache", isDirectory: true)
         temporary = root.appendingPathComponent("Temporary", isDirectory: true)
         for directory in [root, support, cache, temporary] {
@@ -54,6 +55,37 @@ private final class HostServiceDiscoveryFixture {
     func contents(_ directory: URL) throws -> [String] {
         try FileManager.default.contentsOfDirectory(atPath: directory.path)
     }
+
+    func contentsByName(_ directory: URL) throws -> [String: Data] {
+        var result: [String: Data] = [:]
+        for name in try contents(directory) {
+            result[name] = try Data(contentsOf: directory.appendingPathComponent(name))
+        }
+        return result
+    }
+
+    /// A real schema-1 catalogue copied from a live WAL-mode writer. The donor
+    /// stays open while the files are copied so the destination really carries
+    /// an uncheckpointed `-wal`, and optionally a `-shm`, like a crashed or
+    /// still-starting legacy Host would.
+    func makeWALCatalogue(copyingSharedMemory: Bool) throws -> URL {
+        let donor = try HostServicePaths.catalogueDirectory(
+            namespace: namespace + ".donor", base: support)
+        let store = try SessionStore(directory: donor)
+        let catalogue = try HostServicePaths.catalogueDirectory(
+            namespace: namespace, base: support)
+        var suffixes = ["", "-wal"]
+        if copyingSharedMemory { suffixes.append("-shm") }
+        for suffix in suffixes {
+            let source = donor.appendingPathComponent("sessions.sqlite" + suffix)
+            let destination = catalogue.appendingPathComponent("sessions.sqlite" + suffix)
+            try FileManager.default.copyItem(at: source, to: destination)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        }
+        withExtendedLifetime(store) {}
+        return catalogue
+    }
 }
 
 @Suite(.serialized)
@@ -72,10 +104,12 @@ struct HostServiceDiscoveryTests {
     @Test func validZeroRecordCatalogueIsLegacyEvidenceWithoutCreatingAnEndpoint() async throws {
         let fixture = try HostServiceDiscoveryFixture()
         let catalogue = try fixture.makeCatalogue()
+        let before = try fixture.contentsByName(catalogue)
 
         let discovery = await fixture.discovery()
 
         #expect(discovery == .legacy(nil, catalogue: catalogue))
+        #expect(try fixture.contentsByName(catalogue) == before)
         #expect(!FileManager.default.fileExists(atPath: fixture.durableRuntimeRoot.path))
         #expect(try fixture.contents(fixture.temporary).isEmpty)
         #expect(try fixture.contents(fixture.support)
@@ -200,6 +234,138 @@ struct HostServiceDiscoveryTests {
         try FileManager.default.createDirectory(
             at: runtimes, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .unresolved(.storageUnavailable))
+    }
+
+    @Test func unconfirmedWALWithoutSharedMemoryIsUnresolvedAndNeverWrites() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeWALCatalogue(copyingSharedMemory: false)
+        let before = try fixture.contentsByName(catalogue)
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .unresolved(.incompatibleSchema))
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test func emptyWALWithoutSharedMemoryIsReadWithoutCreatingIt() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeCatalogue()
+        // A cleanly closed WAL-mode catalogue keeps a truncated `-wal`; losing
+        // its shared-memory index must not recreate one during discovery.
+        try FileManager.default.removeItem(
+            at: catalogue.appendingPathComponent("sessions.sqlite-shm"))
+        let before = try fixture.contentsByName(catalogue)
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .legacy(nil, catalogue: catalogue))
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test func populatedCatalogueIsLegacyEvidenceWithoutWriting() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeCatalogue()
+        do {
+            let store = try SessionStore(directory: catalogue)
+            for index in 0..<2 {
+                let terminal = TerminalSession(
+                    title: "Fixture \(index)", workingDirectory: "/tmp",
+                    harness: .shell, process: .exited(code: 0))
+                try store.save(RetainedSession(generation: UUID(), terminal: terminal))
+            }
+        }
+        let before = try fixture.contentsByName(catalogue)
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .legacy(nil, catalogue: catalogue))
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test func applicationSupportPathWithSpacesIsReadWithoutWriting() async throws {
+        let fixture = try HostServiceDiscoveryFixture(supportName: "Application Support")
+        let catalogue = try fixture.makeCatalogue()
+        let before = try fixture.contentsByName(catalogue)
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .legacy(nil, catalogue: catalogue))
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test func sharedMemoryIsUnresolvedAndNeverRewrittenByDiscovery() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeWALCatalogue(copyingSharedMemory: true)
+        let before = try fixture.contentsByName(catalogue)
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .unresolved(.incompatibleSchema))
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test func idleRuntimeDebrisDoesNotMaskEnabledRegistration() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        _ = try HostServicePaths(namespace: fixture.namespace, base: fixture.temporary)
+
+        for registration in [HostServiceRegistration.enabled, .requiresApproval] {
+            let discovery = await fixture.discovery(registration: registration)
+            #expect(discovery == .legacy(nil, catalogue: try fixture.cataloguePath()))
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.durableRuntimeRoot.path))
+    }
+
+    @Test func unreadableTemporaryLockDoesNotMaskAHeldDurableOwner() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let durable = try HostServicePaths(
+            namespace: fixture.namespace,
+            base: try HostServicePaths.runtimeBase(cacheRoot: fixture.cache))
+        let owner = try HostServiceOwnership(paths: durable)
+        let temporary = try HostServicePaths(namespace: fixture.namespace, base: fixture.temporary)
+        try FileManager.default.createSymbolicLink(
+            at: temporary.directory.appendingPathComponent("l"),
+            withDestinationURL: fixture.root.appendingPathComponent("missing-lock"))
+
+        let discovery = await fixture.discovery()
+
+        guard case .legacy(let endpoints, let catalogue) = discovery else {
+            Issue.record("expected the held durable owner to remain legacy evidence")
+            return
+        }
+        #expect(endpoints?.primary.directory == durable.directory)
+        #expect(endpoints?.companions.isEmpty == true)
+        #expect(catalogue == (try fixture.cataloguePath()))
+        withExtendedLifetime(owner) {}
+    }
+
+    @Test func unsafeCatalogueAncestorIsUnresolvedInsteadOfAbsent() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let muxhaven = fixture.support.appendingPathComponent("MuxHaven", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: muxhaven, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createSymbolicLink(
+            at: muxhaven.appendingPathComponent("Instances", isDirectory: true),
+            withDestinationURL: fixture.root.appendingPathComponent("missing"))
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .unresolved(.incompatibleSchema))
+    }
+
+    @Test func unsafeManagedAncestorIsUnresolvedInsteadOfClean() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let muxhaven = fixture.support.appendingPathComponent("MuxHaven", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: muxhaven, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createSymbolicLink(
+            at: muxhaven.appendingPathComponent("Hosts", isDirectory: true),
+            withDestinationURL: fixture.root.appendingPathComponent("missing"))
 
         let discovery = await fixture.discovery()
 

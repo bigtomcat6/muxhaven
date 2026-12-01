@@ -43,6 +43,8 @@ public enum HostServiceDiscovery: Equatable, Sendable {
             if try publishedRuntimeExists(namespace: namespace, base: applicationSupport) {
                 return .unresolved(.storageUnavailable)
             }
+            let catalogue = try HostServicePaths.cataloguePath(
+                namespace: namespace, base: applicationSupport)
             let endpoints: HostServiceEndpoints?
             do {
                 endpoints = try HostServicePaths.existingEndpoints(
@@ -50,44 +52,83 @@ public enum HostServiceDiscovery: Equatable, Sendable {
             } catch {
                 return .unresolved(.storageUnavailable)
             }
-            let catalogue = try HostServicePaths.cataloguePath(
-                namespace: namespace, base: applicationSupport)
-            let catalogueEvidence = LegacyHostAdoption.catalogueEvidence(at: catalogue)
+            // Same authority order as `HostServicePaths.active`: a verified
+            // held primary is authoritative and no companion is consulted for
+            // it. A damaged companion is never returned as handoff-eligible.
+            var verifiedEndpoints: HostServiceEndpoints?
             if let endpoints {
-                var held = false
-                for paths in endpoints.all {
-                    switch HostServiceOwnership.executionState(paths: paths) {
-                    case .held: held = true
-                    case .unknown: return .unresolved(.storageUnavailable)
-                    case .idle: continue
-                    }
+                switch endpointOwnership(endpoints) {
+                case .held(let verified):
+                    return .legacy(verified, catalogue: catalogue)
+                case .unresolved:
+                    return .unresolved(.storageUnavailable)
+                case .idle(let verified):
+                    verifiedEndpoints = verified
                 }
-                if held { return .legacy(endpoints, catalogue: catalogue) }
             }
-            switch catalogueEvidence {
+            switch LegacyHostAdoption.catalogueEvidence(at: catalogue) {
             case .schema1:
-                return .legacy(endpoints, catalogue: catalogue)
+                return .legacy(verifiedEndpoints, catalogue: catalogue)
             case .sentinel, .unresolved:
                 return .unresolved(.incompatibleSchema)
             case .absent:
                 break
             }
-            if endpoints != nil {
+            switch await registration() {
+            case .enabled, .requiresApproval:
+                // A same-namespace registration is installation evidence even
+                // beside idle runtime debris or an empty catalogue location.
+                return .legacy(nil, catalogue: catalogue)
+            case .notRegistered:
                 // An idle runtime directory or lock without a catalogue or
                 // registration is neither an installation nor affirmative
                 // absence; leave it untouched and require repair.
-                return .unresolved(.unavailable)
-            }
-            switch await registration() {
-            case .enabled, .requiresApproval:
-                return .legacy(nil, catalogue: catalogue)
-            case .notRegistered:
-                return .clean
+                return verifiedEndpoints == nil ? .clean : .unresolved(.unavailable)
             case .unavailable:
                 return .unresolved(.unavailable)
             }
         } catch {
             return .unresolved(.storageUnavailable)
+        }
+    }
+
+    private enum EndpointOwnership {
+        case idle(HostServiceEndpoints)
+        case held(HostServiceEndpoints)
+        case unresolved
+    }
+
+    private static func endpointOwnership(_ endpoints: HostServiceEndpoints) -> EndpointOwnership {
+        switch HostServiceOwnership.executionState(paths: endpoints.primary) {
+        case .unknown:
+            return .unresolved
+        case .held:
+            // `HostServicePaths.active` never consults companions behind a
+            // held primary; returning only that primary keeps a damaged or
+            // live companion out of any later handoff.
+            return .held(HostServiceEndpoints(
+                primary: endpoints.primary, companions: []))
+        case .idle:
+            var readable: [HostServicePaths] = []
+            var held = false
+            var unknown = false
+            for companion in endpoints.companions {
+                switch HostServiceOwnership.executionState(paths: companion) {
+                case .held:
+                    held = true
+                    readable.append(companion)
+                case .idle:
+                    readable.append(companion)
+                case .unknown:
+                    unknown = true
+                }
+            }
+            if held {
+                return .held(HostServiceEndpoints(
+                    primary: endpoints.primary, companions: readable))
+            }
+            return unknown ? .unresolved : .idle(HostServiceEndpoints(
+                primary: endpoints.primary, companions: readable))
         }
     }
 
@@ -97,7 +138,7 @@ public enum HostServiceDiscovery: Equatable, Sendable {
         var info = stat()
         if lstat(managed.path, &info) != 0 {
             guard errno == ENOENT else { throw HostLifecycleIssue.storageUnavailable }
-            return nil
+            return try isAbsent(managed, under: base) ? nil : .unresolved(.storageUnavailable)
         }
         let directory: IngressDirectory
         do { directory = try IngressDirectory(managed, create: false) }
@@ -124,6 +165,34 @@ public enum HostServiceDiscovery: Equatable, Sendable {
         var info = stat()
         if lstat(url.path, &info) == 0 { return true }
         guard errno == ENOENT else { throw HostLifecycleIssue.storageUnavailable }
+        guard try isAbsent(url, under: base) else {
+            throw HostLifecycleIssue.storageUnavailable
+        }
+        return false
+    }
+
+    /// `true` only when `url` is missing and every existing ancestor between
+    /// `base` and it is one of our private directories. A dangling or foreign
+    /// intermediate symlink otherwise collapses the final probe into ENOENT
+    /// and would be mistaken for affirmative absence.
+    private static func isAbsent(_ url: URL, under base: URL) throws -> Bool {
+        let basePath = base.path.hasSuffix("/") ? String(base.path.dropLast()) : base.path
+        guard url.path.hasPrefix(basePath + "/") else {
+            throw HostLifecycleIssue.storageUnavailable
+        }
+        var current = base
+        let relative = url.path.dropFirst(basePath.count + 1)
+        for component in relative.split(separator: "/", omittingEmptySubsequences: true) {
+            current.appendPathComponent(String(component), isDirectory: true)
+            var info = stat()
+            if lstat(current.path, &info) != 0 {
+                return errno == ENOENT
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+                  info.st_mode & 0o7777 == 0o700 else {
+                return false
+            }
+        }
         return false
     }
 }

@@ -138,25 +138,166 @@ public actor LegacyHostAdoption {
         let database = catalogue.appendingPathComponent(sourceDatabaseName)
         var info = stat()
         if lstat(database.path, &info) != 0 {
-            guard errno == ENOENT else { return .unresolved }
+            guard errno == ENOENT, catalogueAncestorsAreTrusted(catalogue) else {
+                return .unresolved
+            }
             return directoryIsAbsentOrEmpty(catalogue) ? .absent : .unresolved
         }
         guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
               info.st_nlink == 1, info.st_mode & 0o7777 == 0o600 else {
             return .unresolved
         }
-        guard let version = try? userVersion(catalogue: catalogue) else { return .unresolved }
+        switch walPresence(at: catalogue) {
+        case .absent:
+            guard !sidecarExists(catalogue, "-shm"), !sidecarExists(catalogue, "-journal") else {
+                return .unresolved
+            }
+            do {
+                let store = try SessionStore(directory: catalogue, readOnly: true)
+                let count = try store.count()
+                guard count >= 0, count <= maximumImportRecords else { return .unresolved }
+                _ = try store.page(limit: min(max(count, 1), 200), offset: 0)
+                return .schema1(hostID: store.hostID, recordCount: count)
+            } catch {
+                return .unresolved
+            }
+        case .emptyFrames:
+            guard !sidecarExists(catalogue, "-journal") else { return .unresolved }
+            return immutableEvidence(at: catalogue)
+        case .unconfirmed:
+            return .unresolved
+        }
+    }
+
+    private enum WALPresence {
+        /// No WAL file. A rollback-journal catalogue can be read normally
+        /// without side effects.
+        case absent
+        /// A zero-length WAL holds no frames, so the main file is complete.
+        case emptyFrames
+        /// A non-empty or unsafe WAL holds state discovery cannot read without
+        /// writing shared memory.
+        case unconfirmed
+    }
+
+    private static func walPresence(at catalogue: URL) -> WALPresence {
+        var info = stat()
+        let path = catalogue.appendingPathComponent(sourceDatabaseName + "-wal").path
+        if lstat(path, &info) != 0 { return errno == ENOENT ? .absent : .unconfirmed }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_nlink == 1 else { return .unconfirmed }
+        return info.st_size == 0 ? .emptyFrames : .unconfirmed
+    }
+
+    private static func sidecarExists(_ catalogue: URL, _ suffix: String) -> Bool {
+        var info = stat()
+        return lstat(catalogue.appendingPathComponent(sourceDatabaseName + suffix).path,
+                     &info) == 0
+    }
+
+    /// Read a catalogue whose WAL carries no frames through SQLite's immutable
+    /// interface. That interface opens no shared-memory index and takes no
+    /// locks, so discovery cannot create `-shm` or write read marks into it;
+    /// with the WAL empty the main file is authoritative. Schema, identity and
+    /// the same first record page are revalidated because the read-only store's
+    /// checks must still hold; adoption repeats that proof under its lock.
+    private static func immutableEvidence(at catalogue: URL) -> LegacyCatalogueEvidence {
+        let directory: IngressDirectory
+        do { directory = try IngressDirectory(catalogue, create: false) }
+        catch { return .unresolved }
+        var info = stat()
+        guard fstatat(directory.fd, sourceDatabaseName, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_nlink == 1, info.st_mode & 0o7777 == 0o600,
+              let uri = immutableURI(catalogue.appendingPathComponent(sourceDatabaseName)) else {
+            return .unresolved
+        }
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(uri, &handle,
+                              SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX |
+                              SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
+            return .unresolved
+        }
+        defer { sqlite3_close(handle) }
+        guard let version = scalarInt64(handle, "PRAGMA user_version") else { return .unresolved }
         if version == sentinelVersion { return .sentinel }
         guard version == 1 else { return .unresolved }
+        do { try SessionStore.verifySchemaVersion1(handle) }
+        catch { return .unresolved }
+        guard let count = scalarInt64(handle, "SELECT count(*) FROM records"),
+              count >= 0, count <= Int64(maximumImportRecords) else {
+            return .unresolved
+        }
         do {
-            let store = try SessionStore(directory: catalogue, readOnly: true)
-            let count = try store.count()
-            guard count >= 0, count <= maximumImportRecords else { return .unresolved }
-            _ = try store.page(limit: min(max(count, 1), 200), offset: 0)
-            return .schema1(hostID: store.hostID, recordCount: count)
+            for payload in try payloadPage(handle, count: Int(count)) {
+                _ = try JSONDecoder().decode(RetainedSession.self, from: payload)
+            }
         } catch {
             return .unresolved
         }
+        let identities = strings(handle, "SELECT value FROM meta WHERE key = 'hostID'")
+        guard identities.count == 1, let hostID = UUID(uuidString: identities[0]) else {
+            return .unresolved
+        }
+        return .schema1(hostID: hostID, recordCount: Int(count))
+    }
+
+    private static func immutableURI(_ database: URL) -> String? {
+        guard database.isFileURL else { return nil }
+        return database.absoluteString + "?immutable=1"
+    }
+
+    private static func payloadPage(_ database: OpaquePointer, count: Int) throws -> [Data] {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, """
+              SELECT payload FROM records
+              ORDER BY active DESC, updated DESC, id LIMIT ?
+              """, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw HostLifecycleIssue.storageUnavailable
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int64(statement, 1, Int64(min(max(count, 1), 200))) == SQLITE_OK else {
+            throw HostLifecycleIssue.storageUnavailable
+        }
+        var payloads: [Data] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let bytes = sqlite3_column_blob(statement, 0) else {
+                    throw HostLifecycleIssue.incompatibleSchema
+                }
+                payloads.append(Data(bytes: bytes,
+                                     count: Int(sqlite3_column_bytes(statement, 0))))
+            case SQLITE_DONE:
+                return payloads
+            default:
+                throw HostLifecycleIssue.storageUnavailable
+            }
+        }
+    }
+
+    /// A missing catalogue is affirmative absence only when every existing
+    /// ancestor below the `MuxHaven` root is one of our private directories. A
+    /// dangling `Instances`/`Sessions` symlink otherwise turns the final
+    /// `lstat` into ENOENT and would be mistaken for a fresh install.
+    private static func catalogueAncestorsAreTrusted(_ catalogue: URL) -> Bool {
+        var current = catalogue.deletingLastPathComponent()
+        var checks: [URL] = []
+        while true {
+            checks.append(current)
+            if current.lastPathComponent == "MuxHaven" { break }
+            let parent = current.deletingLastPathComponent()
+            guard parent.path != current.path else { return false }
+            current = parent
+        }
+        for check in checks.reversed() {
+            var info = stat()
+            if lstat(check.path, &info) != 0 { return errno == ENOENT }
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+                  info.st_mode & 0o7777 == 0o700 else { return false }
+        }
+        return true
     }
 
     private static func directoryIsAbsentOrEmpty(_ url: URL) -> Bool {
