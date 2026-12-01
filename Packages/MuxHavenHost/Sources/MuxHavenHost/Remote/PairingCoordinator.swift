@@ -148,18 +148,18 @@ public actor PairingCoordinator {
         catch { /* Trust is committed. A lost ACK is reconciled using pinned regular mTLS. */ }
         guard generation == token else { return }
         lastCommit = PairingCommitOutcome(peer: peer, acknowledgementDelivered: delivered)
-        generation = UUID()
-        await stop(detachResources())
+        await endInvitation()
     }
     public func reject(attemptID: UUID) async throws {
         await expireIfNeeded()
         guard pending?.approval.attemptID == attemptID else { throw PairingError.staleApproval }
-        await cancel()
+        await endInvitation()
     }
+    /// Explicit shutdown ends both directions. Inbound invitation outcomes use
+    /// endInvitation() so an independent outbound attempt keeps its own lifetime.
     public func cancel() async {
-        generation = UUID()
         outboundTask?.cancel()
-        await stop(detachResources())
+        await endInvitation()
     }
 
     /// Import is bounded and local. Callers own the explicit trusted transfer UI.
@@ -234,7 +234,7 @@ public actor PairingCoordinator {
         }
         guard constantTimeEqual(secret, invitation.secret) else {
             invalidSecrets += 1
-            if invalidSecrets >= 5 { await cancel() } else { await discard(channelID, token: token) }
+            if invalidSecrets >= 5 { await endInvitation() } else { await discard(channelID, token: token) }
             return
         }
         guard pending == nil else { await discard(channelID, token: token); return }
@@ -252,7 +252,7 @@ public actor PairingCoordinator {
         if let channel = channels.removeValue(forKey: id) { await channel.close() }
     }
     private func expireIfNeeded() async {
-        if let deadline, clock.now() >= deadline { await cancel() }
+        if let deadline, clock.now() >= deadline { await endInvitation() }
     }
     private func expire(token: UUID) async {
         guard token == generation else { return }
@@ -260,7 +260,13 @@ public actor PairingCoordinator {
     }
     private func listenerFailed(token: UUID) async {
         guard token == generation else { return }
-        await cancel()
+        await endInvitation()
+    }
+    /// Bumps the generation before releasing inbound resources so stale callbacks cannot
+    /// revive a rejected, expired, consumed or failed invitation. Outbound state is untouched.
+    private func endInvitation() async {
+        generation = UUID()
+        await stop(detachResources())
     }
     private struct Resources: Sendable {
         let listener: TLSListener?

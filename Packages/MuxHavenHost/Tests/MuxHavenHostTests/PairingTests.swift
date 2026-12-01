@@ -188,6 +188,54 @@ struct PairingTests {
         await accepted.close(); await remote.stop(); await client.cancel()
     }
 
+    @Test func inboundRejectionDoesNotCancelOutboundPairing() async throws {
+        let fixture = try PairingFixture()
+        let inbound = PairingCoordinator(identity: try fixture.keys.store().loadOrCreate(namespace: "pair-inbound"),
+                                         hostID: UUID(), binding: fixture.binding,
+                                         store: try RemoteAccessStore(directory: fixture.keys.root.appendingPathComponent("trust-inbound")))
+        let target = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
+        let clientInvitation = try await fixture.client.begin(endpoint: fixture.serviceEndpoint)
+        let outbound = Task { try await fixture.client.pair(invitation: target, label: "Client") }
+        let outboundApproval = try await waitForApproval(fixture.server)
+        let inboundPairing = Task { try await inbound.pair(invitation: clientInvitation, label: "Inbound") }
+        let inboundApproval = try await waitForApproval(fixture.client)
+        try await fixture.client.reject(attemptID: inboundApproval.attemptID)
+        #expect(await fixture.client.currentInvitation() == nil)
+        #expect(await fixture.client.pendingApproval() == nil)
+        // The independent outbound attempt still completes after the inbound rejection.
+        try await fixture.server.approve(attemptID: outboundApproval.attemptID, peer: outboundApproval.peer)
+        try await outbound.value
+        #expect(try fixture.serverStore.isTrustedInbound(fixture.clientIdentity.deviceID))
+        do { try await inboundPairing.value; Issue.record("Rejected inbound pairing completed") } catch { }
+        await inbound.cancel(); await fixture.server.cancel(); await fixture.client.cancel()
+    }
+
+    @Test func inboundExpiryDoesNotCancelOutboundPairing() async throws {
+        let fixture = try PairingFixture()
+        let clock = ManualPairingClock()
+        let client = PairingCoordinator(identity: fixture.clientIdentity, hostID: UUID(), binding: fixture.binding,
+                                        store: fixture.clientStore, clock: clock)
+        let inbound = PairingCoordinator(identity: try fixture.keys.store().loadOrCreate(namespace: "pair-inbound"),
+                                         hostID: UUID(), binding: fixture.binding,
+                                         store: try RemoteAccessStore(directory: fixture.keys.root.appendingPathComponent("trust-inbound-expiry")))
+        let target = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
+        let clientInvitation = try await client.begin(endpoint: fixture.serviceEndpoint)
+        clock.advance(to: 119)
+        let outbound = Task { try await client.pair(invitation: target, label: "Client") }
+        let outboundApproval = try await waitForApproval(fixture.server)
+        let inboundPairing = Task { try await inbound.pair(invitation: clientInvitation, label: "Inbound") }
+        _ = try await waitForApproval(client)
+        // Only the inbound invitation expires; the outbound attempt still has its own deadline.
+        clock.advance(to: 120)
+        #expect(await client.currentInvitation() == nil)
+        #expect(await client.pendingApproval() == nil)
+        try await fixture.server.approve(attemptID: outboundApproval.attemptID, peer: outboundApproval.peer)
+        try await outbound.value
+        #expect(try fixture.serverStore.isTrustedInbound(fixture.clientIdentity.deviceID))
+        do { try await inboundPairing.value; Issue.record("Expired inbound pairing completed") } catch { }
+        await inbound.cancel(); await fixture.server.cancel(); await client.cancel()
+    }
+
     @Test func concurrentOutboundImportsAreBounded() async throws {
         let fixture = try PairingFixture()
         let invitation = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
@@ -262,7 +310,7 @@ struct PairingTests {
         await client.close(); await fresh.close(); await accepted.close(); await listener.stop()
     }
 
-    @Test func revokedReadyPeerDoesNotEndInvitationOrPendingApproval() async throws {
+    @Test func revokedReadyPeerDoesNotEndInvitation() async throws {
         let fixture = try PairingFixture()
         let revoked = try fixture.keys.store().loadOrCreate(namespace: "pair-revoked")
         let trust = TestCurrentTrust([fixture.clientIdentity.deviceID, revoked.deviceID])
