@@ -29,6 +29,21 @@ public enum LegacyAdoptionState: Equatable, Sendable {
     case blocked(HostLifecycleIssue)
 }
 
+/// Read-only classification of the legacy catalogue location. Discovery uses it
+/// before composition allocates anything; it never creates or migrates the
+/// directory, database or sidecars.
+public enum LegacyCatalogueEvidence: Equatable, Sendable {
+    /// No catalogue database and no sidecar or foreign entry.
+    case absent
+    /// A valid schema-1 catalogue, including one with zero records.
+    case schema1(hostID: UUID, recordCount: Int)
+    /// The adoption sentinel version is present. Only the managed directory's
+    /// adoption row may authorize it; without that row it is foreign state.
+    case sentinel
+    /// The location exists but cannot be verified as either state.
+    case unresolved
+}
+
 /// Archives, imports and retires the former singleton exactly once.
 ///
 /// `adoptStopped` requires positive source unregistration evidence and the
@@ -114,6 +129,45 @@ public actor LegacyHostAdoption {
         } catch {
             return .blocked(Self.issue(error))
         }
+    }
+
+    /// Classify the catalogue without creating, opening for write or migrating
+    /// it. An empty or absent location is not installation evidence; a
+    /// zero-record schema-1 database is.
+    public static func catalogueEvidence(at catalogue: URL) -> LegacyCatalogueEvidence {
+        let database = catalogue.appendingPathComponent(sourceDatabaseName)
+        var info = stat()
+        if lstat(database.path, &info) != 0 {
+            guard errno == ENOENT else { return .unresolved }
+            return directoryIsAbsentOrEmpty(catalogue) ? .absent : .unresolved
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_nlink == 1, info.st_mode & 0o7777 == 0o600 else {
+            return .unresolved
+        }
+        guard let version = try? userVersion(catalogue: catalogue) else { return .unresolved }
+        if version == sentinelVersion { return .sentinel }
+        guard version == 1 else { return .unresolved }
+        do {
+            let store = try SessionStore(directory: catalogue, readOnly: true)
+            let count = try store.count()
+            guard count >= 0, count <= maximumImportRecords else { return .unresolved }
+            _ = try store.page(limit: min(max(count, 1), 200), offset: 0)
+            return .schema1(hostID: store.hostID, recordCount: count)
+        } catch {
+            return .unresolved
+        }
+    }
+
+    private static func directoryIsAbsentOrEmpty(_ url: URL) -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) != 0 { return errno == ENOENT }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+              info.st_mode & 0o7777 == 0o700 else { return false }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path) else {
+            return false
+        }
+        return entries.isEmpty
     }
 
     private func inspectExisting(_ row: HostDirectoryStore.LegacyAdoptionRow,

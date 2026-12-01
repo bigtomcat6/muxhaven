@@ -206,24 +206,38 @@ enum BackgroundHostService {
     }
 
     /// Testable composition boundary. The injected deployment owns the external
-    /// signature boundary; the access callback is inert in production.
+    /// signature boundary; the access callback is inert in production. Discovery
+    /// and registration evidence stay injectable so a disposable namespace can
+    /// prove clean bootstrap and fail-closed behavior without the live service.
     static func prepareComposition(
         desktopNamespace: String,
         supportBundle: URL,
         applicationSupport: URL,
         cacheRoot: URL,
+        temporaryBase: URL = FileManager.default.temporaryDirectory,
         deployment: HostRuntimeDeployment,
-        onNamespaceAccess: (@Sendable (String) -> Void)? = nil
+        onNamespaceAccess: (@Sendable (String) -> Void)? = nil,
+        registrationEvidence: @escaping @Sendable (String) async -> HostServiceRegistration
+            = BackgroundHostService.observedLegacyRegistration
     ) async throws -> BackgroundHostComposition {
         let candidate = try await deployment.inspectCandidate(supportBundle)
         _ = try validateNamespaceBinding(
             desktopBundleIdentifier: desktopNamespace,
             candidateNamespace: candidate.namespace)
         onNamespaceAccess?(candidate.namespace)
-        return try makeComposition(
+        return try await makeComposition(
             candidate: candidate, supportBundle: supportBundle,
             applicationSupport: applicationSupport, cacheRoot: cacheRoot,
-            deployment: deployment)
+            temporaryBase: temporaryBase, deployment: deployment,
+            registrationEvidence: registrationEvidence)
+    }
+
+    /// Production registration evidence is meaningful only for a plist that
+    /// itself belongs to this desktop namespace.
+    nonisolated static func observedLegacyRegistration(
+        namespace: String
+    ) async -> HostServiceRegistration {
+        legacyRegistrationStatus(namespace: namespace)
     }
 
     private static func makeComposition(
@@ -231,36 +245,58 @@ enum BackgroundHostService {
         supportBundle: URL,
         applicationSupport: URL,
         cacheRoot: URL,
-        deployment: HostRuntimeDeployment
-    ) throws -> BackgroundHostComposition {
+        temporaryBase: URL,
+        deployment: HostRuntimeDeployment,
+        registrationEvidence: @escaping @Sendable (String) async -> HostServiceRegistration
+    ) async throws -> BackgroundHostComposition {
         let desktopNamespace = candidate.namespace
         let base = applicationSupport.appendingPathComponent("MuxHaven", isDirectory: true)
-        // Probe before creating legacy/managed paths. No `directory.sqlite`
-        // alone cannot rule out a singleton (or a missing managed authority).
-        let layout = try directoryBootstrap(namespace: desktopNamespace, base: base, cacheRoot: cacheRoot)
+        // Probe every pre-managed source read-only before creating legacy or
+        // managed paths. A clean bootstrap is allowed only on affirmative
+        // absence; damaged or contradictory evidence fails closed.
+        let discovery = await HostServiceDiscovery.inspect(
+            namespace: desktopNamespace,
+            applicationSupport: applicationSupport,
+            cacheRoot: cacheRoot,
+            temporaryBase: temporaryBase,
+            registration: { await registrationEvidence(desktopNamespace) })
+        let layout: (create: Bool, fresh: Bool)
+        switch discovery {
+        case .managed: layout = (false, false)
+        case .clean: layout = (true, true)
+        case .legacy: layout = (true, false)
+        case .unresolved(let issue): throw issue
+        }
         let directory = try HostDirectoryStore(
             directory: try HostServicePaths.managedHostDirectory(
                 namespace: desktopNamespace, base: applicationSupport),
             create: layout.create, verifiedFreshNamespace: layout.fresh)
-        let legacyPaths = try HostServicePaths.current(
-            namespace: desktopNamespace, cacheRoot: cacheRoot)
-        let legacyCatalogue = try HostServicePaths.catalogueDirectory(
+        // Describe the legacy singleton's canonical locations without
+        // preparing them. `legacyEndpoints` resolves what actually exists on
+        // every operation; a clean namespace must not gain a pre-upgrade
+        // directory, lock or catalogue merely by composing the App.
+        let legacyPaths = try HostServicePaths.prospective(
+            namespace: desktopNamespace,
+            base: try HostServicePaths.runtimeBaseURL(cacheRoot: cacheRoot))
+        let legacyCatalogue = try HostServicePaths.cataloguePath(
             namespace: desktopNamespace, base: applicationSupport)
         let adoption = LegacyHostAdoption(
             directory: directory,
-            registrationEvidence: { await MainActor.run { legacyRegistrationStatus(namespace: desktopNamespace) } },
+            registrationEvidence: { await registrationEvidence(desktopNamespace) },
             targetPaths: { target in
                 try HostServicePaths.managedEndpoints(
                     namespace: target.namespace, build: target.key,
-                    cacheRoot: cacheRoot)
+                    temporaryBase: temporaryBase, cacheRoot: cacheRoot)
             })
         let managedPaths: HostLifecycleController.ManagedPaths = { namespace, key in
             try HostServicePaths.currentManaged(
-                namespace: namespace, build: key, cacheRoot: cacheRoot)
+                namespace: namespace, build: key,
+                temporaryBase: temporaryBase, cacheRoot: cacheRoot)
         }
         let legacyEndpoints: HostLifecycleController.LegacyEndpoints = {
-            try HostServicePaths.existingEndpoints(namespace: desktopNamespace,
-                                                   cacheRoot: cacheRoot)
+            try HostServicePaths.existingEndpoints(
+                namespace: desktopNamespace, temporaryBase: temporaryBase,
+                cacheRoot: cacheRoot)
                 ?? HostServiceEndpoints(primary: legacyPaths, companions: [])
         }
         let controller = HostLifecycleController(
@@ -292,7 +328,7 @@ enum BackgroundHostService {
                     // location to manufacture restore authority.
                     guard let endpoints = try HostServicePaths.managedExistingEndpoints(
                         namespace: runtime.namespace, build: runtime.key,
-                        cacheRoot: cacheRoot) else {
+                        temporaryBase: temporaryBase, cacheRoot: cacheRoot) else {
                         throw HostServiceOwnershipError.missingOriginalLock
                     }
                     return try HostServiceOwnership.acquireExistingForRetirement(
@@ -323,7 +359,8 @@ enum BackgroundHostService {
         let legacy = RemoteTerminalHost(
             resolvePaths: {
                 try HostServicePaths.current(
-                    namespace: desktopNamespace, cacheRoot: cacheRoot)
+                    namespace: desktopNamespace, temporaryBase: temporaryBase,
+                    cacheRoot: cacheRoot)
             },
             catalogueDirectory: legacyCatalogue,
             ensureService: { try await ensureSelectedHost(using: controller) },
@@ -340,33 +377,6 @@ enum BackgroundHostService {
             applicationSupport: applicationSupport)
         return BackgroundHostComposition(host: host, lifecycle: controller,
                                          upgrades: upgrades, preferences: preferences)
-    }
-
-    private static func directoryBootstrap(namespace: String, base: URL, cacheRoot: URL) throws
-        -> (create: Bool, fresh: Bool) {
-        func absent(_ url: URL) throws -> Bool {
-            var info = stat()
-            if lstat(url.path, &info) == 0 { return false }
-            guard errno == ENOENT else { throw HostLifecycleIssue.storageUnavailable }
-            return true
-        }
-        let managed = base.appendingPathComponent("Hosts/\(namespace)", isDirectory: true)
-        if try !absent(managed.appendingPathComponent("directory.sqlite")) { return (false, false) }
-        // A missing DB beside existing per-build state is not a fresh install.
-        if try !absent(managed), try HostDirectoryStore.hasNonBootstrapEntries(in: managed) {
-            if try !absent(managed.appendingPathComponent("directory.sqlite")) { return (false, false) }
-            throw HostLifecycleIssue.storageUnavailable
-        }
-        let production = namespace == HostDeploymentNamespace.production
-        let published = production ? "Runtimes" : "Development/\(namespace)/Runtimes"
-        if try !absent(base.appendingPathComponent(published, isDirectory: true)) {
-            throw HostLifecycleIssue.storageUnavailable
-        }
-        let legacy = production ? "Sessions" : "Instances/\(namespace)"
-        let fresh = try absent(base.appendingPathComponent(legacy, isDirectory: true))
-            && HostServicePaths.existingEndpoints(namespace: namespace, cacheRoot: cacheRoot) == nil
-            && legacyRegistrationStatus(namespace: namespace) == .notRegistered
-        return (true, fresh)
     }
 
     /// Automatic promotion is limited to the production channel and numeric

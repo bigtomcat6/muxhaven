@@ -585,8 +585,10 @@ struct HostRuntimeDeploymentTests {
                 supportBundle: app,
                 applicationSupport: fixture.base,
                 cacheRoot: fixture.cacheRoot,
+                temporaryBase: fixture.base.appendingPathComponent("Temporary"),
                 deployment: deployment,
-                onNamespaceAccess: { _ in access.increment() })
+                onNamespaceAccess: { _ in access.increment() },
+                registrationEvidence: { _ in .notRegistered })
         }
         try await gate.waitUntilEntered()
         #expect(access.count == 0)
@@ -598,6 +600,135 @@ struct HostRuntimeDeploymentTests {
         #expect(composition.lifecycle != nil)
         #expect(FileManager.default.fileExists(
             atPath: fixture.base.appendingPathComponent("MuxHaven").path))
+    }
+
+    @Test func cleanCompositionBootstrapsManagedWithoutCreatingLegacyPaths() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        let temporary = fixture.base.appendingPathComponent("Temporary", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let probe = Probe()
+
+        let composition = try await BackgroundHostService.prepareComposition(
+            desktopNamespace: Self.productionNamespace,
+            supportBundle: app,
+            applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot,
+            temporaryBase: temporary,
+            deployment: deployment(fixture, probe: probe),
+            registrationEvidence: { _ in .notRegistered })
+
+        #expect(composition.lifecycle != nil)
+        let managed = fixture.base.appendingPathComponent("MuxHaven/Hosts/\(Self.productionNamespace)")
+        #expect(FileManager.default.fileExists(
+            atPath: managed.appendingPathComponent("directory.sqlite").path))
+        // A first managed bootstrap must not create the legacy singleton's
+        // durable or temporary runtime directory or its catalogue.
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.base.appendingPathComponent("MuxHaven/Sessions").path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.cacheRoot.path).isEmpty)
+    }
+
+    @Test func damagedLegacyCatalogueFailsClosedBeforeCreatingManagedState() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        let temporary = fixture.base.appendingPathComponent("Temporary", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let catalogue = try HostServicePaths.catalogueDirectory(
+            namespace: Self.productionNamespace, base: fixture.base)
+        let database = catalogue.appendingPathComponent("sessions.sqlite")
+        try Data("not sqlite".utf8).write(to: database)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: database.path)
+        let probe = Probe()
+
+        await #expect(throws: HostLifecycleIssue.self) {
+            try await BackgroundHostService.prepareComposition(
+                desktopNamespace: Self.productionNamespace,
+                supportBundle: app,
+                applicationSupport: fixture.base,
+                cacheRoot: fixture.cacheRoot,
+                temporaryBase: temporary,
+                deployment: self.deployment(fixture, probe: probe),
+                registrationEvidence: { _ in .notRegistered })
+        }
+
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.base.appendingPathComponent(
+                "MuxHaven/Hosts/\(Self.productionNamespace)").path))
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
+    }
+
+    @Test func existingLegacyCatalogueDoesNotCreateTheDurableEndpoint() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        let temporary = fixture.base.appendingPathComponent("Temporary", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let catalogue = try HostServicePaths.catalogueDirectory(
+            namespace: Self.productionNamespace, base: fixture.base)
+        _ = try SessionStore(directory: catalogue)
+        let probe = Probe()
+
+        let composition = try await BackgroundHostService.prepareComposition(
+            desktopNamespace: Self.productionNamespace,
+            supportBundle: app,
+            applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot,
+            temporaryBase: temporary,
+            deployment: deployment(fixture, probe: probe),
+            registrationEvidence: { _ in .notRegistered })
+
+        #expect(composition.lifecycle != nil)
+        // Describing the incumbent must not prepare the durable endpoint that
+        // the legacy writer would guard on its next launch.
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
+    }
+
+    @Test func heldTemporaryOwnerKeepsPrecedenceWithoutADurableEndpoint() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        // The pre-upgrade socket path is length-limited; use a short disposable
+        // base instead of the descriptive application-support path.
+        let temporary = URL(fileURLWithPath: "/private/tmp")
+            .appendingPathComponent("mht-" + UUID().uuidString.prefix(8), isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let temporaryPaths = try HostServicePaths(
+            namespace: Self.productionNamespace, base: temporary)
+        let owner = try HostServiceOwnership(paths: temporaryPaths)
+        let probe = Probe()
+
+        let composition = try await BackgroundHostService.prepareComposition(
+            desktopNamespace: Self.productionNamespace,
+            supportBundle: app,
+            applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot,
+            temporaryBase: temporary,
+            deployment: deployment(fixture, probe: probe),
+            registrationEvidence: { _ in .notRegistered })
+
+        #expect(composition.lifecycle != nil)
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
+        withExtendedLifetime(owner) {}
     }
 
     @Test func failedAuthenticationNeverTouchesNamespaceStorageOrPreferences() async throws {
@@ -616,6 +747,7 @@ struct HostRuntimeDeploymentTests {
                 supportBundle: app,
                 applicationSupport: fixture.base,
                 cacheRoot: fixture.cacheRoot,
+                temporaryBase: fixture.base.appendingPathComponent("Temporary"),
                 deployment: deployment,
                 onNamespaceAccess: { _ in access.increment() })
         }
@@ -640,6 +772,7 @@ struct HostRuntimeDeploymentTests {
                 supportBundle: app,
                 applicationSupport: fixture.base,
                 cacheRoot: fixture.cacheRoot,
+                temporaryBase: fixture.base.appendingPathComponent("Temporary"),
                 deployment: deployment,
                 onNamespaceAccess: { _ in access.increment() })
         }

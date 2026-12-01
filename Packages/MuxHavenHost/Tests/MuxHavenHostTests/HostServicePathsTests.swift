@@ -219,6 +219,24 @@ struct HostServicePathsTests {
         }
     }
 
+    @Test func prospectiveRuntimePathNamesTheLocationWithoutCreatingIt() throws {
+        let fixture = try HostServicePathsFixture()
+        let needs = try HostServicePaths.prospective(
+            namespace: fixture.namespace, base: fixture.cache)
+        #expect(!FileManager.default.fileExists(atPath: needs.directory.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.cache.path).isEmpty)
+    }
+
+    @Test func cataloguePathMatchesThePreparedLocationWithoutCreatingIt() throws {
+        let fixture = try HostServicePathsFixture()
+        let prospective = try HostServicePaths.cataloguePath(
+            namespace: fixture.namespace, base: fixture.root)
+        #expect(!FileManager.default.fileExists(atPath: prospective.path))
+        let prepared = try HostServicePaths.catalogueDirectory(
+            namespace: fixture.namespace, base: fixture.root)
+        #expect(prepared.standardizedFileURL == prospective.standardizedFileURL)
+    }
+
     @Test func managedDiscoveryPrefersTheHeldDurableBuild() throws {
         let fixture = try HostServicePathsFixture()
         let build = try HostBuildKey(rawValue: String(repeating: "a", count: 64))
