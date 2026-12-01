@@ -266,7 +266,11 @@ enum BackgroundHostService {
                 temporaryBase: temporaryBase,
                 registration: { await registrationEvidence(desktopNamespace) })
             switch observed {
-            case .managed, .legacy:
+            // Routing-only is positive evidence of an existing owner too: a
+            // damaged companion or a WAL that only the owner can recover keeps
+            // composition on that exact legacy route. It is never affirmative
+            // absence, so it cannot authorize the clean bootstrap below.
+            case .managed, .legacy, .legacyRoutingOnly:
                 candidate = nil
                 discovery = observed
             case .unresolved(let issue):

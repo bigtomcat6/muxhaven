@@ -700,6 +700,70 @@ struct HostRuntimeDeploymentTests {
             atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
     }
 
+    @Test func malformedCandidateKeepsRegisteredWALRecoveryOnTheLegacyRoute() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        try FileManager.default.removeItem(
+            at: app.appendingPathComponent("Contents/Resources/host-build.json"))
+        // A donor left open while copying leaves the newest record in an
+        // uncheckpointed WAL, so discovery cannot certify the catalogue without
+        // the registered legacy owner's own recovery.
+        let donor = try HostServicePaths.catalogueDirectory(
+            namespace: Self.productionNamespace + ".donor", base: fixture.base)
+        _ = try SessionStore(directory: donor)
+        let store = try SessionStore(directory: donor)
+        try store.save(RetainedSession(
+            generation: UUID(),
+            terminal: TerminalSession(title: "Only in WAL", workingDirectory: "/tmp",
+                                      harness: .shell, process: .exited(code: 0))))
+        let catalogue = try HostServicePaths.catalogueDirectory(
+            namespace: Self.productionNamespace, base: fixture.base)
+        for suffix in ["", "-wal"] {
+            let source = donor.appendingPathComponent("sessions.sqlite" + suffix)
+            let destination = catalogue.appendingPathComponent("sessions.sqlite" + suffix)
+            try FileManager.default.copyItem(at: source, to: destination)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        }
+        withExtendedLifetime(store) {}
+        #expect(LegacyHostAdoption.catalogueEvidence(at: catalogue) == .walRecoveryRequired)
+        let temporary = fixture.base.appendingPathComponent("Temporary", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let discovery = await HostServiceDiscovery.inspect(
+            namespace: Self.productionNamespace, applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot, temporaryBase: temporary,
+            registration: { .enabled })
+        #expect(discovery == .legacyRoutingOnly(.registered, catalogue: catalogue))
+        let access = AuthAccessCounter()
+
+        let composition = try await BackgroundHostService.prepareComposition(
+            desktopNamespace: Self.productionNamespace,
+            supportBundle: app,
+            applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot,
+            temporaryBase: temporary,
+            deployment: deployment(fixture, probe: Probe()),
+            onNamespaceAccess: { _ in access.increment() },
+            registrationEvidence: { _ in .enabled })
+
+        #expect(composition.lifecycle != nil)
+        #expect(access.count == 1)
+        // Positive routing evidence composes the compatibility layout. It is
+        // neither affirmative absence for a first managed bootstrap nor
+        // authority to import the legacy catalogue.
+        let managed = try HostServicePaths.managedHostDirectory(
+            namespace: Self.productionNamespace, base: fixture.base)
+        let directory = try HostDirectoryStore(directory: managed, create: false)
+        #expect(!directory.supportsSurfaceLifecycle)
+        #expect(try await directory.managedOrigin().isCleanBootstrap == false)
+        #expect(try await directory.legacyAdoption() == nil)
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
+    }
+
     @Test func malformedCandidateCannotBootstrapACleanNamespace() async throws {
         let key = try Fixture.key("a")
         let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
