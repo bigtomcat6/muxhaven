@@ -76,25 +76,23 @@ struct DeviceIdentityTests {
         let original = try fixture.store().loadOrCreate(namespace: fixture.namespace)
         let process = Process()
         process.executableURL = Bundle.main.executableURL
-        // The test bundle location is selected by the current SwiftPM layout; do not
-        // hard-code an older .build/debug helper path.
-        var repository = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { repository.deleteLastPathComponent() }
-        var testBundle = Bundle.allBundles.first { $0.bundleURL.lastPathComponent == "MuxHavenHostTests.xctest" }?.bundleURL
-        let knownLayouts = [".build/out/Products/Debug", ".build/debug", ".build/arm64-apple-macosx/debug"]
-        for layout in knownLayouts where testBundle == nil {
-            let candidate = repository.appendingPathComponent(layout).appendingPathComponent("MuxHavenHostTests.xctest")
-            if FileManager.default.fileExists(atPath: candidate.path) { testBundle = candidate }
-        }
-        if testBundle == nil {
-            let enumerator = FileManager.default.enumerator(at: repository.appendingPathComponent(".build"),
-                                                            includingPropertiesForKeys: nil)
-            while let entry = enumerator?.nextObject() as? URL {
-                if entry.lastPathComponent == "MuxHavenHostTests.xctest" { testBundle = entry; break }
+        // The current test helper receives the bundle executable path on its command line.
+        // Prefer it over guessing SwiftPM's evolving .build layout.
+        let arguments = ProcessInfo.processInfo.arguments
+        let bundle: String
+        if let index = arguments.firstIndex(of: "--test-bundle-path"), arguments.indices.contains(index + 1) {
+            bundle = arguments[index + 1]
+        } else {
+            var repository = URL(fileURLWithPath: #filePath)
+            for _ in 0..<5 { repository.deleteLastPathComponent() }
+            let fallbacks = [".build/out/Products/Debug", ".build/debug", ".build/arm64-apple-macosx/debug"]
+                .map { repository.appendingPathComponent($0).appendingPathComponent("MuxHavenHostTests.xctest/Contents/MacOS/MuxHavenHostTests") }
+            guard let fallback = fallbacks.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+                Issue.record("Test bundle not found")
+                return
             }
+            bundle = fallback.path
         }
-        guard let testBundle else { Issue.record("Test bundle not found"); return }
-        let bundle = testBundle.appendingPathComponent("Contents/MacOS/MuxHavenHostTests").path
         process.arguments = ["--test-bundle-path", bundle, "--no-parallel", bundle,
                              "--testing-library", "swift-testing", "--filter", "DeviceIdentityTests/identitySurvivesProcessRestart"]
         var childEnvironment = environment
