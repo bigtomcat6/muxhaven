@@ -313,7 +313,7 @@ enum BackgroundHostService {
         switch discovery {
         case .managed: layout = (false, false)
         case .clean: layout = (true, true)
-        case .legacy: layout = (true, false)
+        case .legacy, .legacyRoutingOnly: layout = (true, false)
         case .unresolved(let issue): throw issue
         }
         let directory = try HostDirectoryStore(

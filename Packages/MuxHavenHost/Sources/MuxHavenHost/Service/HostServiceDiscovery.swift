@@ -10,6 +10,14 @@ import MuxHavenIngress
 /// distinguished from an incumbent that must keep serving and from damaged
 /// state that must not be overwritten.
 public enum HostServiceDiscovery: Equatable, Sendable {
+    public enum LegacyRoute: Equatable, Sendable {
+        /// The durable owner is held, but its companion cannot be excluded.
+        case heldDurable(HostServicePaths)
+        /// Registration is verified, but discovery cannot confirm the catalogue
+        /// without WAL recovery by the owner.
+        case registered
+    }
+
     /// A managed directory database already exists. Its contents and active
     /// owner remain the directory's authority; discovery only proves it is
     /// present before composition opens it.
@@ -17,6 +25,9 @@ public enum HostServiceDiscovery: Equatable, Sendable {
     /// A verified pre-managed source (held writer, valid schema-1 catalogue or
     /// matching service registration) that must remain authoritative.
     case legacy(HostServiceEndpoints?, catalogue: URL)
+    /// Positive routing evidence only: no clean catalogue or complete
+    /// exclusion set for a migration was established.
+    case legacyRoutingOnly(LegacyRoute, catalogue: URL)
     /// Affirmative absence of a pre-managed service, writer and catalogue, and
     /// no managed database or published runtime that would contradict a first
     /// bootstrap.
@@ -50,16 +61,19 @@ public enum HostServiceDiscovery: Equatable, Sendable {
                 endpoints = try HostServicePaths.existingEndpoints(
                     namespace: namespace, temporaryBase: temporaryBase, cacheRoot: cacheRoot)
             } catch {
+                if let durable = try HostServicePaths.heldDurableEndpoint(
+                    namespace: namespace, cacheRoot: cacheRoot) {
+                    return .legacyRoutingOnly(.heldDurable(durable), catalogue: catalogue)
+                }
                 return .unresolved(.storageUnavailable)
             }
-            // Same authority order as `HostServicePaths.active`: a verified
-            // held primary is authoritative and no companion is consulted for
-            // it. A damaged companion is never returned as handoff-eligible.
             var verifiedEndpoints: HostServiceEndpoints?
             if let endpoints {
                 switch endpointOwnership(endpoints) {
                 case .held(let verified):
                     return .legacy(verified, catalogue: catalogue)
+                case .heldDurableWithUnknownCompanion:
+                    return .legacyRoutingOnly(.heldDurable(endpoints.primary), catalogue: catalogue)
                 case .unresolved:
                     return .unresolved(.storageUnavailable)
                 case .idle(let verified):
@@ -71,6 +85,13 @@ public enum HostServiceDiscovery: Equatable, Sendable {
                 return .legacy(verifiedEndpoints, catalogue: catalogue)
             case .sentinel, .unresolved:
                 return .unresolved(.incompatibleSchema)
+            case .walRecoveryRequired:
+                let observedRegistration = await registration()
+                guard observedRegistration == .enabled || observedRegistration == .requiresApproval,
+                      LegacyHostAdoption.catalogueEvidence(at: catalogue) == .walRecoveryRequired else {
+                    return .unresolved(.incompatibleSchema)
+                }
+                return .legacyRoutingOnly(.registered, catalogue: catalogue)
             case .absent:
                 break
             }
@@ -95,6 +116,7 @@ public enum HostServiceDiscovery: Equatable, Sendable {
     private enum EndpointOwnership {
         case idle(HostServiceEndpoints)
         case held(HostServiceEndpoints)
+        case heldDurableWithUnknownCompanion
         case unresolved
     }
 
@@ -103,11 +125,11 @@ public enum HostServiceDiscovery: Equatable, Sendable {
         case .unknown:
             return .unresolved
         case .held:
-            // `HostServicePaths.active` never consults companions behind a
-            // held primary; returning only that primary keeps a damaged or
-            // live companion out of any later handoff.
-            return .held(HostServiceEndpoints(
-                primary: endpoints.primary, companions: []))
+            // A companion cannot veto routing to the held primary, but it
+            // must be included (and later excluded) for a handoff.
+            return endpoints.companions.contains {
+                HostServiceOwnership.executionState(paths: $0) == .unknown
+            } ? .heldDurableWithUnknownCompanion : .held(endpoints)
         case .idle:
             var readable: [HostServicePaths] = []
             var held = false

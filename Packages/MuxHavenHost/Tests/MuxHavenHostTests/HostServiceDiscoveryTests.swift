@@ -68,10 +68,16 @@ private final class HostServiceDiscoveryFixture {
     /// stays open while the files are copied so the destination really carries
     /// an uncheckpointed `-wal`, and optionally a `-shm`, like a crashed or
     /// still-starting legacy Host would.
-    func makeWALCatalogue(copyingSharedMemory: Bool) throws -> URL {
+    func makeWALCatalogue(copyingSharedMemory: Bool, checkpointSchema: Bool = false) throws -> URL {
         let donor = try HostServicePaths.catalogueDirectory(
             namespace: namespace + ".donor", base: support)
+        if checkpointSchema { _ = try SessionStore(directory: donor) }
         let store = try SessionStore(directory: donor)
+        if checkpointSchema {
+            let terminal = TerminalSession(title: "Only in WAL", workingDirectory: "/tmp",
+                                           harness: .shell, process: .exited(code: 0))
+            try store.save(RetainedSession(generation: UUID(), terminal: terminal))
+        }
         let catalogue = try HostServicePaths.catalogueDirectory(
             namespace: namespace, base: support)
         var suffixes = ["", "-wal"]
@@ -251,6 +257,78 @@ struct HostServiceDiscoveryTests {
         #expect(try fixture.contentsByName(catalogue) == before)
     }
 
+    @Test func matchingRegistrationStillRoutesWhenCatalogueNeedsWALRecovery() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeWALCatalogue(copyingSharedMemory: false, checkpointSchema: true)
+        let before = try fixture.contentsByName(catalogue)
+
+        // The checkpointed schema looks valid but the newest record is in WAL.
+        #expect(await fixture.discovery() == .unresolved(.incompatibleSchema))
+        for registration in [HostServiceRegistration.enabled, .requiresApproval] {
+            let discovery = await fixture.discovery(registration: registration)
+            #expect(discovery == .legacyRoutingOnly(.registered, catalogue: catalogue))
+        }
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test(arguments: ["-journal", "-wal"])
+    func untrustedSidecarIsUnresolvedEvenWithMatchingRegistration(suffix: String) async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeCatalogue()
+        let sidecar = catalogue.appendingPathComponent("sessions.sqlite" + suffix)
+        try Data("not a SQLite log".utf8).write(to: sidecar)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sidecar.path)
+        let before = try fixture.contentsByName(catalogue)
+
+        #expect(await fixture.discovery(registration: .enabled) == .unresolved(.incompatibleSchema))
+        #expect(try fixture.contentsByName(catalogue) == before)
+    }
+
+    @Test func newRollbackEvidenceDuringRegistrationInvalidatesWALRouting() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeWALCatalogue(copyingSharedMemory: false)
+        let journal = catalogue.appendingPathComponent("sessions.sqlite-journal")
+
+        let discovery = await HostServiceDiscovery.inspect(
+            namespace: fixture.namespace, applicationSupport: fixture.support,
+            cacheRoot: fixture.cache, temporaryBase: fixture.temporary
+        ) {
+            do {
+                try Data([1]).write(to: journal)
+                return .enabled
+            } catch {
+                Issue.record("failed to add the synthetic rollback journal: \(error)")
+                return .unavailable
+            }
+        }
+
+        #expect(discovery == .unresolved(.incompatibleSchema))
+        #expect(try Data(contentsOf: journal) == Data([1]))
+    }
+
+    @Test func checkpointedWALModeDatabaseWithNoSidecarsDoesNotCreateThem() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let catalogue = try fixture.makeCatalogue()
+        for suffix in ["-wal", "-shm"] {
+            try FileManager.default.removeItem(at: catalogue.appendingPathComponent("sessions.sqlite" + suffix))
+        }
+        let before = try fixture.contentsByName(catalogue)
+        let database = try #require(before["sessions.sqlite"])
+        #expect(Array(database[18...19]) == [2, 2]) // WAL-mode header survives checkpointing.
+        var beforeInfo = stat()
+        try #require(lstat(catalogue.path, &beforeInfo) == 0)
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .legacy(nil, catalogue: catalogue))
+        #expect(try fixture.contentsByName(catalogue) == before)
+        var afterInfo = stat()
+        try #require(lstat(catalogue.path, &afterInfo) == 0)
+        // Creating and unlinking a transient sidecar also changes the directory.
+        #expect(beforeInfo.st_mtimespec.tv_sec == afterInfo.st_mtimespec.tv_sec)
+        #expect(beforeInfo.st_mtimespec.tv_nsec == afterInfo.st_mtimespec.tv_nsec)
+    }
+
     @Test func emptyWALWithoutSharedMemoryIsReadWithoutCreatingIt() async throws {
         let fixture = try HostServiceDiscoveryFixture()
         let catalogue = try fixture.makeCatalogue()
@@ -332,14 +410,29 @@ struct HostServiceDiscoveryTests {
 
         let discovery = await fixture.discovery()
 
-        guard case .legacy(let endpoints, let catalogue) = discovery else {
-            Issue.record("expected the held durable owner to remain legacy evidence")
-            return
-        }
-        #expect(endpoints?.primary.directory == durable.directory)
-        #expect(endpoints?.companions.isEmpty == true)
-        #expect(catalogue == (try fixture.cataloguePath()))
+        #expect(discovery == .legacyRoutingOnly(.heldDurable(durable), catalogue: try fixture.cataloguePath()))
         withExtendedLifetime(owner) {}
+    }
+
+    @Test func damagedTemporaryDirectoryDoesNotMaskAHeldDurableOwner() async throws {
+        let fixture = try HostServiceDiscoveryFixture()
+        let durable = try HostServicePaths(
+            namespace: fixture.namespace,
+            base: try HostServicePaths.runtimeBase(cacheRoot: fixture.cache))
+        let damaged = try HostServicePaths.prospective(namespace: fixture.namespace,
+                                                        base: fixture.temporary).directory
+        try Data().write(to: damaged)
+        // The strict resolver still refuses the incomplete exclusion set.
+        let owner = try HostServiceOwnership(paths: durable)
+        defer { withExtendedLifetime(owner) {} }
+        #expect(throws: (any Error).self) {
+            _ = try HostServicePaths.existingEndpoints(namespace: fixture.namespace,
+                temporaryBase: fixture.temporary, cacheRoot: fixture.cache)
+        }
+
+        let discovery = await fixture.discovery()
+
+        #expect(discovery == .legacyRoutingOnly(.heldDurable(durable), catalogue: try fixture.cataloguePath()))
     }
 
     @Test func unsafeCatalogueAncestorIsUnresolvedInsteadOfAbsent() async throws {

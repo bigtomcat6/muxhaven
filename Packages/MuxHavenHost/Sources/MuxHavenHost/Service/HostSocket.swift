@@ -132,6 +132,14 @@ public struct HostServicePaths: Equatable, Sendable {
         return HostServiceEndpoints(primary: primary, companions: companions)
     }
 
+    /// Discovery fallback when the full exclusion set cannot be resolved.
+    /// A routing hint is not a `HostServiceEndpoints` value for safe stop.
+    static func heldDurableEndpoint(namespace: String, cacheRoot: URL) throws -> HostServicePaths? {
+        guard let paths = try existing(namespace: namespace, base: runtimeBaseURL(cacheRoot: cacheRoot)),
+              HostServiceOwnership.executionState(paths: paths) == .held else { return nil }
+        return paths
+    }
+
     /// The endpoint this operation must use. A held durable endpoint wins even
     /// before it has listened; a held temporary Host is used only while the
     /// durable endpoint is idle. An unreadable location is never treated as

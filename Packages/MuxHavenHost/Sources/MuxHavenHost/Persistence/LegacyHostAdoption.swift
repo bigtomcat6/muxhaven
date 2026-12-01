@@ -40,6 +40,8 @@ public enum LegacyCatalogueEvidence: Equatable, Sendable {
     /// The adoption sentinel version is present. Only the managed directory's
     /// adoption row may authorize it; without that row it is foreign state.
     case sentinel
+    /// The catalogue may need WAL replay. Not schema, identity or content proof.
+    case walRecoveryRequired
     /// The location exists but cannot be verified as either state.
     case unresolved
 }
@@ -143,75 +145,113 @@ public actor LegacyHostAdoption {
             }
             return directoryIsAbsentOrEmpty(catalogue) ? .absent : .unresolved
         }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-              info.st_nlink == 1, info.st_mode & 0o7777 == 0o600 else {
+        guard catalogueAncestorsAreTrusted(catalogue),
+              let directory = try? IngressDirectory(catalogue, create: false),
+              let before = catalogueProbeSnapshot(directory, named: catalogue),
+              before.database == CatalogueProbeFile(info) else {
             return .unresolved
         }
-        switch walPresence(at: catalogue) {
-        case .absent:
-            guard !sidecarExists(catalogue, "-shm"), !sidecarExists(catalogue, "-journal") else {
-                return .unresolved
+        let result: LegacyCatalogueEvidence
+        if let wal = before.wal, wal.info.st_size > 0 {
+            result = plausibleWAL(in: directory, file: wal)
+                ? immutableEvidence(in: directory, needsWALRecovery: true) : .unresolved
+        } else {
+            result = immutableEvidence(in: directory, needsWALRecovery: false)
+        }
+        // Immutable SQLite deliberately ignores concurrent edits. Discard a
+        // read if the database, directory or any sidecar changed around it.
+        guard catalogueProbeSnapshot(directory, named: catalogue) == before else {
+            return .unresolved
+        }
+        return result
+    }
+
+    private struct CatalogueProbeFile: Equatable {
+        let info: stat
+
+        init(_ info: stat) { self.info = info }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            let a = lhs.info, b = rhs.info
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_gen == b.st_gen
+                && a.st_size == b.st_size && a.st_mode == b.st_mode
+                && a.st_uid == b.st_uid && a.st_nlink == b.st_nlink
+                && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec
+                && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+                && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec
+                && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct CatalogueProbeSnapshot: Equatable {
+        let directory: CatalogueProbeFile
+        let database: CatalogueProbeFile
+        let wal: CatalogueProbeFile?
+        let sharedMemory: CatalogueProbeFile?
+    }
+
+    private static func catalogueProbeSnapshot(_ directory: IngressDirectory, named catalogue: URL)
+        -> CatalogueProbeSnapshot? {
+        var pinned = stat(), named = stat(), journal = stat()
+        guard catalogueAncestorsAreTrusted(catalogue), fstat(directory.fd, &pinned) == 0,
+              pinned.st_mode & S_IFMT == S_IFDIR, pinned.st_uid == geteuid(),
+              pinned.st_mode & 0o7777 == 0o700,
+              fstatat(directory.fd, sourceDatabaseName + "-journal", &journal, AT_SYMLINK_NOFOLLOW) != 0,
+              errno == ENOENT else { return nil }
+
+        func file(_ suffix: String) throws -> CatalogueProbeFile? {
+            var info = stat()
+            if fstatat(directory.fd, sourceDatabaseName + suffix, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return nil }
+                throw HostLifecycleIssue.storageUnavailable
             }
-            do {
-                let store = try SessionStore(directory: catalogue, readOnly: true)
-                let count = try store.count()
-                guard count >= 0, count <= maximumImportRecords else { return .unresolved }
-                _ = try store.page(limit: min(max(count, 1), 200), offset: 0)
-                return .schema1(hostID: store.hostID, recordCount: count)
-            } catch {
-                return .unresolved
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_nlink == 1, info.st_mode & 0o7777 == 0o600 else {
+                throw HostLifecycleIssue.storageUnavailable
             }
-        case .emptyFrames:
-            guard !sidecarExists(catalogue, "-journal") else { return .unresolved }
-            return immutableEvidence(at: catalogue)
-        case .unconfirmed:
-            return .unresolved
+            return CatalogueProbeFile(info)
+        }
+
+        do {
+            guard let database = try file("") else { return nil }
+            let wal = try file("-wal"), sharedMemory = try file("-shm")
+            guard wal != nil || sharedMemory == nil,
+                  lstat(catalogue.path, &named) == 0,
+                  CatalogueProbeFile(pinned) == CatalogueProbeFile(named) else { return nil }
+            return CatalogueProbeSnapshot(directory: CatalogueProbeFile(named), database: database,
+                                          wal: wal, sharedMemory: sharedMemory)
+        } catch {
+            return nil
         }
     }
 
-    private enum WALPresence {
-        /// No WAL file. A rollback-journal catalogue can be read normally
-        /// without side effects.
-        case absent
-        /// A zero-length WAL holds no frames, so the main file is complete.
-        case emptyFrames
-        /// A non-empty or unsafe WAL holds state discovery cannot read without
-        /// writing shared memory.
-        case unconfirmed
-    }
-
-    private static func walPresence(at catalogue: URL) -> WALPresence {
+    /// Recognize a possible SQLite WAL, not a valid replay. Only independent
+    /// registration evidence can make this routable; SQLite on the owner will
+    /// validate and recover the log. No frames are interpreted here.
+    private static func plausibleWAL(in directory: IngressDirectory, file: CatalogueProbeFile) -> Bool {
+        let fd = openat(directory.fd, sourceDatabaseName + "-wal", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
         var info = stat()
-        let path = catalogue.appendingPathComponent(sourceDatabaseName + "-wal").path
-        if lstat(path, &info) != 0 { return errno == ENOENT ? .absent : .unconfirmed }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-              info.st_nlink == 1 else { return .unconfirmed }
-        return info.st_size == 0 ? .emptyFrames : .unconfirmed
-    }
-
-    private static func sidecarExists(_ catalogue: URL, _ suffix: String) -> Bool {
-        var info = stat()
-        return lstat(catalogue.appendingPathComponent(sourceDatabaseName + suffix).path,
-                     &info) == 0
-    }
-
-    /// Read a catalogue whose WAL carries no frames through SQLite's immutable
-    /// interface. That interface opens no shared-memory index and takes no
-    /// locks, so discovery cannot create `-shm` or write read marks into it;
-    /// with the WAL empty the main file is authoritative. Schema, identity and
-    /// the same first record page are revalidated because the read-only store's
-    /// checks must still hold; adoption repeats that proof under its lock.
-    private static func immutableEvidence(at catalogue: URL) -> LegacyCatalogueEvidence {
-        let directory: IngressDirectory
-        do { directory = try IngressDirectory(catalogue, create: false) }
-        catch { return .unresolved }
-        var info = stat()
-        guard fstatat(directory.fd, sourceDatabaseName, &info, AT_SYMLINK_NOFOLLOW) == 0,
-              info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-              info.st_nlink == 1, info.st_mode & 0o7777 == 0o600,
-              let uri = immutableURI(catalogue.appendingPathComponent(sourceDatabaseName)) else {
-            return .unresolved
+        var header = [UInt8](repeating: 0, count: 32)
+        guard fstat(fd, &info) == 0, CatalogueProbeFile(info) == file,
+              pread(fd, &header, header.count, 0) == header.count else { return false }
+        func word(at offset: Int) -> UInt32 {
+            header[offset..<(offset + 4)].reduce(0) { ($0 << 8) | UInt32($1) }
         }
+        let magic = word(at: 0), pageSize = word(at: 8)
+        return (magic == 0x377f0682 || magic == 0x377f0683) && word(at: 4) == 3_007_000
+            && (512...65_536).contains(pageSize) && pageSize.nonzeroBitCount == 1
+            && info.st_size >= 32 + 24 + Int64(pageSize)
+    }
+
+    /// Even a WAL-mode database with no sidecars can cause ordinary read-only
+    /// SQLite to create them. Immutable mode never opens a shared-memory index
+    /// or takes locks. If frames may exist, the base version can only veto
+    /// routing (e.g. a foreign sentinel); it cannot certify the catalogue.
+    private static func immutableEvidence(in directory: IngressDirectory, needsWALRecovery: Bool)
+        -> LegacyCatalogueEvidence {
+        let uri = directory.url.appendingPathComponent(sourceDatabaseName).absoluteString + "?immutable=1"
         var handle: OpaquePointer?
         guard sqlite3_open_v2(uri, &handle,
                               SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX |
@@ -220,7 +260,11 @@ public actor LegacyHostAdoption {
             return .unresolved
         }
         defer { sqlite3_close(handle) }
+        guard sqlite3_exec(handle, "PRAGMA temp_store=MEMORY", nil, nil, nil) == SQLITE_OK else {
+            return .unresolved
+        }
         guard let version = scalarInt64(handle, "PRAGMA user_version") else { return .unresolved }
+        if needsWALRecovery { return version == 0 || version == 1 ? .walRecoveryRequired : .unresolved }
         if version == sentinelVersion { return .sentinel }
         guard version == 1 else { return .unresolved }
         do { try SessionStore.verifySchemaVersion1(handle) }
@@ -241,11 +285,6 @@ public actor LegacyHostAdoption {
             return .unresolved
         }
         return .schema1(hostID: hostID, recordCount: Int(count))
-    }
-
-    private static func immutableURI(_ database: URL) -> String? {
-        guard database.isFileURL else { return nil }
-        return database.absoluteString + "?immutable=1"
     }
 
     private static func payloadPage(_ database: OpaquePointer, count: Int) throws -> [Data] {
