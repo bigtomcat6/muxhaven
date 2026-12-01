@@ -112,7 +112,8 @@ public actor PairingCoordinator {
                     guard let self else { await channel.close(); await created.stop(); return }
                     await self.accept(channel, token: token)
                 }
-            } catch { await self?.listenerFailed(token: token) }
+            } catch { /* A listener error uses the same teardown as a normal end. */ }
+            await self?.listenerEnded(token: token)
         }
         return value
     }
@@ -258,7 +259,7 @@ public actor PairingCoordinator {
         guard token == generation else { return }
         await expireIfNeeded()
     }
-    private func listenerFailed(token: UUID) async {
+    private func listenerEnded(token: UUID) async {
         guard token == generation else { return }
         await endInvitation()
     }

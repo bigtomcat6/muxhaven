@@ -119,6 +119,26 @@ struct PairingTests {
         await server.cancel()
     }
 
+    @Test func listenerEndClearsInvitationWithoutWaitingForExpiry() async throws {
+        let fixture = try PairingFixture()
+        let server = PairingCoordinator(identity: fixture.serverIdentity, hostID: fixture.hostID, binding: fixture.binding,
+                                        store: fixture.serverStore, clock: ManualPairingClock(), startListener: { binding, identity in
+            let listener = try await LANTLS.listen(binding: binding, identity: identity, policy: .pairing)
+            // Terminate before accept starts so acceptNext returns nil rather than throwing.
+            await listener.stop()
+            return listener
+        })
+        _ = try await server.begin(endpoint: fixture.serviceEndpoint)
+        do {
+            try await withPairingDeadline {
+                while await server.currentInvitation() != nil { try await Task.sleep(for: .milliseconds(10)) }
+            }
+        } catch is PairingTestTimeout {
+            Issue.record("A terminated listener left its invitation active")
+        }
+        await server.cancel()
+    }
+
     @Test func rejectsRegularMessagesAndFiveInvalidSecrets() async throws {
         let fixture = try PairingFixture()
         let invitation = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
