@@ -52,10 +52,9 @@ final class AppModel {
     /// current ownership and never authorizes an end or replacement.
     var hostUpgradeNotice: String?
     var hostUpgradeInProgress = false
-    var hostUpdateReview: HostUpdateReview?
+    /// Retained maintenance outcome for the diagnostics read path. New work
+    /// never starts a batch review from the App model.
     var hostUpdateResult: HostUpdateResult?
-    var hostUpdateProblem: String?
-    var hostUpdateInProgress = false
     @ObservationIgnored var automationJumpIntent: UUID?
     var route: Route = .home {
         didSet {

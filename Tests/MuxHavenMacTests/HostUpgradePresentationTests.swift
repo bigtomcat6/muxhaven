@@ -1489,15 +1489,10 @@ struct HostUpgradePresentationTests {
             legacyCatalogue: root.appendingPathComponent("LegacyCatalogue"),
             baseDirectory: root, targetProvider: { throw TerminalHostError.notRunning },
             legacyEnsure: {}, managedEnsure: { _, _ in })
-        let model = AppModel(host: DesktopOnlyUpdateHost(runtimeInfo: nil), isDemo: false,
-                             captureBuildIdentity: { Self.appIdentity },
-                             hostLifecycle: controller)
+        var rejection: (any Error)?
+        do { _ = try await controller.reviewUpdateAll() } catch { rejection = error }
 
-        await model.reviewHostUpdateAll()
-
-        #expect(model.hostUpdateReview == nil)
-        #expect(model.hostUpdateResult == nil)
-        #expect(model.hostUpdateProblem == Strings.hostLifecycleIssue(.unsupported))
+        #expect(rejection as? HostLifecycleIssue == .unsupported)
     }
 
     @Test func mixedDesktopAndSupportNamespaceFailsClosed() throws {

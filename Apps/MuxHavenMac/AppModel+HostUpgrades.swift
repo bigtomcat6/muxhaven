@@ -649,50 +649,6 @@ extension AppModel {
         hostUpgradeProblem = nil
     }
 
-    // MARK: - Reviewed End all and update
-
-    func reviewHostUpdateAll() async {
-        hostUpdateProblem = nil
-        guard let hostLifecycle else {
-            hostUpdateReview = nil
-            hostUpdateProblem = Strings.hostUpgradeUnavailable
-            return
-        }
-        do {
-            hostUpdateReview = try await hostLifecycle.reviewUpdateAll()
-        } catch {
-            hostUpdateReview = nil
-            hostUpdateProblem = Self.issue(from: error).map(Strings.hostLifecycleIssue)
-                ?? Strings.hostUpgradeFailed
-        }
-    }
-
-    func confirmHostUpdateAll(_ review: HostUpdateReview) async {
-        guard !hostUpdateInProgress else { return }
-        guard let hostLifecycle else {
-            hostUpdateProblem = Strings.hostUpgradeUnavailable
-            return
-        }
-        guard hostUpdateReview == review else {
-            hostUpdateProblem = Strings.hostUpgradeReviewChanged
-            return
-        }
-        hostUpdateInProgress = true
-        defer { hostUpdateInProgress = false }
-        do {
-            let result = try await hostLifecycle.updateAll(review)
-            hostUpdateResult = result
-            hostUpdateReview = nil
-            await refreshSessionCatalogue()
-            if !result.unresolved.isEmpty {
-                hostUpdateProblem = Strings.hostUpdatePartial
-            }
-        } catch {
-            hostUpdateProblem = Self.issue(from: error).map(Strings.hostLifecycleIssue)
-                ?? Strings.hostUpgradeFailed
-        }
-    }
-
     // MARK: - Helpers
 
     private func preflightUpgradeConfirmation(_ review: HostUpgradeReviewPresentation) async throws {

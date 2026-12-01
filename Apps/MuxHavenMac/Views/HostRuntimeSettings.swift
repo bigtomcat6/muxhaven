@@ -123,10 +123,6 @@ struct HostRuntimeSettings: View {
 
         Section {
             DisclosureGroup {
-                if let problem = model.hostUpdateProblem {
-                    Text(problem).font(.callout).foregroundStyle(.orange)
-                        .textSelection(.enabled)
-                }
                 if let result = model.hostRuntimeSettings.update {
                     LabeledContent(Strings.hostMaintenanceTargetActivated,
                                    value: result.targetActivated ? Strings.hostRuntimeHealthy
