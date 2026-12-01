@@ -305,7 +305,7 @@ private final class AgentMessagingWorker: @unchecked Sendable {
         let expected: Bool
         switch item.request.operation {
         case .list: expected = response.sessions != nil
-        case .send: expected = response.receipt != nil
+        case .send, .answer: expected = response.receipt != nil
         }
         let final = response.version == AgentMessagingProtocol.version
             && response.isValid && expected

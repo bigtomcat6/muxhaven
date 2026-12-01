@@ -1,6 +1,7 @@
 import Dispatch
 import Foundation
 import MuxHavenCore
+import MuxHavenIngress
 @testable import MuxHavenHost
 import Testing
 
@@ -96,6 +97,56 @@ struct ClaudeManagedStatusTests {
     private func send(_ payload: Data, to router: TerminalStatusRouter,
                       at offset: TimeInterval = 1) {
         router.receive(payload, from: .claudeCode, at: now.addingTimeInterval(offset))
+    }
+
+    @Test func uncorrelatedStopCannotResolveANewerPrompt() throws {
+        try withManagedRouter { router in
+            send(ManagedClaudeFixtures.sessionStart(first), to: router)
+            send(ManagedClaudeFixtures.prompt(first, "New task", promptID: "new"), to: router)
+            let stop = try #require(ClaudeManagedEventParser.parse(ManagedClaudeFixtures.stop(first)))
+            #expect(!router.receiveManagedClaudeStop(stop))
+            #expect(router.activity?.status.agent == .working)
+            send(ManagedClaudeFixtures.stop(first), to: router)
+            #expect(router.activity?.status.agent == .working)
+        }
+    }
+
+    @Test(arguments: [true, false]) func stopProofSurvivesEitherSocketOrder(statusFirst: Bool) throws {
+        try withManagedRouter { router in
+            send(ManagedClaudeFixtures.sessionStart(first), to: router)
+            send(ManagedClaudeFixtures.prompt(first, "Earlier work", promptID: "old"), to: router)
+            let oldBytes = ManagedClaudeFixtures.stop(first, promptID: "old")
+            send(oldBytes, to: router)
+            send(ManagedClaudeFixtures.prompt(first, "Current work", promptID: "current"), to: router)
+            #expect(!router.receiveManagedClaudeStop(try #require(ClaudeManagedEventParser.parse(oldBytes))))
+            let other = ManagedClaudeFixtures.stop(first, promptID: "unrelated")
+            #expect(!router.receiveManagedClaudeStop(try #require(ClaudeManagedEventParser.parse(other))))
+            #expect(router.activity?.status.agent == .working)
+            let bytes = ManagedClaudeFixtures.stop(first, promptID: "current")
+            if statusFirst { send(bytes, to: router) }
+            let stop = try #require(ClaudeManagedEventParser.parse(bytes))
+            #expect(router.receiveManagedClaudeStop(stop))
+            if !statusFirst { send(bytes, to: router) }
+            #expect(router.activity?.status.agent == .idle)
+
+            send(ManagedClaudeFixtures.prompt(first, "No correlation"), to: router)
+            let uncorrelated = ManagedClaudeFixtures.stop(first)
+            #expect(!router.receiveManagedClaudeStop(try #require(ClaudeManagedEventParser.parse(uncorrelated))))
+            #expect(!router.receiveManagedClaudeStop(stop))
+            #expect(router.activity?.status.agent == .working)
+        }
+    }
+
+    @Test func claudeNoticeBindingDoesNotFollowClearAndResumeBackToTheSameSession() throws {
+        try withManagedRouter { router in
+            send(ManagedClaudeFixtures.sessionStart(first), to: router)
+            let earlier = try #require(router.liveClaudeBinding)
+            send(ManagedClaudeFixtures.sessionStart(second, source: "clear"), to: router)
+            send(ManagedClaudeFixtures.sessionStart(first, source: "resume"), to: router)
+            let current = try #require(router.liveClaudeBinding)
+            #expect(earlier.session == current.session)
+            #expect(earlier != current)
+        }
     }
 
     @Test func sixHooksMapToStateWithoutInventingCompletion() {

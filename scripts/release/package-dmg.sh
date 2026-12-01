@@ -1,25 +1,36 @@
 #!/bin/bash
-# This script consumes a Cloud archive; it never compiles or exports local code.
+# This script consumes a hosted unsigned archive; it never compiles local code.
 set +x
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 077
 script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-uploader="$script_dir/cloud-upload.py"
-version=$(python3 "$uploader" validate-env --archive)
-python3 "$uploader" validate-toolchain
+helper="$script_dir/artifact.py"
+archive_root=${1:-}
+output_dir=${2:-}
 fail() { printf 'Release refused: %s\n' "$*" >&2; exit 1; }
-test "$(uname -m)" = arm64 || fail 'an arm64 Cloud worker is required'
-test -n "${CI_ARCHIVE_PATH:-}" && test -d "$CI_ARCHIVE_PATH" || fail 'the successful Cloud archive is missing'
-archive_app="$CI_ARCHIVE_PATH/Products/Applications/MuxHaven.app"
+test -n "$archive_root" && test -n "$output_dir" || fail 'an unsigned xcarchive and output directory are required'
+case "$archive_root" in /*) ;; *) fail "relative archive path: $archive_root" ;; esac
+case "$output_dir" in /*) ;; *) fail "relative output directory: $output_dir" ;; esac
+test -d "$archive_root" && test ! -L "$archive_root" || fail 'the hosted unsigned archive is missing'
+version=$(python3 "$helper" validate-env)
+python3 "$helper" validate-toolchain
+test "$(uname -m)" = arm64 || fail 'an arm64 hosted macOS runner is required'
+archive_app="$archive_root/Products/Applications/MuxHaven.app"
 test -d "$archive_app" && test ! -L "$archive_app" || fail 'archive does not contain MuxHaven.app'
 # Validate everything possible before unlocking any signing material.
-python3 "$uploader" inspect-app "$archive_app"
-for secret in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY_BASE64 RELEASE_GITHUB_TOKEN; do
-    test -n "${!secret:-}" || fail "missing Cloud secret: $secret"
+python3 "$helper" inspect-app "$archive_app"
+for secret in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY; do
+    test -n "${!secret:-}" || fail "missing hosted environment secret: $secret"
 done
+if test -e "$output_dir" || test -L "$output_dir"; then
+    test -d "$output_dir" && test ! -L "$output_dir" && test -O "$output_dir" || fail 'unsafe release output directory'
+    test -z "$(find "$output_dir" -mindepth 1 -maxdepth 1 -print -quit)" || fail 'release output directory must be empty'
+else
+    mkdir -m 700 "$output_dir"
+fi
 
-stage=$(mktemp -d "${TMPDIR:-/tmp}/muxhaven-release.XXXXXXXX")
+stage=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/muxhaven-release.XXXXXXXX")
 keychain="$stage/release.keychain-db"
 keychain_created=false
 search_list_changed=false
@@ -40,9 +51,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir -m 700 "$stage/private" "$stage/disk" "$stage/assets"
-python3 "$uploader" prepare-secrets "$stage/private"
-unset DEVELOPER_ID_P12_BASE64 ASC_PRIVATE_KEY_BASE64
+mkdir -m 700 "$stage/private" "$stage/disk"
+python3 "$helper" prepare-secrets "$stage/private"
+unset DEVELOPER_ID_P12_BASE64 ASC_PRIVATE_KEY
 keychain_password=$(openssl rand -hex 32)
 security list-keychains -d user > "$stage/private/search-list"
 while IFS= read -r existing; do original_keychains+=("$existing"); done < <(python3 - "$stage/private/search-list" <<'PY'
@@ -82,7 +93,7 @@ app="$stage/disk/MuxHaven.app"
 ditto "$archive_app" "$app"
 plist="$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $CI_BUILD_NUMBER" "$plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $MUXHAVEN_BUILD_NUMBER" "$plist"
 /usr/libexec/PlistBuddy -c 'Set :LSMinimumSystemVersion 26.0' "$plist"
 plutil -lint "$plist"
 sign_code() {
@@ -108,7 +119,7 @@ codesign --verify --deep --strict --verbose=2 "$support"
 sign_code "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 codesign --verify --deep --strict --verbose=2 "$support"
-python3 "$uploader" inspect-app --distribution "$app"
+python3 "$helper" inspect-app "$app" --distribution
 
 notarize() {
     local file="$1" label="$2" result="$stage/private/notary-$2.json" submission
@@ -120,7 +131,7 @@ notarize() {
     fi
     # Command substitutions do not reliably inherit Bash errexit; explicitly
     # propagate parser failure instead of printing a false Accepted result.
-    submission=$(python3 "$uploader" notary-result "$result") || return 1
+    submission=$(python3 "$helper" notary-result "$result") || return 1
     printf '%s notarization Accepted: %s\n' "$label" "$submission" >&2
     printf '%s' "$submission"
 }
@@ -131,7 +142,7 @@ xcrun stapler validate "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 spctl --assess --type execute --verbose=2 "$app"
 ln -s /Applications "$stage/disk/Applications"
-dmg="$stage/assets/MuxHaven-$version-macOS-arm64.dmg"
+dmg="$output_dir/MuxHaven-$version-macOS-arm64.dmg"
 hdiutil create -volname "MuxHaven $version" -srcfolder "$stage/disk" -format UDZO -fs HFS+ -ov "$dmg"
 codesign --force --sign "$identity" --keychain "$keychain" --timestamp "$dmg"
 codesign --verify --strict --verbose=2 "$dmg"
@@ -149,12 +160,12 @@ mkdir -m 700 "$stage/mount"
 hdiutil attach -readonly -nobrowse -mountpoint "$stage/mount" "$dmg" >/dev/null
 mounted=true
 test -L "$stage/mount/Applications" && test "$(readlink "$stage/mount/Applications")" = /Applications || fail 'DMG is missing its Applications shortcut'
-python3 "$uploader" inspect-app --distribution "$stage/mount/MuxHaven.app"
+python3 "$helper" inspect-app "$stage/mount/MuxHaven.app" --distribution
 codesign --verify --deep --strict --verbose=2 "$stage/mount/MuxHaven.app"
 xcrun stapler validate "$stage/mount/MuxHaven.app"
 spctl --assess --type execute --verbose=2 "$stage/mount/MuxHaven.app"
 hdiutil detach "$stage/mount" >/dev/null
 mounted=false
-python3 "$uploader" write-manifest "$stage/assets" "$app_id" "$dmg_id"
-python3 "$uploader" upload "$stage/assets"
-printf 'Signed, notarized and stapled %s DMG uploaded to its reserved draft\n' "$CI_TAG"
+python3 "$helper" write-manifest "$output_dir" "$app_id" "$dmg_id"
+python3 "$helper" validate-assets "$output_dir"
+printf 'Signed, notarized and stapled %s asset set in %s\n' "$MUXHAVEN_RELEASE_TAG" "$output_dir"

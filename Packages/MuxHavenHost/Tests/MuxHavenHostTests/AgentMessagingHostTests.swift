@@ -102,26 +102,33 @@ struct AgentMessagingHostTests {
         #expect(gate.isClear(root))
     }
 
-    @Test func plannerRefusesIdleClaudeWithoutWritingAndQueuesOnlyAVerifiedBusyTurn() {
+    @Test func plannerQueuesBusyAndWaitingClaudeButNeverWritesIdleComposer() {
         let sessionID = TerminalSessionID()
         let harnessSession = HarnessSessionID("claude_session")
         let busy = claudeSession(sessionID, status: .init(agent: .working, monitoring: .live,
                                                           boundSession: harnessSession))
-        #expect(AgentMessagingPlanner.plan(.init(session: busy, pendingPermission: false,
+        #expect(AgentMessagingPlanner.plan(.init(session: busy, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: nil))
             == .claudeQueue(terminalID: sessionID, session: harnessSession))
-        #expect(AgentMessagingPlanner.availability(.init(session: busy, pendingPermission: false,
+        #expect(AgentMessagingPlanner.availability(.init(session: busy, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: nil)) == .queues)
+
+        let waiting = claudeSession(sessionID, status: .init(agent: .waitingForInput, monitoring: .live,
+                                                             boundSession: harnessSession))
+        let pending = AgentMessagingPending.answerablePermission(requestID: UUID().uuidString)
+        #expect(AgentMessagingPlanner.plan(.init(session: waiting, pendingRequest: pending,
+            nativeViewActive: false, openCodeRoot: nil))
+            == .claudeQueue(terminalID: sessionID, session: harnessSession))
+        #expect(AgentMessagingPlanner.availability(.init(session: waiting, pendingRequest: pending,
+            nativeViewActive: false, openCodeRoot: nil)) == .queues)
+        #expect(AgentMessagingReceiptText.queuedClaudePending.contains("waiting for a response"))
 
         let idle = claudeSession(sessionID, status: .init(agent: .idle, monitoring: .live,
                                                           boundSession: harnessSession))
-        #expect(AgentMessagingPlanner.plan(.init(session: idle, pendingPermission: false,
+        #expect(AgentMessagingPlanner.plan(.init(session: idle, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: nil)) == .refused(.claudeComposerUnverified))
         #expect(AgentMessagingReceiptText.refusal(.claudeComposerUnverified)
             == "Not sent — cannot verify an empty Claude composer.")
-
-        #expect(AgentMessagingPlanner.plan(.init(session: busy, pendingPermission: true,
-            nativeViewActive: false, openCodeRoot: nil)) == .refused(.pendingPermission))
     }
 
     @Test func plannerRequiresAVerifiedBoundRootAndNoNativeViewForOpenCode() {
@@ -129,28 +136,28 @@ struct AgentMessagingHostTests {
         let session = session(id, title: "Native", harness: .opencode,
             activity: .init(harness: .opencode, capabilities: OpenCodeAdapter.capabilities,
                             status: .init(agent: .working, monitoring: .live, boundSession: root)))
-        let ready = AgentMessagingTargetState(session: session, pendingPermission: false,
+        let ready = AgentMessagingTargetState(session: session, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: .init(session: root, directory: "/tmp/project",
                                                          serviceGeneration: generation))
         #expect(AgentMessagingPlanner.plan(ready) == .openCode(terminalID: id,
             root: .init(session: root, directory: "/tmp/project", serviceGeneration: generation)))
         #expect(AgentMessagingPlanner.availability(ready) == .receivesNow)
 
-        let viewed = AgentMessagingTargetState(session: session, pendingPermission: false,
+        let viewed = AgentMessagingTargetState(session: session, pendingRequest: nil,
             nativeViewActive: true, openCodeRoot: ready.openCodeRoot)
         #expect(AgentMessagingPlanner.plan(viewed) == .refused(.nativeViewActive))
         #expect(AgentMessagingPlanner.availability(viewed) == .unreceptive)
 
-        let unbound = AgentMessagingTargetState(session: session, pendingPermission: false,
+        let unbound = AgentMessagingTargetState(session: session, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: nil)
         #expect(AgentMessagingPlanner.plan(unbound) == .refused(.openCodeRootUnavailable))
     }
 
     @Test func shellReceiversRemainExplicitlyUnsupported() {
         let shell = session(TerminalSessionID(), title: "Shell", harness: .shell)
-        #expect(AgentMessagingPlanner.plan(.init(session: shell, pendingPermission: false,
+        #expect(AgentMessagingPlanner.plan(.init(session: shell, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: nil)) == .unsupported(harness: .shell))
-        #expect(AgentMessagingPlanner.availability(.init(session: shell, pendingPermission: false,
+        #expect(AgentMessagingPlanner.availability(.init(session: shell, pendingRequest: nil,
             nativeViewActive: false, openCodeRoot: nil)) == .unsupported)
     }
 
@@ -223,6 +230,29 @@ struct AgentMessagingHostTests {
             }
             let lines = terminal.preview(lines: 100)
             #expect(lines.contains("MUXHAVEN_AGENT_MESSAGE_SOCKET=\(socket.path)"))
+        }
+        try terminal.terminate()
+        try await eventually { terminal.liveSourceEndState().processEndObserved }
+    }
+
+    @Test func hostLaunchPeerAnswersOptInNeverReachesAChildPTY() async throws {
+        let directory = try PrivateRuntimeDirectory.prepare(
+            at: URL(fileURLWithPath: "/tmp/am-optin-env-" + UUID().uuidString.prefix(8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey
+        let terminal = try HostedTerminal(
+            spec: .init(executable: "/bin/sh",
+                        arguments: ["-c", #"printf '%s=%s\n' KEEP "$KEEP"; printf '%s=%s\n' OPTIN "$MUXHAVEN_AGENT_MESSAGING_PEER_ANSWERS"; exec /bin/sleep 30"#],
+                        environment: [key: "1", "ENV": "", "BASH_ENV": ""],
+                        workingDirectory: directory.path, title: "optin", harness: .shell),
+            baseEnvironment: [key: "1", "KEEP": "yes", "PATH": "/usr/bin:/bin"])
+        do {
+            try await eventually {
+                terminal.preview(lines: 100).contains("KEEP=yes")
+            }
+            let lines = terminal.preview(lines: 100)
+            #expect(lines.contains("OPTIN="))
+            #expect(!lines.contains { $0.contains(key) })
         }
         try terminal.terminate()
         try await eventually { terminal.liveSourceEndState().processEndObserved }

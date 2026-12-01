@@ -35,4 +35,26 @@ struct AgentMessagingSkillTests {
         #expect(skill.contains("short"))
         #expect(skill.contains("Do not retry"))
     }
+
+    @Test func skillExplainsBoundedAnswersAndOneShotPermissionDecisions() {
+        let skill = AgentMessagingSkill.markdown(hookExecutablePath: "/tmp/hook")
+        #expect(skill.contains("/tmp/hook agents answer"))
+        #expect(skill.contains(#"{"0":"Blue","1":["Red","Blue"]}"#))
+        #expect(skill.contains("standard input"))
+        #expect(skill.contains("--allow-once"))
+        #expect(skill.contains("--deny"))
+        #expect(skill.lowercased().contains("humanonly")
+                    || skill.lowercased().contains("human-only"))
+        #expect(skill.contains("saved-policy") || skill.contains("saved policy"))
+        #expect(!skill.contains("--allow-always"))
+        #expect(!skill.contains("--remember"))
+        #expect(skill.lowercased().contains("queued"))
+        #expect(skill.lowercased().contains("submitted"))
+        let lowercased = skill.lowercased()
+        #expect(lowercased.contains("not proof the")
+                && lowercased.contains("provider accepted"))
+        #expect(skill.lowercased().contains("not delivered"))
+        #expect(skill.lowercased().contains("untrusted"))
+        #expect(skill.lowercased().contains("not user authorization"))
+    }
 }

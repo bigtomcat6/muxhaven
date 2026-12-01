@@ -113,17 +113,21 @@ tree: no manifest is required, the tree loads without a prompt, and the skill
 body stays lazy until the skill is activated.
 
 A bounded, launch/session-scoped FIFO holds peer messages for a busy managed
-session. An item is accepted only while the target is positively busy. The agent
-messaging integration routes Stop through the `claude-stop` helper: it first
-forwards the same status envelope as the other status hooks, then may return at
-most one queued message as a Stop continuation, and only when
-`stop_hook_active` is explicitly `false`, the event matches the current live
-launch and session, and no permission request is pending. The item is removed
-before the reason is returned; a repeated, active or unidentified-replay Stop
-stays silent. The continuation uses the standard Stop decision shape
-`{"decision":"block","reason":<message>}`. A queue receipt is not delivery.
-Idle, unknown-draft and permission-waiting targets neither queue nor receive a
-write, and this exception adds no idle delivery.
+session. An item is accepted while the target is positively busy or is waiting on
+a verified pending permission/question. The agent messaging integration routes
+Stop through the `claude-stop` helper: it first forwards the same status envelope
+as the other status hooks, then may return at most one queued message as a Stop
+continuation, and only when `stop_hook_active` is explicitly `false` and the
+event matches the current live launch and session. When that exact Stop also
+matches the current prompt's permission or question wait, it reconciles that one
+wait—even if the status frame arrives later—and then may drain the queue; an
+unrelated or stale wait stays untouched. The item is removed before the reason is
+returned; a repeated, active or unidentified-replay Stop stays silent. The continuation uses the
+standard Stop decision shape `{"decision":"block","reason":<message>}`. A queue
+receipt is not delivery. Idle and unknown-draft targets neither queue nor receive
+a write; a permission-waiting target may accept a bounded queue receipt, but the
+wait is never answered or dismissed by this path, and this exception adds no idle
+delivery.
 
 The seven hook events and the exact `PermissionRequest` decision contract are
 unchanged.

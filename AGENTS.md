@@ -65,22 +65,39 @@ Applies throughout the repository unless a subdirectory provides more-specific r
 
 The repository is public. GitHub Actions uses GitHub-hosted runners only:
 `.github/workflows/ci.yml` for automatic pull-request, `main`-push and manual
-checks, and `.github/workflows/release.yml` for manual release orchestration.
-Never register a self-hosted runner for this repository or add self-hosted
-labels to a workflow. Fork pull requests are untrusted code: use
+checks, and `.github/workflows/release.yml` for the manual owner-dispatched
+release. Never register a self-hosted runner for this repository or add
+self-hosted labels to a workflow. Fork pull requests are untrusted code: use
 `pull_request`, never `pull_request_target`; grant only read-only `contents`
 permission; and pass no secrets or write-capable token. The macOS CI job uses
 `macos-26` with an explicitly selected Xcode 26.x; do not add a `macos-15`
 fallback. A local or remote macOS run is not a merge condition for workflow- or
-documentation-only changes. The Linux job runs the same portable Python/Node
-group as the release workflow.
+documentation-only changes. The Linux job runs the portable Python/Node group.
+
+A release is dispatched by the repository owner from `main` only; reruns are
+also owner-only. The release build does not rerun tests; setup builds the
+locked Rust observation helper, and the gate's CI jobs and local checks below
+remain the test evidence. Actions artifacts on this public repository are
+downloadable by signed-in users with read access, including a `dry_run` DMG and
+the real-build intermediate artifact before publication; treat them as public,
+non-release outputs. The five signing and notary secrets are GitHub Environment
+secrets on the `release` Environment, restricted to `main` and consumed only by
+the macOS build job, never repository secrets. Do not add an extra release PAT:
+publication uses the workflow's scoped `GITHUB_TOKEN`. Xcode Cloud, its workflow
+variables and its environment secrets are retired. Never move a release tag,
+mutate a published release or its assets, or treat a nonpublishing `dry_run` as
+release evidence.
 
 ## Testing and checks
 
 Automatic CI provides pull-request and main-push checks but does not publish a
-release. A release must pass same-SHA portable and Xcode Cloud native preflight
-before its formal version tag is created; see the release runbook. CI does not
-waive the local regression checks below.
+release. A real release requires both `Linux portable` and `macOS Swift` jobs to
+succeed in the same attempt of the canonical `ci.yml` `push` run on `main` at
+the exact SHA before its formal version tag is created. The attempt need not be
+the first: a later rerun in which both jobs run again and succeed is eligible,
+but jobs from different attempts are never combined. The release job then
+archives that SHA on `macos-26` with Xcode 26.3. See the release runbook. CI
+does not waive the local regression checks below.
 
 Run these commands from the repository root, selecting the rows that apply:
 
@@ -122,6 +139,8 @@ Run these commands from the repository root, selecting the rows that apply:
 ## Commits, PRs and evidence
 
 - Use the repository's conventional commit/title style, such as `fix(status): reject stale session evidence` or `docs: clarify agent verification`.
+- Once `main` has `.github/mergespan.toml`, pull requests land through the MergeSpan merge queue. Use the `mergespan-pr` skill (and `mergespan-usage` for queue behavior) when installed in the current harness. Without them: open the pull request ready for review, wait for its CI to pass, finish all pushes, then add the `queue` label (or comment `@mergespan queue`) and wait until MergeSpan squash-merges it. If MergeSpan removes the label, its comment says why; fix that, then add the label again.
+- While MergeSpan is enabled, never run `gh pr merge` or enable auto-merge on a same-repository pull request; this overrides any general instruction to auto-merge. Fork pull requests are not queued; the maintainer merges them. Add `urgent` only when the maintainer asks.
 - Describe the concrete problem, resulting behavior and relevant validation. Separate automated tests, native runtime checks, real-provider evidence and remaining human acceptance.
 - Never claim a build or test passed without executing it and inspecting its output in that environment. Report checks skipped or blocked and why; do not generalize a focused check into full acceptance.
 - Keep README and PR claims aligned with implementation and evidence. Link the relevant design or acceptance report instead of copying changing release status into this guide.

@@ -50,10 +50,11 @@ public enum ClaudePermissionIngress {
         public let requestID: UUID
         /// The same status envelope already forwarded on the ordinary status socket.
         public let envelope: StatusIngressMessage
-        /// The current launch's agent-messaging credential. It is required only
-        /// for a `Stop` continuation: the permission path leaves it nil, so the
-        /// existing PermissionRequest decision contract and frame shape are
-        /// unchanged. A Stop without the exact launch credential is silent.
+        /// The current launch's agent-messaging credential. A `Stop`
+        /// continuation and any peer-only question/safe-permission admission
+        /// require it. A Mac-viewer #111 permission still works without one, so
+        /// the existing PermissionRequest decision contract and frame shape
+        /// stay compatible. A request without the exact credential is silent.
         public let launchCredential: String?
 
         public init(version: Int = ClaudePermissionIngress.version, requestID: UUID,
@@ -71,6 +72,200 @@ public enum ClaudePermissionIngress {
         }
     }
 
+    /// Exact validated Claude `AskUserQuestion` input. Only the observed shape
+    /// is admitted: `questions`, each question's `header`/`options`/`multiSelect`,
+    /// and an option's `label`/`description` plus an optional `preview`.
+    public struct Question: Codable, Equatable, Sendable {
+        public static let maximumQuestions = 4
+        public static let maximumOptions = 4
+        public static let minimumOptions = 2
+        public static let maximumQuestionBytes = 4_096
+        public static let maximumHeaderBytes = 256
+        public static let maximumOptionLabelBytes = 512
+        public static let maximumOptionDescriptionBytes = 4_096
+        public static let maximumOptionPreviewBytes = 32_768
+
+        public struct Option: Codable, Equatable, Sendable {
+            public let label: String
+            public let description: String
+            public let preview: String?
+
+            public init(label: String, description: String, preview: String?) {
+                self.label = label
+                self.description = description
+                self.preview = preview
+            }
+
+            public var isValid: Bool {
+                Question.isPrintable(label, maximumBytes: Question.maximumOptionLabelBytes)
+                    && Question.isPrintable(description,
+                                            maximumBytes: Question.maximumOptionDescriptionBytes)
+                    && (preview.map {
+                        $0.utf8.count <= Question.maximumOptionPreviewBytes && !$0.utf8.contains(0)
+                    } ?? true)
+            }
+
+            /// Exact provider object. `preview` is omitted when it was absent.
+            var providerObject: [String: Any] {
+                var object: [String: Any] = ["label": label, "description": description]
+                if let preview { object["preview"] = preview }
+                return object
+            }
+        }
+
+        public let question: String
+        public let header: String
+        public let options: [Option]
+        public let multiSelect: Bool
+
+        public init(question: String, header: String, options: [Option], multiSelect: Bool) {
+            self.question = question
+            self.header = header
+            self.options = options
+            self.multiSelect = multiSelect
+        }
+
+        public var isValid: Bool {
+            Self.isPrintable(question, maximumBytes: Self.maximumQuestionBytes)
+                && Self.isPrintable(header, maximumBytes: Self.maximumHeaderBytes)
+                && (Self.minimumOptions...Self.maximumOptions).contains(options.count)
+                && options.allSatisfy(\.isValid)
+        }
+
+        var providerObject: [String: Any] {
+            [
+                "question": question,
+                "header": header,
+                "options": options.map(\.providerObject),
+                "multiSelect": multiSelect,
+            ]
+        }
+
+        static func isPrintable(_ text: String, maximumBytes: Int) -> Bool {
+            guard !text.isEmpty, text.utf8.count <= maximumBytes,
+                  text.rangeOfCharacter(from: .controlCharacters) == nil,
+                  text.rangeOfCharacter(from: .illegalCharacters) == nil else { return false }
+            for scalar in text.unicodeScalars {
+                let value = scalar.value
+                if value == 0x061C || value == 0x2028 || value == 0x2029
+                    || (0x200B...0x200F).contains(value)
+                    || (0x202A...0x202E).contains(value)
+                    || (0x2066...0x2069).contains(value)
+                    || (0xFE00...0xFE0F).contains(value)
+                    || value & 0xFFFF == 0xFFFE || value & 0xFFFF == 0xFFFF {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// The full validated question array plus one answer per question, indexed
+    /// in question order. Claude accepts only this full shape: an answers-only
+    /// rewrite is rejected before the tool runs and `response` is output-only.
+    public struct QuestionAnswers: Codable, Equatable, Sendable {
+        /// A question allow is encoded as a normal allow with `questionAnswers`
+        /// and this reply version. An older helper sees the version mismatch and
+        /// fails open to the TUI instead of writing a plain allow without
+        /// `updatedInput`.
+        public static let replyVersion = 2
+        public static let maximumAnswerBytes = 4_096
+        public static let maximumTotalAnswerBytes = 16_384
+        /// The read bound for one reply frame. It covers the validated questions
+        /// (already inside a 64 KiB request), bounded answers and JSON overhead.
+        public static let maximumReplyBytes = 131_072
+
+        public let questions: [Question]
+        public let answers: [String]
+
+        public init?(questions: [Question], answers: [String]) {
+            guard Self.validate(questions: questions, answers: answers) else { return nil }
+            self.questions = questions
+            self.answers = answers
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case questions, answers
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let questions = try container.decode([Question].self, forKey: .questions)
+            let answers = try container.decode([String].self, forKey: .answers)
+            guard Self.validate(questions: questions, answers: answers) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .answers, in: container,
+                    debugDescription: "incomplete questions or mismatched answers")
+            }
+            self.questions = questions
+            self.answers = answers
+        }
+
+        public var isValid: Bool {
+            Self.validate(questions: questions, answers: answers)
+        }
+
+        /// Answers keyed by the original question text, exactly as Claude expects.
+        public var providerAnswers: [String: String] {
+            Dictionary(uniqueKeysWithValues: zip(questions.map(\.question), answers))
+        }
+
+        /// Complete `PermissionRequest` allow output. Never emits `response`,
+        /// `tool_use_id`, or an answers-only `updatedInput`.
+        public var hookOutput: Data? {
+            guard isValid else { return nil }
+            let output: [String: Any] = [
+                "hookSpecificOutput": [
+                    "hookEventName": "PermissionRequest",
+                    "decision": [
+                        "behavior": "allow",
+                        "updatedInput": [
+                            "questions": questions.map(\.providerObject),
+                            "answers": providerAnswers,
+                        ],
+                    ],
+                ],
+            ]
+            return try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+        }
+
+        private static func validate(questions: [Question], answers: [String]) -> Bool {
+            guard (1...Question.maximumQuestions).contains(questions.count),
+                  questions.allSatisfy(\.isValid),
+                  Set(questions.map(\.question)).count == questions.count,
+                  answers.count == questions.count,
+                  answers.allSatisfy(isValidAnswer),
+                  answers.reduce(0, { $0 + $1.utf8.count }) <= maximumTotalAnswerBytes else {
+                return false
+            }
+            return true
+        }
+
+        private static func isValidAnswer(_ answer: String) -> Bool {
+            guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  answer.utf8.count <= maximumAnswerBytes, !answer.utf8.contains(0) else { return false }
+            let allowedControls = CharacterSet(charactersIn: "\n\t\r")
+            return answer.rangeOfCharacter(from: .controlCharacters.subtracting(allowedControls)) == nil
+                && answer.rangeOfCharacter(from: .illegalCharacters) == nil
+                && !containsInvisibleFormatting(answer)
+        }
+
+        private static func containsInvisibleFormatting(_ text: String) -> Bool {
+            for scalar in text.unicodeScalars {
+                let value = scalar.value
+                if value == 0x061C || value == 0x2028 || value == 0x2029
+                    || (0x200B...0x200F).contains(value)
+                    || (0x202A...0x202E).contains(value)
+                    || (0x2066...0x2069).contains(value)
+                    || (0xFE00...0xFE0F).contains(value)
+                    || value & 0xFFFF == 0xFFFE || value & 0xFFFF == 0xFFFF {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     public struct Reply: Codable, Equatable, Sendable {
         public enum Kind: String, Codable, Equatable, Sendable {
             case accepted
@@ -85,13 +280,41 @@ public enum ClaudePermissionIngress {
         public let kind: Kind
         /// Present exactly for `.stop`; a Stop hook continuation reason.
         public let continuation: StopContinuation?
+        /// Present only on an `.allow` with reply version 2; complete questions
+        /// and answers for a Claude `AskUserQuestion` PermissionRequest.
+        public let questionAnswers: QuestionAnswers?
 
         public init(version: Int = ClaudePermissionIngress.version, requestID: UUID, kind: Kind,
-                    continuation: StopContinuation? = nil) {
+                    continuation: StopContinuation? = nil,
+                    questionAnswers: QuestionAnswers? = nil) {
             self.version = version
             self.requestID = requestID
             self.kind = kind
             self.continuation = continuation
+            self.questionAnswers = questionAnswers
+        }
+
+        /// A typed question answer is an allow carrying the full `updatedInput`.
+        public var isQuestionAnswer: Bool {
+            kind == .allow && questionAnswers != nil
+        }
+
+        /// The kind and its optional payload must agree; a decoder or writer must
+        /// never accept a stripped or cross-wired reply.
+        public var isValid: Bool {
+            switch kind {
+            case .accepted, .deny, .unavailable:
+                return version == ClaudePermissionIngress.version
+                    && continuation == nil && questionAnswers == nil
+            case .allow:
+                guard version == ClaudePermissionIngress.version || version == QuestionAnswers.replyVersion,
+                      continuation == nil else { return false }
+                guard let questionAnswers else { return version == ClaudePermissionIngress.version }
+                return version == QuestionAnswers.replyVersion && questionAnswers.isValid
+            case .stop:
+                return version == ClaudePermissionIngress.version
+                    && questionAnswers == nil && continuation?.isValid == true
+            }
         }
     }
 
@@ -234,22 +457,41 @@ private func verifyPeer(_ fd: Int32,
 public enum ClaudePermissionIngressClient {
     /// Sends one newline-terminated request and keeps its write side open until
     /// the decision, then expects an `accepted` ACK before any verdict. Returns
-    /// only `allow` or `deny`. `humanTimeout` is measured from the accepted ACK;
-    /// `onAccepted` runs synchronously only after a verified ACK within the
-    /// caller's deadline, which covers stdin, status forwarding, and admission.
+    /// only `allow` or `deny`. A typed question answer is not a plain permission
+    /// verdict; use `reply` for the complete question/answer payload.
     public static func decide(_ request: ClaudePermissionIngress.Request, to socketURL: URL,
                               expectedHostIdentity: String,
                               until admissionDeadline: ContinuousClock.Instant,
                               humanTimeout: Duration = ClaudePermissionIngress.humanTimeout,
                               onAccepted: () -> Void = {})
         -> ClaudePermissionIngress.Reply.Kind? {
+        guard let decision = ClaudePermissionIngressClient.reply(
+            request, to: socketURL, expectedHostIdentity: expectedHostIdentity,
+            until: admissionDeadline, humanTimeout: humanTimeout,
+            onAccepted: onAccepted) else { return nil }
+        if decision.kind == .deny { return .deny }
+        if decision.kind == .allow, decision.questionAnswers == nil { return .allow }
+        return nil
+    }
+
+    /// Same one-shot exchange as `decide`, but returns the complete validated
+    /// reply so a Claude `AskUserQuestion` allow can carry its questions and
+    /// answers. A typed answer is an `.allow` with `questionAnswers` and reply
+    /// version 2; older helpers fail open on that version. Every transport or
+    /// protocol failure stays nil.
+    public static func reply(_ request: ClaudePermissionIngress.Request, to socketURL: URL,
+                             expectedHostIdentity: String,
+                             until admissionDeadline: ContinuousClock.Instant,
+                             humanTimeout: Duration = ClaudePermissionIngress.humanTimeout,
+                             onAccepted: () -> Void = {})
+        -> ClaudePermissionIngress.Reply? {
         guard request.version == ClaudePermissionIngress.version else { return nil }
         #if canImport(Darwin)
         guard ContinuousClock.now < admissionDeadline,
               let expected = ClaudePermissionHostIdentity(encoded: expectedHostIdentity) else { return nil }
         return try? exchange(request, to: socketURL, expected: expected, final: .decision,
                              until: admissionDeadline, finalTimeout: humanTimeout,
-                             onAccepted: onAccepted)?.kind
+                             onAccepted: onAccepted)
         #else
         return nil
         #endif
@@ -282,7 +524,7 @@ public enum ClaudePermissionIngressClient {
         case stop
     }
 
-    private static let maximumReplyBytes = 4_096
+    private static let maximumReplyBytes = ClaudePermissionIngress.QuestionAnswers.maximumReplyBytes
 
     private static func exchange(_ request: ClaudePermissionIngress.Request, to socketURL: URL,
                                  expected: ClaudePermissionHostIdentity, final: Final,
@@ -360,7 +602,11 @@ public enum ClaudePermissionIngressClient {
                 let reply: ClaudePermissionIngress.Reply
                 do { reply = try JSONDecoder().decode(ClaudePermissionIngress.Reply.self, from: frame) }
                 catch { throw .socketFailure(EINVAL) }
-                guard reply.version == request.version, reply.requestID == request.requestID else {
+                guard reply.requestID == request.requestID,
+                      reply.version == request.version
+                        || (reply.isQuestionAnswer
+                            && reply.version == ClaudePermissionIngress.QuestionAnswers.replyVersion),
+                      reply.isValid else {
                     throw .socketFailure(EINVAL)
                 }
                 // Poll readiness and JSON decoding can race the deadline.
@@ -376,7 +622,7 @@ public enum ClaudePermissionIngressClient {
                     guard final == .decision else { throw .socketFailure(EINVAL) }
                     return reply
                 case (true, .stop):
-                    guard final == .stop, let continuation = reply.continuation,
+                    guard final == .stop, reply.isValid, let continuation = reply.continuation,
                           continuation.isValid else { throw .socketFailure(EINVAL) }
                     return reply
                 default:

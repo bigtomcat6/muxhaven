@@ -12,13 +12,18 @@ public struct HostConfiguration: Sendable {
     /// The messaging listener is separately owned. The Host still reserves a
     /// dedicated private socket path and launch credentials only when this is on.
     public var agentMessaging: Bool
+    /// Operator opt-in for peer answers to pending Claude/OpenCode prompts. This
+    /// is fixed for the Host process; there is no agent-socket setter. See
+    /// `AgentMessagingOperatorPolicy` for the launch mechanism.
+    public var agentMessagingPeerAnswers: Bool
 
     public init(hookExecutable: URL? = nil, shellIntegration: Bool = false,
-                agentMessaging: Bool = false,
+                agentMessaging: Bool = false, agentMessagingPeerAnswers: Bool = false,
                 runtimeBase: URL = FileManager.default.temporaryDirectory) {
         self.hookExecutable = hookExecutable
         self.shellIntegration = shellIntegration
         self.agentMessaging = agentMessaging
+        self.agentMessagingPeerAnswers = agentMessagingPeerAnswers
         self.runtimeBase = runtimeBase
     }
 
@@ -27,6 +32,7 @@ public struct HostConfiguration: Sendable {
         self.init(hookExecutable: hookExecutable,
                   shellIntegration: preferences.shellIntegration && hookExecutable.map(ZshIntegration.validHook) == true,
                   agentMessaging: false,
+                  agentMessagingPeerAnswers: false,
                   runtimeBase: runtimeBase)
     }
 }

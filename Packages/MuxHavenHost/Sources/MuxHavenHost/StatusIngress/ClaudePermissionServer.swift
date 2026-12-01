@@ -58,6 +58,21 @@ final class ClaudePermissionServer: @unchecked Sendable {
         return lock.withLock { worker }?.commit(requestID, attempt: attempt, kind: kind) ?? false
     }
 
+    /// Claims and writes the first typed question answer as the provider's
+    /// complete allow (`questions` plus `answers`). Returns true only after the
+    /// complete reply is on the socket. The Host must still resurrect this exact
+    /// request/session binding before calling.
+    @discardableResult
+    func commitQuestionAnswers(_ requestID: UUID,
+                               _ answers: ClaudePermissionIngress.QuestionAnswers,
+                               attempt: UUID? = nil) -> Bool {
+        guard answers.isValid else { return false }
+        return lock.withLock {
+            worker?.commit(requestID, attempt: attempt, kind: .allow,
+                           questionAnswers: answers)
+        } ?? false
+    }
+
     /// Claims and writes the first bounded Stop continuation. The Host FIFO owner
     /// must call this only after revalidating the live session and its queue item.
     @discardableResult
@@ -158,17 +173,23 @@ private final class PermissionIngressWorker: @unchecked Sendable {
     /// claim is held; a send failure returns false and leaves status untouched.
     @discardableResult
     func commit(_ requestID: UUID, attempt: UUID?, kind: ClaudePermissionIngress.Reply.Kind,
-                continuation: ClaudePermissionIngress.StopContinuation? = nil) -> Bool {
-        if kind == .stop {
-            guard let continuation, continuation.isValid else { return false }
-        } else if continuation != nil {
-            return false
+                continuation: ClaudePermissionIngress.StopContinuation? = nil,
+                questionAnswers: ClaudePermissionIngress.QuestionAnswers? = nil) -> Bool {
+        switch kind {
+        case .stop:
+            guard let continuation, continuation.isValid, questionAnswers == nil else { return false }
+        case .allow:
+            guard continuation == nil,
+                  questionAnswers.map({ $0.isValid }) ?? true else { return false }
+        default:
+            guard continuation == nil, questionAnswers == nil else { return false }
         }
         return lock.withLock {
             guard !stopping, let peer = pending[requestID], attempt == nil || peer.attempt == attempt,
                   peer.decision == nil, let deadline = peer.decisionDeadline,
                   ContinuousClock.now < deadline, peerIsWaiting(peer.fd) else { return false }
-            return sendDecision(kind, continuation: continuation, requestID: requestID, peer: peer)
+            return sendDecision(kind, continuation: continuation, questionAnswers: questionAnswers,
+                                requestID: requestID, peer: peer)
         }
     }
 
@@ -277,9 +298,12 @@ private final class PermissionIngressWorker: @unchecked Sendable {
 
     private func sendDecision(_ kind: ClaudePermissionIngress.Reply.Kind,
                               continuation: ClaudePermissionIngress.StopContinuation? = nil,
+                              questionAnswers: ClaudePermissionIngress.QuestionAnswers? = nil,
                               requestID: UUID, peer: Peer) -> Bool {
-        do { try send(kind: kind, continuation: continuation, requestID: requestID, to: peer.fd) }
-        catch { peer.decision = .unavailable; return false }
+        do {
+            try send(kind: kind, continuation: continuation, questionAnswers: questionAnswers,
+                     requestID: requestID, to: peer.fd)
+        } catch { peer.decision = .unavailable; return false }
         peer.decision = kind
         return true
     }
@@ -300,9 +324,14 @@ private final class PermissionIngressWorker: @unchecked Sendable {
 
     private func send(kind: ClaudePermissionIngress.Reply.Kind,
                       continuation: ClaudePermissionIngress.StopContinuation? = nil,
+                      questionAnswers: ClaudePermissionIngress.QuestionAnswers? = nil,
                       requestID: UUID, to fd: Int32) throws {
+        let version = questionAnswers == nil
+            ? ClaudePermissionIngress.version
+            : ClaudePermissionIngress.QuestionAnswers.replyVersion
         var frame = try JSONEncoder().encode(ClaudePermissionIngress.Reply(
-            requestID: requestID, kind: kind, continuation: continuation))
+            version: version, requestID: requestID, kind: kind,
+            continuation: continuation, questionAnswers: questionAnswers))
         frame.append(0x0A)
         var offset = 0
         while offset < frame.count {

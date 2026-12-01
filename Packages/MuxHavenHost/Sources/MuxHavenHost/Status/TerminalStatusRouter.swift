@@ -4,6 +4,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import MuxHavenCore
+import MuxHavenIngress
 
 /// Durable result history carried across one Host-internal surface switch. It belongs
 /// to the record, not to either terminal lifetime.
@@ -55,8 +56,21 @@ public final class TerminalStatusRouter: @unchecked Sendable {
     /// dedicated launch in this terminal.
     private var managedClaude = false
     private var claudeSession: ClaudeCodeSession?
+    struct ClaudeBinding: Hashable, Sendable {
+        let session: HarnessSessionID
+        let incarnation: UUID
+    }
+    private var claudeIncarnation = UUID()
+    var liveClaudeBinding: ClaudeBinding? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard managedClaude, kind == .claudeCode, !ended, !terminalHasEnded, !ingressHasLost,
+              let claudeSession, claudeSession.state != .ended,
+              tracker.current.boundSession == claudeSession.sessionID else { return nil }
+        return .init(session: claudeSession.sessionID, incarnation: claudeIncarnation)
+    }
     private var claudeTranscriptRoot: URL?
     private var claudePromptID: String?
+    private var claudeStoppedPromptID: String?
     private var claudeTitleFromPrompt = false
     private var claudeAwaitingSuccessor = false
     private var claudeFirstStart: (session: HarnessSessionID, source: String)?
@@ -65,6 +79,9 @@ public final class TerminalStatusRouter: @unchecked Sendable {
     /// request ID, accepted harness session and launch identity fence every
     /// late clear or second click.
     private var claudePermission: PendingClaudePermission?
+    /// At most one typed question is answerable at a time. It shares the
+    /// permission waiting status but is separate from the GUI banner.
+    private var claudeQuestion: PendingClaudeQuestion?
     private let onClaudePermissionChange: (@Sendable (ClaudePermissionChange) -> Void)?
 
     struct PendingClaudePermission: Equatable, Sendable {
@@ -73,6 +90,14 @@ public final class TerminalStatusRouter: @unchecked Sendable {
         let session: HarnessSessionID
         let promptID: String?
         let request: ClaudePermissionRequest
+    }
+
+    struct PendingClaudeQuestion: Equatable, Sendable {
+        let requestID: UUID
+        let launchIdentity: UUID
+        let session: HarnessSessionID
+        let promptID: String?
+        let questions: [ClaudePermissionIngress.Question]
     }
 
     var nativeTabs: OpenCodeNativeTabsState? { ended ? nil : bridge?.nativeTabs }
@@ -86,6 +111,10 @@ public final class TerminalStatusRouter: @unchecked Sendable {
     var managedClaudePermission: PendingClaudePermission? {
         dispatchPrecondition(condition: .onQueue(queue))
         return claudePermission
+    }
+    var managedClaudeQuestion: PendingClaudeQuestion? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return claudeQuestion
     }
     /// A reviewed Claude restore is committed only after a managed SessionStart
     /// proves the initial `--resume` found the exact conversation. Later starts
@@ -133,6 +162,56 @@ public final class TerminalStatusRouter: @unchecked Sendable {
         return true
     }
 
+    /// Admits one typed provider question for the peer answer path. A GUI
+    /// viewer is not required by this method; the caller owns whether any peer
+    /// can answer. The exact socket-attempt request ID, harness session, prompt
+    /// and launch identity fence every later answer.
+    @discardableResult
+    func offerClaudeQuestion(requestID: UUID, event: ClaudeManagedEvent,
+                             detail: ClaudeQuestionDetail,
+                             acknowledge: () -> Bool = { true }) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard managedClaude, kind == .claudeCode, !ended, !terminalHasEnded, !ingressHasLost,
+              event.payload == .questionRequest(promptID: detail.promptID) else { return false }
+        guard let snapshot = claudeSession, snapshot.sessionID == detail.session,
+              snapshot.state == .running || snapshot.state == .needsConfirmation else { return false }
+        guard detail.promptID == claudePromptID else { return false }
+        receiveManagedClaude(event, at: Date())
+        guard claudePermission?.requestID != requestID, claudeQuestion?.requestID != requestID,
+              acknowledge() else { return false }
+        invalidateClaudePermission()
+        claudeQuestion = PendingClaudeQuestion(
+            requestID: requestID, launchIdentity: generation, session: detail.session,
+            promptID: claudePromptID, questions: detail.questions)
+        return true
+    }
+
+    /// Redeems the first valid typed answer for this exact launch/session/
+    /// question. The complete validated questions are rebuilt into the provider
+    /// allow; a success is transport submission, not proof that an earlier TUI
+    /// answer did not already win in Claude.
+    @discardableResult
+    func answerClaudeQuestion(requestID: UUID, answers: [String],
+                              commit: (ClaudePermissionIngress.QuestionAnswers) -> Bool) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let pending = claudeQuestion, pending.requestID == requestID,
+              pending.launchIdentity == generation,
+              pending.promptID == claudePromptID,
+              let snapshot = claudeSession, snapshot.sessionID == pending.session,
+              !terminalHasEnded, !ingressHasLost,
+              let answer = ClaudePermissionIngress.QuestionAnswers(
+                questions: pending.questions, answers: answers),
+              commit(answer) else { return false }
+        claudeQuestion = nil
+        onClaudePermissionChange?(.cleared(requestID))
+        if snapshot.state == .needsConfirmation {
+            claudeSession?.state = .running
+            tracker.apply(.init(.status(.inputProvided), session: pending.session), at: Date())
+            onChange()
+        }
+        return true
+    }
+
     /// Redeems the first valid verdict for this exact launch/session/question.
     /// Clearing the confirmation state does not invent a completed turn.
     @discardableResult
@@ -155,22 +234,48 @@ public final class TerminalStatusRouter: @unchecked Sendable {
         return true
     }
 
+    /// Both sockets can arrive first. Only the current prompt, or the exact
+    /// prompt already settled by status, can authorize the continuation.
+    @discardableResult
+    func receiveManagedClaudeStop(_ event: ClaudeManagedEvent) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard managedClaude, kind == .claudeCode, !ended, !terminalHasEnded, !ingressHasLost,
+              claudeSession?.sessionID == event.session, claudeSession?.state != .ended,
+              event.stopHookActive == false,
+              case .stop(let promptID?, false) = event.payload else { return false }
+        if promptID == claudePromptID { receiveManagedClaude(event, at: Date()) }
+        return claudeStoppedPromptID == promptID && claudePromptID == nil
+    }
+
     /// Drops the exact pending question. A late clear for an older request
     /// never removes a newer one.
     func clearClaudePermission(_ requestID: UUID) {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard claudePermission?.requestID == requestID else { return }
-        claudePermission = nil
-        onClaudePermissionChange?(.cleared(requestID))
+        if claudePermission?.requestID == requestID {
+            claudePermission = nil
+            onClaudePermissionChange?(.cleared(requestID))
+        }
+        if claudeQuestion?.requestID == requestID {
+            claudeQuestion = nil
+            onClaudePermissionChange?(.cleared(requestID))
+        }
     }
 
     @discardableResult
     private func invalidateClaudePermission() -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard let pending = claudePermission else { return false }
-        claudePermission = nil
-        onClaudePermissionChange?(.cleared(pending.requestID))
-        return true
+        var cleared = false
+        if let pending = claudePermission {
+            claudePermission = nil
+            onClaudePermissionChange?(.cleared(pending.requestID))
+            cleared = true
+        }
+        if let pending = claudeQuestion {
+            claudeQuestion = nil
+            onClaudePermissionChange?(.cleared(pending.requestID))
+            cleared = true
+        }
+        return cleared
     }
 
     /// The current lifetime's honestly observed result history, read on the owner queue.
@@ -310,6 +415,7 @@ public final class TerminalStatusRouter: @unchecked Sendable {
             if managedClaude, claudeSession != nil {
                 claudeSession?.state = .ended
                 claudePromptID = nil
+                claudeStoppedPromptID = nil
                 claudeTranscriptRead?.task.cancel()
                 claudeTranscriptRead = nil
             }
@@ -450,6 +556,7 @@ public final class TerminalStatusRouter: @unchecked Sendable {
             claudeSession?.transcriptPath = event.transcriptPath ?? claudeSession?.transcriptPath ?? ""
             claudeSession?.state = .running
             claudePromptID = promptID
+            claudeStoppedPromptID = nil
             tracker.apply(.init(.status(.executionStarted), session: event.session), at: date)
         case .postToolUse(let promptID):
             guard claudeSession?.sessionID == event.session,
@@ -458,7 +565,7 @@ public final class TerminalStatusRouter: @unchecked Sendable {
             invalidateClaudePermission()
             claudeSession?.state = .running
             tracker.apply(.init(.status(.inputProvided), session: event.session), at: date)
-        case .permissionRequest(let promptID):
+        case .permissionRequest(let promptID), .questionRequest(let promptID):
             // Fires as the dialog opens; the permission_prompt Notification
             // below only follows if it stays open, so both may arrive.
             guard claudeSession?.sessionID == event.session,
@@ -480,18 +587,23 @@ public final class TerminalStatusRouter: @unchecked Sendable {
                 invalidateClaudePermission()
                 claudeSession?.state = .idle
                 claudePromptID = nil
+                claudeStoppedPromptID = nil
                 tracker.apply(.init(.status(.resynchronized(.idle)), session: event.session), at: date)
             default:
                 break
             }
         case .stop(let promptID, let hasBackgroundWork):
-            guard claudeSession?.sessionID == event.session else { break }
-            if let current = claudePromptID, let promptID, current != promptID { break }
+            guard claudeSession?.sessionID == event.session, claudeSession?.state != .ended,
+                  promptID == claudePromptID else { break }
+            // Missing IDs may inform ordinary status, but never prove a
+            // continuation or replace a verified status-first Stop receipt.
+            if promptID == nil, claudeSession?.state == .idle { break }
             // Stop invalidates this question even when background work keeps the turn running.
             invalidateClaudePermission()
             // A session paused for background work is not an idle conversation.
             guard !hasBackgroundWork else { break }
             claudeSession?.state = .idle
+            claudeStoppedPromptID = promptID
             claudePromptID = nil
             tracker.apply(.init(.status(.resynchronized(.idle)), session: event.session), at: date)
         case .sessionEnd(let reason):
@@ -500,6 +612,7 @@ public final class TerminalStatusRouter: @unchecked Sendable {
             invalidateClaudePermission()
             claudeSession?.state = .ended
             claudePromptID = nil
+            claudeStoppedPromptID = nil
             claudeTranscriptRead?.task.cancel()
             claudeTranscriptRead = nil
             // clear/resume are mid-terminal transitions. Their SessionStart may
@@ -528,6 +641,10 @@ public final class TerminalStatusRouter: @unchecked Sendable {
             // selection when the end is delayed or dropped. A startup/compact
             // start for another session is stale and never replaces a binding.
             guard source == "clear" || source == "resume" else { return }
+            bindClaudeSession(event, title: resolvedSessionTitle(event, sessionTitle: sessionTitle),
+                              state: .idle, at: date)
+        } else if current?.state == .ended, claudeAwaitingSuccessor,
+                  source == "clear" || source == "resume" {
             bindClaudeSession(event, title: resolvedSessionTitle(event, sessionTitle: sessionTitle),
                               state: .idle, at: date)
         } else if let current {
@@ -580,6 +697,8 @@ public final class TerminalStatusRouter: @unchecked Sendable {
         claudeTranscriptRead?.task.cancel()
         claudeTranscriptRead = nil
         claudePromptID = nil
+        claudeStoppedPromptID = nil
+        claudeIncarnation = UUID()
         claudeTitleFromPrompt = false
         claudeAwaitingSuccessor = false
         claudeSession = ClaudeCodeSession(
@@ -637,6 +756,7 @@ public final class TerminalStatusRouter: @unchecked Sendable {
         if managedClaude, claudeSession != nil {
             claudeSession?.state = .ended
             claudePromptID = nil
+            claudeStoppedPromptID = nil
             claudeTranscriptRead?.task.cancel()
             claudeTranscriptRead = nil
         }
