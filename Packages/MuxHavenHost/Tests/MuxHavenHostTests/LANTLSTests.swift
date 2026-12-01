@@ -14,8 +14,8 @@ import MuxHavenCore
 struct LANTLSTests {
     @Test(arguments: ["127.0.0.1", "::1"]) func neverSendsApplicationBytesBeforeTLSReady(address: String) async throws {
         let fixture = try DeviceIdentityFixture()
-        let server = try fixture.store().loadOrCreate(namespace: "server")
-        let client = try fixture.store().loadOrCreate(namespace: "client")
+        let server = try fixture.identity(namespace: "server")
+        let client = try fixture.identity(namespace: "client")
         let listener = try await LANTLS.listen(binding: .init(address: address, port: nil, interface: "lo0"),
                                                identity: server, policy: .pairing)
         #expect(listener.boundEndpoint.port > 0)
@@ -31,8 +31,8 @@ struct LANTLSTests {
 
     @Test func rejectsPlaintextOldTLSWrongPinAndBadCertificate() async throws {
         let fixture = try DeviceIdentityFixture()
-        let server = try fixture.store().loadOrCreate(namespace: "server")
-        let client = try fixture.store().loadOrCreate(namespace: "client")
+        let server = try fixture.identity(namespace: "server")
+        let client = try fixture.identity(namespace: "client")
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: server, policy: .pairing)
         await #expect(throws: (any Error).self) {
             _ = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: client, expectedPeer: client.deviceID)
@@ -49,8 +49,8 @@ struct LANTLSTests {
 
     @Test func requiresClientProofOfPossession() async throws {
         let fixture = try DeviceIdentityFixture()
-        let server = try fixture.store().loadOrCreate(namespace: "server")
-        let unknown = try fixture.store().loadOrCreate(namespace: "unknown")
+        let server = try fixture.identity(namespace: "server")
+        let unknown = try fixture.identity(namespace: "unknown")
         let trust = TestCurrentTrust([])
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: server, policy: .registeredPeers(trust))
         // A client can observe server Finished before the server rejects its certificate.
@@ -65,8 +65,8 @@ struct LANTLSTests {
 
     @Test func simultaneousRegularAndPairingListenersAccountForSeparateBudgets() async throws {
         let fixture = try DeviceIdentityFixture()
-        let server = try fixture.store().loadOrCreate(namespace: "combined-server")
-        let client = try fixture.store().loadOrCreate(namespace: "combined-client")
+        let server = try fixture.identity(namespace: "combined-server")
+        let client = try fixture.identity(namespace: "combined-client")
         let binding = try LANListenerBinding(address: "127.0.0.1", port: nil, interface: "lo0")
         let regular = try await LANTLS.listen(binding: binding, identity: server, policy: .registeredPeers(TestCurrentTrust([client.deviceID])))
         let pairing = try await LANTLS.listen(binding: binding, identity: server, policy: .pairing)
@@ -105,7 +105,7 @@ struct LANTLSTests {
 
     @Test func preauthFloodIsBounded() async throws {
         let fixture = try DeviceIdentityFixture()
-        let server = try fixture.store().loadOrCreate(namespace: "server")
+        let server = try fixture.identity(namespace: "server")
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: server, policy: .pairing)
         var peers: [NWConnection] = []
         for _ in 0..<20 {
@@ -131,7 +131,7 @@ struct LANTLSTests {
 
     @Test func earlyDataIsDisabled() async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "identity")
+        let identity = try fixture.identity(namespace: "identity")
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: identity, policy: .pairing)
         let channel = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: identity, expectedPeer: identity.deviceID)
         let accepted = try #require(await listener.acceptNext())
@@ -140,7 +140,7 @@ struct LANTLSTests {
     }
     @Test func readyQueueIsBounded() async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "identity")
+        let identity = try fixture.identity(namespace: "identity")
         let trust = TestCurrentTrust([identity.deviceID])
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: identity, policy: .registeredPeers(trust))
         var clients: [TLSChannel] = []
@@ -178,7 +178,7 @@ struct LANTLSTests {
 
     @Test func closedConnectionCannotBeReused() async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "identity")
+        let identity = try fixture.identity(namespace: "identity")
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: identity, policy: .pairing)
         let client = try await LANTLS.connect(endpoint: listener.boundEndpoint, identity: identity, expectedPeer: identity.deviceID)
         let server = try #require(await listener.acceptNext())
@@ -195,7 +195,7 @@ struct LANTLSTests {
 
     @Test func startupCancellationAfterHandoffPreservesMutualTLS() async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "startup")
+        let identity = try fixture.identity(namespace: "startup")
         let startup = try listenerStartup(identity: identity)
         let listener = try await startup.run()
         // Deliver the exact startup-task cancellation event after real native ready/handoff.
@@ -216,7 +216,7 @@ struct LANTLSTests {
 
     @Test(arguments: [false, true]) func staleStartupNativeTerminalEventSettlesAccept(cancelled: Bool) async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "startup")
+        let identity = try fixture.identity(namespace: "startup")
         let startup = try listenerStartup(identity: identity)
         let listener = try await startup.run()
         // A previously enqueued invocation of the startup native callback must reach
@@ -241,7 +241,7 @@ struct LANTLSTests {
 
     @Test func nativeCancellationAfterHandoffSettlesAccept() async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "startup")
+        let identity = try fixture.identity(namespace: "startup")
         let startup = try listenerStartup(identity: identity)
         let listener = try await startup.run()
         // Exercise the real native cancelled event through the newly installed handler.
@@ -258,7 +258,7 @@ struct LANTLSTests {
 
     @Test func startupCancellationBeforeContinuationFailsOnce() async throws {
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "startup")
+        let identity = try fixture.identity(namespace: "startup")
         let startup = try listenerStartup(identity: identity)
         startup.queue.sync { startup.cancel() }
         await #expect(throws: CancellationError.self) { _ = try await startup.run() }
@@ -270,7 +270,7 @@ struct LANTLSTests {
         #expect(throws: (any Error).self) { try LANListenerBinding(address: "127.0.0.1", port: 0, interface: "lo0") }
         #expect(throws: (any Error).self) { try LANListenerBinding(address: "127.0.0.1", port: nil, interface: "missing-interface") }
         let fixture = try DeviceIdentityFixture()
-        let identity = try fixture.store().loadOrCreate(namespace: "identity")
+        let identity = try fixture.identity(namespace: "identity")
         let listener = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: nil, interface: "lo0"), identity: identity, policy: .pairing)
         await #expect(throws: (any Error).self) {
             _ = try await LANTLS.listen(binding: .init(address: "127.0.0.1", port: listener.boundEndpoint.port, interface: "lo0"), identity: identity, policy: .pairing)

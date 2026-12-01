@@ -14,15 +14,15 @@ struct DeviceIdentityTests {
 
     @Test func identitySurvivesReloadAndRenewal() throws {
         let fixture = try Fixture()
-        let original = try fixture.store().loadOrCreate(namespace: fixture.namespace)
-        let reloaded = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let original = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let reloaded = try fixture.store().loadEnrolled(namespace: fixture.namespace)
         let certificate = try Certificate(derEncoded: Array(original.certificateDER))
         let renewalDate = certificate.notValidAfter.addingTimeInterval(-29 * 86_400)
-        #expect(try fixture.store().renew(namespace: fixture.namespace, now: certificate.notValidBefore.addingTimeInterval(86_400)).certificateDER == original.certificateDER)
-        let renewed = try fixture.store().renew(namespace: fixture.namespace, now: renewalDate)
+        #expect(try fixture.store().renewEnrolled(namespace: fixture.namespace, now: certificate.notValidBefore.addingTimeInterval(86_400)).certificateDER == original.certificateDER)
+        let renewed = try fixture.store().renewEnrolled(namespace: fixture.namespace, now: renewalDate)
         #expect(reloaded.deviceID == original.deviceID && renewed.deviceID == original.deviceID)
         #expect(renewed.certificateDER != original.certificateDER)
-        let afterRestart = try fixture.store().renew(namespace: fixture.namespace, now: renewalDate)
+        let afterRestart = try fixture.store().renewEnrolled(namespace: fixture.namespace, now: renewalDate)
         #expect(afterRestart.certificateDER == renewed.certificateDER)
         var key: SecKey?
         #expect(SecIdentityCopyPrivateKey(afterRestart.identity, &key) == errSecSuccess)
@@ -39,8 +39,9 @@ struct DeviceIdentityTests {
             var description: CFString?
             var prompt = SecKeychainPromptSelector()
             try #require(SecACLCopyContents(acl, &applications, &description, &prompt) == errSecSuccess)
-            // nil means all applications. The fixture allows only the current test executable.
-            #expect((applications as? [SecTrustedApplication])?.count == 1)
+            // nil means all applications. The enrollment allows only the exact
+            // verified desktop and managed Host executables.
+            #expect((applications as? [SecTrustedApplication])?.count == 2)
         }
         // Real identity signs, and the persisted certificate verifies that signature.
         let bytes = Data("isolated certificate association".utf8)
@@ -61,9 +62,9 @@ struct DeviceIdentityTests {
             let reopened = try #require(keychain)
             let store = DeviceIdentityStore(
                 directory: URL(fileURLWithPath: path).appendingPathComponent("settings"),
-                keychain: SecurityDeviceKeychain(keychain: reopened, applicationPaths: [nil]),
+                keychain: reopened,
                 hasPairedRecords: { _ in true })
-            let identity = try store.loadOrCreate(namespace: #require(environment["MUXHAVEN_IDENTITY_TEST_NAMESPACE"]))
+            let identity = try store.loadEnrolled(namespace: #require(environment["MUXHAVEN_IDENTITY_TEST_NAMESPACE"]))
             #expect(identity.deviceID.fingerprint == environment["MUXHAVEN_IDENTITY_TEST_PIN"])
             #expect(Data(SHA256.hash(data: identity.certificateDER)).base64EncodedString() == environment["MUXHAVEN_IDENTITY_TEST_CERT"])
             var key: SecKey?
@@ -73,7 +74,7 @@ struct DeviceIdentityTests {
             return
         }
         let fixture = try Fixture()
-        let original = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let original = try fixture.store().enroll(fixture.enrollmentEvidence)
         let process = Process()
         process.executableURL = Bundle.main.executableURL
         // The current test helper receives the bundle executable path on its command line.
@@ -114,9 +115,150 @@ struct DeviceIdentityTests {
         #expect(receipt == [original.deviceID.fingerprint, Data(SHA256.hash(data: original.certificateDER)).base64EncodedString()])
     }
 
+    @Test func managedHostReopensEnrolledIdentityWithoutDesktopEvidence() throws {
+        let fixture = try Fixture()
+        let enrolled = try fixture.store().enroll(fixture.enrollmentEvidence)
+        try FileManager.default.removeItem(at: fixture.desktopBundle)
+        let before = (fixture.verifier.desktopCalls, fixture.verifier.hostCalls)
+        // The background Host knows only its settings directory, Keychain handle and
+        // namespace. It neither locates the desktop nor supplies enrollment evidence.
+        let store = DeviceIdentityStore(directory: fixture.settingsDirectory,
+                                        keychain: fixture.keychain,
+                                        hasPairedRecords: { _ in true })
+        let reopened = try store.loadEnrolled(namespace: fixture.namespace)
+        #expect(reopened.deviceID == enrolled.deviceID)
+        #expect(reopened.certificateDER == enrolled.certificateDER)
+        #expect(fixture.verifier.desktopCalls == before.0)
+        #expect(fixture.verifier.hostCalls == before.1)
+    }
+
+    @Test func signedProductionEnrollmentStaysClosed() throws {
+        let fixture = try Fixture(lane: .production)
+        let recording = RecordingKeychain(underlying: fixture.boundary)
+        #expect(throws: DeviceIdentityError.signedProductionACLUnverified) {
+            try fixture.store(boundary: recording).enroll(fixture.enrollmentEvidence)
+        }
+        // The verified desktop/Host evidence was checked, but no Keychain item or
+        // enrollment marker may be created while the effective signed ACL cannot
+        // be proven to pin the exact code hash after a same-path replacement.
+        #expect(fixture.verifier.desktopCalls == 1)
+        #expect(fixture.verifier.hostCalls == 1)
+        #expect(recording.creations == 0 && recording.lookups == 0)
+        #expect(!FileManager.default.fileExists(atPath: fixture.settingsDirectory.path))
+    }
+
+    @Test func enrollmentTrustsOnlyVerifiedPrincipals() throws {
+        let fixture = try Fixture()
+        let recording = RecordingKeychain(underlying: fixture.boundary)
+        let identity = try fixture.store(boundary: recording).enroll(fixture.enrollmentEvidence)
+        #expect(try fixture.store().loadEnrolled(namespace: fixture.namespace).deviceID == identity.deviceID)
+        #expect(recording.creations == 1)
+        #expect(recording.trustedApplications == [fixture.desktopExecutable.path,
+                                                  fixture.hostExecutable.path])
+        #expect(Set(recording.trustedApplications) == [fixture.desktopExecutable.path,
+                                                       fixture.hostExecutable.path])
+    }
+
+    @Test func repeatedEnrollmentKeepsOneKey() throws {
+        let fixture = try Fixture()
+        let first = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let recording = RecordingKeychain(underlying: fixture.boundary)
+        let second = try fixture.store(boundary: recording).enroll(fixture.enrollmentEvidence)
+        #expect(second.deviceID == first.deviceID)
+        #expect(second.certificateDER == first.certificateDER)
+        #expect(recording.creations == 0)
+        #expect(try fixture.store().loadEnrolled(namespace: fixture.namespace).deviceID == first.deviceID)
+    }
+
+    @Test func buildChangeFailsClosedWithoutMovingKey() throws {
+        let fixture = try Fixture()
+        let first = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let next = try fixture.additionalHostBuild()
+        let evidence = DeviceIdentityEnrollmentEvidence(namespace: fixture.namespace,
+                                                        desktopBundle: fixture.desktopBundle,
+                                                        desktopTrust: fixture.desktopTrust,
+                                                        hostBundle: next.bundle,
+                                                        hostTrust: next.trust)
+        let recording = RecordingKeychain(underlying: fixture.boundary)
+        // Changing the active managed build cannot rewrite the existing key's
+        // effective ACL through this unattended path. Keep the one key and fail
+        // visibly instead of claiming the new principals were allowed.
+        #expect(throws: DeviceIdentityError.enrollmentMismatch) {
+            try fixture.store(boundary: recording).enroll(evidence)
+        }
+        #expect(recording.creations == 0)
+        #expect(try fixture.store().loadEnrolled(namespace: fixture.namespace).deviceID == first.deviceID)
+    }
+
+    @Test func reopenNeverCreatesOrReplacesMissingIdentity() throws {
+        let fixture = try Fixture()
+        let missing = MissingKeychain()
+        #expect(throws: DeviceIdentityError.notEnrolled) {
+            try fixture.store(boundary: missing).loadEnrolled(namespace: fixture.namespace)
+        }
+        #expect(missing.lookups == 0 && missing.creations == 0)
+
+        let original = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let missingAfterEnrollment = MissingKeychain()
+        #expect(throws: DeviceIdentityError.enrolledKeyMissing) {
+            try fixture.store(boundary: missingAfterEnrollment).loadEnrolled(namespace: fixture.namespace)
+        }
+        #expect(missingAfterEnrollment.creations == 0)
+
+        let locked = LockedKeychain(underlying: fixture.boundary)
+        #expect(throws: DeviceIdentityError.security(errSecInteractionNotAllowed)) {
+            try fixture.store(boundary: locked).loadEnrolled(namespace: fixture.namespace)
+        }
+        #expect(locked.creations == 0)
+        #expect(try fixture.store().loadEnrolled(namespace: fixture.namespace).deviceID == original.deviceID)
+    }
+
+    @Test func rejectsInconsistentEnrollmentEvidence() throws {
+        let development = try Fixture()
+        var malformed = development.enrollmentEvidence
+        malformed = DeviceIdentityEnrollmentEvidence(
+            namespace: malformed.namespace,
+            desktopBundle: malformed.desktopBundle,
+            desktopTrust: malformed.desktopTrust,
+            hostBundle: malformed.hostBundle,
+            hostTrust: HostSupportBundleTrust(
+                main: malformed.hostTrust.main,
+                hostExecutable: malformed.hostTrust.hostExecutable,
+                hookExecutable: malformed.hostTrust.hookExecutable,
+                hostExecutableIdentity: HostExecutableCodeIdentity(
+                    architecture: .arm64, codeDirectoryHash: String(repeating: "d", count: 39))))
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
+            try development.store().enroll(malformed)
+        }
+
+        let production = try Fixture(lane: .production)
+        let evidence = production.enrollmentEvidence
+        let wrongTeam = DeviceIdentityEnrollmentEvidence(
+            namespace: evidence.namespace,
+            desktopBundle: evidence.desktopBundle,
+            desktopTrust: evidence.desktopTrust,
+            hostBundle: evidence.hostBundle,
+            hostTrust: HostSupportBundleTrust(
+                main: evidence.hostTrust.main,
+                hostExecutable: HostCodeSignatureTrust(
+                    kind: evidence.hostTrust.hostExecutable.kind,
+                    identifier: evidence.hostTrust.hostExecutable.identifier,
+                    teamIdentifier: "ZZZZZ99999"),
+                hookExecutable: evidence.hostTrust.hookExecutable,
+                hostExecutableIdentity: evidence.hostTrust.hostExecutableIdentity))
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
+            try production.store().enroll(wrongTeam)
+        }
+
+        development.verifier.host.removeAll()
+        #expect(throws: DeviceIdentityError.invalidEnrollmentEvidence) {
+            try development.store().enroll(development.enrollmentEvidence)
+        }
+    }
+
     @Test func hashesCanonicalSPKINotCertificate() throws {
         let fixture = try Fixture()
-        let original = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let original = try fixture.store().enroll(fixture.enrollmentEvidence)
         let certificate = try Certificate(derEncoded: Array(original.certificateDER))
         var spki = DER.Serializer()
         try spki.serialize(certificate.publicKey)
@@ -128,18 +270,18 @@ struct DeviceIdentityTests {
 
     @Test func doesNotReplaceIdentityOnKeychainError() throws {
         let fixture = try Fixture()
-        let original = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let original = try fixture.store().enroll(fixture.enrollmentEvidence)
         let locked = LockedKeychain(underlying: fixture.boundary)
         #expect(throws: DeviceIdentityError.security(errSecInteractionNotAllowed)) {
-            try fixture.store(boundary: locked).loadOrCreate(namespace: fixture.namespace)
+            try fixture.store(boundary: locked).loadEnrolled(namespace: fixture.namespace)
         }
         #expect(locked.creations == 0)
-        #expect(try fixture.store().loadOrCreate(namespace: fixture.namespace).deviceID == original.deviceID)
+        #expect(try fixture.store().loadEnrolled(namespace: fixture.namespace).deviceID == original.deviceID)
     }
 
     @Test func rejectsInvalidCertificateUsage() throws {
         let fixture = try Fixture()
-        let identity = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let identity = try fixture.store().enroll(fixture.enrollmentEvidence)
         var key: SecKey?
         try #require(SecIdentityCopyPrivateKey(identity.identity, &key) == errSecSuccess)
         let signer = try Certificate.PrivateKey(#require(key))
@@ -187,7 +329,7 @@ struct DeviceIdentityTests {
 
     @Test func rejectsMismatchedSignatureAlgorithmFields() throws {
         let fixture = try Fixture()
-        let identity = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let identity = try fixture.store().enroll(fixture.enrollmentEvidence)
         var key: SecKey?
         try #require(SecIdentityCopyPrivateKey(identity.identity, &key) == errSecSuccess)
         let privateKey = try #require(key)
@@ -215,7 +357,7 @@ struct DeviceIdentityTests {
 
     @Test func issuanceNeverStartsInFuture() throws {
         let fixture = try Fixture()
-        let identity = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        let identity = try fixture.store().enroll(fixture.enrollmentEvidence)
         var key: SecKey?
         try #require(SecIdentityCopyPrivateKey(identity.identity, &key) == errSecSuccess)
         let now = Date(timeIntervalSince1970: 1_700_000_000.75)
@@ -228,14 +370,14 @@ struct DeviceIdentityTests {
 
     @Test func enrollmentAndPairedRecordsPreventReplacement() throws {
         let fixture = try Fixture()
-        _ = try fixture.store().loadOrCreate(namespace: fixture.namespace)
+        _ = try fixture.store().enroll(fixture.enrollmentEvidence)
         let missing = MissingKeychain()
         #expect(throws: DeviceIdentityError.enrolledKeyMissing) {
-            try fixture.store(boundary: missing).loadOrCreate(namespace: fixture.namespace)
+            try fixture.store(boundary: missing).loadEnrolled(namespace: fixture.namespace)
         }
         let fresh = try Fixture()
         #expect(throws: DeviceIdentityError.enrolledKeyMissing) {
-            try fresh.store(boundary: missing, paired: true).loadOrCreate(namespace: fresh.namespace)
+            try fresh.store(boundary: missing, paired: true).enroll(fresh.enrollmentEvidence)
         }
         #expect(missing.creations == 0)
     }
@@ -245,16 +387,42 @@ struct DeviceIdentityTests {
         var creations = 0
         init(underlying: any DeviceKeychain) { self.underlying = underlying }
         func key(tag: Data) throws -> SecKey? { throw DeviceIdentityError.security(errSecInteractionNotAllowed) }
-        func createKey(tag: Data) throws -> SecKey { creations += 1; return try underlying.createKey(tag: tag) }
+        func createKey(tag: Data, trustedApplications: [String]) throws -> SecKey {
+            creations += 1
+            return try underlying.createKey(tag: tag, trustedApplications: trustedApplications)
+        }
         func certificate(label: String, matching der: Data) throws -> SecCertificate? { try underlying.certificate(label: label, matching: der) }
         func storeCertificate(_ certificate: SecCertificate, label: String) throws { try underlying.storeCertificate(certificate, label: label) }
     }
     private final class MissingKeychain: DeviceKeychain {
+        var lookups = 0
         var creations = 0
-        func key(tag: Data) throws -> SecKey? { nil }
-        func createKey(tag: Data) throws -> SecKey { creations += 1; throw DeviceIdentityError.security(errSecInternalError) }
+        func key(tag: Data) throws -> SecKey? { lookups += 1; return nil }
+        func createKey(tag: Data, trustedApplications: [String]) throws -> SecKey {
+            creations += 1
+            throw DeviceIdentityError.security(errSecInternalError)
+        }
         func certificate(label: String, matching der: Data) throws -> SecCertificate? { nil }
         func storeCertificate(_ certificate: SecCertificate, label: String) throws { throw DeviceIdentityError.security(errSecInternalError) }
+    }
+    private final class RecordingKeychain: DeviceKeychain {
+        let underlying: any DeviceKeychain
+        var lookups = 0
+        var creations = 0
+        var trustedApplications: [String] = []
+        init(underlying: any DeviceKeychain) { self.underlying = underlying }
+        func key(tag: Data) throws -> SecKey? { lookups += 1; return try underlying.key(tag: tag) }
+        func createKey(tag: Data, trustedApplications: [String]) throws -> SecKey {
+            creations += 1
+            self.trustedApplications = trustedApplications
+            return try underlying.createKey(tag: tag, trustedApplications: trustedApplications)
+        }
+        func certificate(label: String, matching der: Data) throws -> SecCertificate? {
+            try underlying.certificate(label: label, matching: der)
+        }
+        func storeCertificate(_ certificate: SecCertificate, label: String) throws {
+            try underlying.storeCertificate(certificate, label: label)
+        }
     }
 }
 #endif

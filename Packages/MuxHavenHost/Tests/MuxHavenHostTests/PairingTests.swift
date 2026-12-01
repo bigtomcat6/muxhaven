@@ -284,7 +284,7 @@ struct PairingTests {
 
     @Test func concurrentAttemptCannotSubstitutePendingKey() async throws {
         let fixture = try PairingFixture()
-        let other = try fixture.keys.store().loadOrCreate(namespace: "pair-other")
+        let other = try fixture.keys.identity(namespace: "pair-other")
         let invitation = try await fixture.server.begin(endpoint: fixture.serviceEndpoint)
         let first = try await LANTLS.connect(endpoint: invitation.pairingEndpoint, identity: fixture.clientIdentity, expectedPeer: invitation.deviceID)
         try await PairingWire.write(.request(secret: invitation.secret, label: "First"), to: first)
@@ -413,8 +413,8 @@ final class PairingFixture {
     let client: PairingCoordinator
     init() throws {
         keys = try DeviceIdentityFixture()
-        serverIdentity = try keys.store().loadOrCreate(namespace: "pair-server")
-        clientIdentity = try keys.store().loadOrCreate(namespace: "pair-client")
+        serverIdentity = try keys.identity(namespace: "pair-server")
+        clientIdentity = try keys.identity(namespace: "pair-client")
         serverStore = try RemoteAccessStore(directory: keys.root.appendingPathComponent("trust-server"))
         clientStore = try RemoteAccessStore(directory: keys.root.appendingPathComponent("trust-client"))
         binding = try LANListenerBinding(address: "127.0.0.1", port: nil, interface: "lo0")
