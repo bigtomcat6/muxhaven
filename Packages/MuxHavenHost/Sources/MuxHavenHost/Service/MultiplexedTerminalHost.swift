@@ -73,6 +73,22 @@ public actor MultiplexedTerminalHost: TerminalHost {
         let cause: any Error
     }
 
+    /// A hot-path route proven by the directory's current attempt, not a
+    /// timed guess. It is only consumed by `sendInput` and is revalidated before
+    /// every dispatch.
+    struct DirectLiveRoute {
+        let recordID: SessionRecordID
+        let key: HostBuildKey
+        let hostID: UUID
+        let generation: UUID
+        let revision: UInt64
+    }
+
+    struct SendTarget {
+        let key: HostBuildKey
+        let hostID: UUID
+    }
+
     struct RowOwner {
         let key: HostBuildKey
         let session: TerminalSession
@@ -158,6 +174,10 @@ public actor MultiplexedTerminalHost: TerminalHost {
     /// is unavailable and feeds read-only retired history.
     var lastKnown: [HostBuildKey: [TerminalSession]] = [:]
     var problems: [HostBuildKey: String] = [:]
+    /// Last authoritative live attempt per terminal. It only short-circuits the
+    /// all-owner catalogue merge on the input hot path; the directory route,
+    /// owner phase, peer identity and executing generation are still verified.
+    var directLiveRoutes: [TerminalSessionID: DirectLiveRoute] = [:]
     var attachmentRoutes: [UUID: MultiplexedAttachmentRoute] = [:]
     var conversationAttachmentRoutes: [UUID: MultiplexedConversationAttachmentRoute] = [:]
     var subscriptions: [HostBuildKey: Task<Void, Never>] = [:]
@@ -1004,7 +1024,24 @@ public actor MultiplexedTerminalHost: TerminalHost {
     }
 
     public func sendInput(_ bytes: [UInt8], to id: TerminalSessionID) async throws {
-        try await routedPeer(for: id, access: .currentLive).sendInput(bytes, to: id)
+        let target = try await sendTarget(for: id)
+        // Recheck actor-local authority after the resolver or peer awaits. The
+        // owner RPC still validates terminal ownership; these checks prevent a
+        // known-stale dispatch without claiming an atomic route lock.
+        guard !stopped else { throw TerminalHostError.notRunning }
+        guard !Task.isCancelled else { throw CancellationError() }
+        if latestMerge?.merged.conflicting.contains(id) == true {
+            directLiveRoutes.removeValue(forKey: id)
+            throw TerminalHostError.launchFailed(HostLifecycleIssue.wrongOwner.rawValue)
+        }
+        guard let current = connected[target.key],
+              current.record.hostID == target.hostID,
+              current.info.hostID == target.hostID,
+              current.info.buildIdentity?.hostBuild?.key == target.key else {
+            directLiveRoutes.removeValue(forKey: id)
+            throw TerminalHostError.launchFailed(HostLifecycleIssue.unavailable.rawValue)
+        }
+        try await current.peer.sendInput(bytes, to: id)
     }
 
     public func resize(_ id: TerminalSessionID, columns: Int, rows: Int) async throws {
@@ -1445,6 +1482,7 @@ public actor MultiplexedTerminalHost: TerminalHost {
             route.continuation.finish()
         }
         attachmentRoutes.removeAll()
+        directLiveRoutes.removeAll()
         let conversations = conversationAttachmentRoutes
         conversationAttachmentRoutes.removeAll()
         for route in conversations.values {
@@ -1474,6 +1512,100 @@ public actor MultiplexedTerminalHost: TerminalHost {
         return merged.owners[terminal]
     }
 
+    /// The input-only fast path. Returning from the direct branch still performs
+    /// the caller's final pre-dispatch checks; nil asks for the existing full
+    /// resolver and never precedes an input send on an unproven route.
+    private func sendTarget(for terminal: TerminalSessionID) async throws -> SendTarget {
+        if let direct = try await directSendTarget(for: terminal) {
+            return direct
+        }
+        directLiveRoutes.removeValue(forKey: terminal)
+        let owner = try await routedOwner(for: terminal, access: .currentLive,
+                                          cacheLiveRoute: true)
+        guard !stopped else { throw TerminalHostError.notRunning }
+        guard let entry = connected[owner.key] else {
+            throw TerminalHostError.launchFailed(HostLifecycleIssue.unavailable.rawValue)
+        }
+        return SendTarget(key: owner.key, hostID: entry.record.hostID)
+    }
+
+    private func directSendTarget(for terminal: TerminalSessionID) async throws -> SendTarget? {
+        guard let cached = directLiveRoutes[terminal] else { return nil }
+        // A collision already observed by a merge stays refused. The direct
+        // route is a hot-path shortcut, never identity authority over a
+        // conflicting terminal UUID.
+        if latestMerge?.merged.conflicting.contains(terminal) == true {
+            directLiveRoutes.removeValue(forKey: terminal)
+            return nil
+        }
+        guard let entry = connected[cached.key],
+              entry.record.key == cached.key,
+              entry.record.hostID == cached.hostID,
+              entry.info.hostID == cached.hostID,
+              entry.info.buildIdentity?.hostBuild?.key == cached.key else {
+            directLiveRoutes.removeValue(forKey: terminal)
+            return nil
+        }
+
+        // Only the owning peer is consulted, and only for local availability
+        // and its current executing identity. This keeps the generation fence
+        // without reading any owner's catalogue.
+        guard await entry.peer.availabilityProblem() == nil,
+              let live = await entry.peer.runtimeInfo(),
+              live.hostID == cached.hostID,
+              live.buildIdentity?.hostBuild?.key == cached.key,
+              let generation = live.generation,
+              generation == cached.generation else {
+            directLiveRoutes.removeValue(forKey: terminal)
+            return nil
+        }
+
+        // The peer awaits above are a real invalidation window. Re-read the
+        // authoritative owner phase and per-record route afterwards, then make
+        // sure the same admitted connection is still installed.
+        guard try await directRouteIsCurrent(cached, terminal: terminal) else {
+            directLiveRoutes.removeValue(forKey: terminal)
+            return nil
+        }
+        guard let current = connected[cached.key],
+              current.record.key == cached.key,
+              current.record.hostID == cached.hostID,
+              current.info.hostID == cached.hostID,
+              current.info.buildIdentity?.hostBuild?.key == cached.key else {
+            directLiveRoutes.removeValue(forKey: terminal)
+            return nil
+        }
+        guard !stopped else { throw TerminalHostError.notRunning }
+        guard !Task.isCancelled else { throw CancellationError() }
+        return SendTarget(key: cached.key, hostID: cached.hostID)
+    }
+
+    /// Re-read the directory's owner phase and route after the owner peer
+    /// awaits. `snapshot()` and `route(_:)` are separate existing reads; the
+    /// directory has no combined primitive. The owner RPC remains the final
+    /// terminal-ownership authority, so this narrows the race without claiming
+    /// an atomic route lock.
+    private func directRouteIsCurrent(_ cached: DirectLiveRoute,
+                                      terminal: TerminalSessionID) async throws -> Bool {
+        let snapshot: HostDirectorySnapshot
+        do { snapshot = try await directory.snapshot() }
+        catch { return false }
+        guard !stopped else { throw TerminalHostError.notRunning }
+        guard let record = snapshot.runtimes.first(where: { $0.key == cached.key }),
+              record.hostID == cached.hostID,
+              record.phase != .retired else { return false }
+
+        let route: HostRecordRoute?
+        do { route = try await directory.route(cached.recordID) }
+        catch { return false }
+        guard !stopped else { throw TerminalHostError.notRunning }
+        guard let route else { return false }
+        return route.revision == cached.revision
+            && route.current.terminalID == terminal
+            && route.current.host.hostID == cached.hostID
+            && route.current.host.generation == cached.generation
+    }
+
     /// Resolves one terminal to its owning Host and revalidates the directory
     /// route. A current-attempt operation fails closed when another build now
     /// owns the record; `historicalRead` additionally permits a read-only
@@ -1498,7 +1630,8 @@ public actor MultiplexedTerminalHost: TerminalHost {
     }
 
     func routedOwner(for terminal: TerminalSessionID,
-                     access: RouteAccess, expectedHost: HostReference? = nil) async throws
+                     access: RouteAccess, expectedHost: HostReference? = nil,
+                     cacheLiveRoute: Bool = false) async throws
         -> (peer: any HostLifecyclePeer, key: HostBuildKey) {
         guard !stopped else { throw TerminalHostError.notRunning }
         let snapshot: HostDirectorySnapshot
@@ -1572,6 +1705,12 @@ public actor MultiplexedTerminalHost: TerminalHost {
                         throw TerminalHostError.launchFailed(HostLifecycleIssue.wrongOwner.rawValue)
                     }
                     guard !stopped else { throw TerminalHostError.notRunning }
+                }
+                if cacheLiveRoute {
+                    directLiveRoutes[terminal] = DirectLiveRoute(
+                        recordID: recordID, key: row.key, hostID: record.hostID,
+                        generation: route.current.host.generation,
+                        revision: route.revision)
                 }
             }
             return (peer: entry.peer, key: row.key)

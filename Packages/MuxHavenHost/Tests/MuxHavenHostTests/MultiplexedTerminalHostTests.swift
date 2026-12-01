@@ -271,6 +271,14 @@ private func replaceSomeCataloguePayload(at database: URL, with data: Data) thro
 /// Deterministic external gate. Waiters ignore task cancellation until the test
 /// releases them, so a late connect or attach result is observable instead of
 /// being hidden by cooperative cancellation.
+private final class Latch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var set = false
+
+    func mark() { lock.withLock { set = true } }
+    var isSet: Bool { lock.withLock { set } }
+}
+
 private final class AsyncGate: @unchecked Sendable {
     private let lock = NSLock()
     private var opened = false
@@ -337,10 +345,12 @@ private actor FakePeer: HostLifecyclePeer {
     private var attachStarted = false
     private var attachContinuation: AsyncStream<PresentationUpdate>.Continuation?
     private var appearanceGate: AsyncGate?
+    private var runtimeInfoGate: AsyncGate?
     private var appearanceCalls = 0
     private var disconnected = false
     private var disconnectCalls = 0
     private var createCalls = 0
+    private var inputFailure: TerminalHostError?
     private(set) var detaches: [UUID] = []
     private(set) var inputs: [TerminalSessionID] = []
     private(set) var resizes = 0
@@ -421,6 +431,9 @@ private actor FakePeer: HostLifecyclePeer {
 
     func setRows(_ value: [TerminalSession]) { rows = value }
     func setProblem(_ value: String?) { problem = value }
+    /// A one-shot failure after the owner records the attempt models an
+    /// ambiguous send: the caller cannot know whether the PTY received it.
+    func failNextInput(_ failure: TerminalHostError) { inputFailure = failure }
     /// A deterministic gate per successive `sessions()` call. Calls after the
     /// sequence are not gated; a nil entry advances without waiting.
     func setSessionGateSequence(_ gates: [AsyncGate?]) {
@@ -430,6 +443,7 @@ private actor FakePeer: HostLifecyclePeer {
     func setSessionGate(_ gate: AsyncGate) { setSessionGateSequence([gate]) }
     func setAttachGate(_ gate: AsyncGate) { attachGate = gate }
     func setAppearanceGate(_ gate: AsyncGate) { appearanceGate = gate }
+    func setRuntimeInfoGate(_ gate: AsyncGate) { runtimeInfoGate = gate }
     func setGeneration(_ generation: UUID) {
         info = HostRuntimeInfo(
             buildIdentity: info.buildIdentity, hostID: info.hostID, generation: generation,
@@ -451,7 +465,10 @@ private actor FakePeer: HostLifecyclePeer {
     func appearanceCallCount() -> Int { appearanceCalls }
     func createCallCount() -> Int { createCalls }
 
-    func runtimeInfo() async -> HostRuntimeInfo? { info }
+    func runtimeInfo() async -> HostRuntimeInfo? {
+        if let gate = runtimeInfoGate { await gate.wait() }
+        return info
+    }
     func availabilityProblem() async -> String? { problem }
     func sessions() async -> [TerminalSession] {
         // The catalogue visible to this call is captured before the gate; a
@@ -510,6 +527,10 @@ private actor FakePeer: HostLifecyclePeer {
     func setFocus(_ attachmentID: UUID, focused: Bool) async {}
     func sendInput(_ bytes: [UInt8], to id: TerminalSessionID) async throws {
         inputs.append(id)
+        if let failure = inputFailure {
+            inputFailure = nil
+            throw failure
+        }
     }
     func resize(_ id: TerminalSessionID, columns: Int, rows: Int) async throws { resizes += 1 }
     func terminate(_ id: TerminalSessionID) async throws { terminations.append(id) }
@@ -1318,6 +1339,347 @@ struct MultiplexedTerminalHostTests {
             throw error
         }
         await fixture.shutdown()
+    }
+
+    // MARK: - Direct live routing
+
+    /// After one successful resolution, further input for the same live attempt
+    /// must use the authoritative per-record route instead of re-reading every
+    /// owner's catalogue. A slow unrelated Host cannot hold the keystroke.
+    @Test func knownLiveDirectRouteDoesNotReadUnrelatedOwnerCatalogue() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let terminalID = TerminalSessionID()
+        let (record, peer) = try await hosts.addPeer("a", generation: generation)
+        let (_, unrelated) = try await hosts.addPeer("b")
+        try await hosts.activate(record)
+        _ = try await hosts.startedRoute(record, generation: generation,
+                                         recordID: recordID, terminalID: terminalID)
+        await peer.setRows([TerminalSession(
+            id: terminalID, title: "direct", workingDirectory: "/tmp",
+            harness: .shell, process: .running, recordID: recordID)])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: terminalID)
+        #expect(await peer.inputs == [terminalID])
+        let ownerReads = await peer.sessionCallCount()
+        let unrelatedReads = await unrelated.sessionCallCount()
+
+        let gate = AsyncGate()
+        await unrelated.setSessionGate(gate)
+        let finished = Latch()
+        let send = Task {
+            defer { finished.mark() }
+            try await facade.sendInput([2], to: terminalID)
+        }
+        let observed = await waitUntil {
+            if finished.isSet { return true }
+            return gate.isWaiting()
+        }
+        #expect(observed)
+        // Red until the hot path stops merging unrelated owners: the unrelated
+        // Host's held catalogue read is reached before input is sent.
+        #expect(finished.isSet)
+        let waitedOnUnrelated = gate.isWaiting()
+        #expect(waitedOnUnrelated == false)
+        gate.open()
+        try await send.value
+        #expect(await peer.inputs == [terminalID, terminalID])
+        #expect(await peer.sessionCallCount() == ownerReads)
+        #expect(await unrelated.sessionCallCount() == unrelatedReads)
+        await facade.disconnect()
+    }
+
+    /// A warm direct route still revalidates the directory's current attempt.
+    /// Input for a superseded attempt must fail without reaching either owner.
+    @Test func warmDirectRouteRejectsMovedOwner() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let original = TerminalSessionID()
+        let (source, sourcePeer) = try await hosts.addPeer("a", generation: generation)
+        let (target, targetPeer) = try await hosts.addPeer("b")
+        try await hosts.activate(source)
+        let sourceRoute = try await hosts.startedRoute(
+            source, generation: generation, recordID: recordID, terminalID: original)
+        await sourcePeer.setRows([TerminalSession(
+            id: original, title: "source", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        await targetPeer.setRows([])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: original)
+        #expect(await sourcePeer.inputs == [original])
+
+        let targetTerminal = TerminalSessionID()
+        let moved = try await hosts.transfer(sourceRoute, target: target,
+                                             targetTerminalID: targetTerminal)
+        await targetPeer.setGeneration(moved.current.host.generation)
+        await targetPeer.setRows([TerminalSession(
+            id: targetTerminal, title: "target", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+
+        await #expect(throws: TerminalHostError.self) {
+            try await facade.sendInput([2], to: original)
+        }
+        #expect(await sourcePeer.inputs == [original])
+        #expect(await targetPeer.inputs.isEmpty)
+        await facade.disconnect()
+    }
+
+    /// The direct route re-reads the directory after its owner peer awaits. A
+    /// move committed during that window must invalidate before dispatch.
+    @Test func directRouteMovedDuringPeerCheckCannotDispatch() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let original = TerminalSessionID()
+        let (source, sourcePeer) = try await hosts.addPeer("a", generation: generation)
+        let (target, targetPeer) = try await hosts.addPeer("b")
+        try await hosts.activate(source)
+        let sourceRoute = try await hosts.startedRoute(
+            source, generation: generation, recordID: recordID, terminalID: original)
+        await sourcePeer.setRows([TerminalSession(
+            id: original, title: "source", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        await targetPeer.setRows([])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: original)
+        #expect(await sourcePeer.inputs == [original])
+
+        let gate = AsyncGate()
+        await sourcePeer.setRuntimeInfoGate(gate)
+        let send = Task { try await facade.sendInput([2], to: original) }
+        #expect(await waitUntil { gate.isWaiting() })
+
+        let targetTerminal = TerminalSessionID()
+        let moved = try await hosts.transfer(sourceRoute, target: target,
+                                             targetTerminalID: targetTerminal)
+        await targetPeer.setGeneration(moved.current.host.generation)
+        await targetPeer.setRows([TerminalSession(
+            id: targetTerminal, title: "target", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        gate.open()
+
+        switch await send.result {
+        case .success:
+            Issue.record("Input dispatched after its record moved during the owner peer await")
+        case .failure:
+            break
+        }
+        #expect(await sourcePeer.inputs == [original])
+        #expect(await targetPeer.inputs.isEmpty)
+        await facade.disconnect()
+    }
+
+    /// The same post-await recheck covers owner retirement even when the record
+    /// route itself has not changed.
+    @Test func directRouteRetiredDuringPeerCheckCannotDispatch() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let terminalID = TerminalSessionID()
+        let (source, sourcePeer) = try await hosts.addPeer("a", generation: generation)
+        let (replacement, _) = try await hosts.addPeer("b")
+        try await hosts.activate(source)
+        let started = try await hosts.fixture.startedRoute(
+            store: hosts.directory, runtime: source, recordID: recordID,
+            terminalID: terminalID, generation: generation)
+        await sourcePeer.setRows([TerminalSession(
+            id: terminalID, title: "retiring", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: terminalID)
+        #expect(await sourcePeer.inputs == [terminalID])
+
+        let gate = AsyncGate()
+        await sourcePeer.setRuntimeInfoGate(gate)
+        let send = Task { try await facade.sendInput([2], to: terminalID) }
+        #expect(await waitUntil { gate.isWaiting() })
+
+        try await hosts.directory.recordAllocationOutcome(
+            id: started.allocation.id, outcome: .ended)
+        try await hosts.activate(replacement)
+        try await hosts.retire(source, generation: generation)
+        gate.open()
+
+        switch await send.result {
+        case .success:
+            Issue.record("Input dispatched after its owner retired during the peer await")
+        case .failure:
+            break
+        }
+        #expect(await sourcePeer.inputs == [terminalID])
+        await facade.disconnect()
+    }
+
+    /// The hot path never resolves a duplicate terminal identity by itself. An
+    /// observed collision still refuses every operation after a warm route.
+    @Test func warmDirectRouteKeepsDuplicateIdentityRefused() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let shared = TerminalSessionID()
+        let recordA = SessionRecordID(), recordB = SessionRecordID()
+        let (record, peer) = try await hosts.addPeer("a", generation: generation)
+        let (_, conflicting) = try await hosts.addPeer("b")
+        try await hosts.activate(record)
+        _ = try await hosts.startedRoute(record, generation: generation,
+                                         recordID: recordA, terminalID: shared)
+        await peer.setRows([TerminalSession(
+            id: shared, title: "owner A", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordA)])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: shared)
+        #expect(await peer.inputs == [shared])
+
+        await conflicting.setRows([TerminalSession(
+            id: shared, title: "owner B", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordB)])
+        let catalogue = await facade.sessions()
+        #expect(!catalogue.contains { $0.id == shared })
+        await #expect(throws: TerminalHostError.self) {
+            try await facade.sendInput([2], to: shared)
+        }
+        #expect(await peer.inputs == [shared])
+        #expect(await conflicting.inputs.isEmpty)
+        await facade.disconnect()
+    }
+
+    /// A warm direct route preserves the executing-generation fence. A Host that
+    /// restarted without updating the route is refused before any input.
+    @Test func warmDirectRouteRevalidatesExecutingGeneration() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let terminalID = TerminalSessionID()
+        let (record, peer) = try await hosts.addPeer("a", generation: generation)
+        try await hosts.activate(record)
+        _ = try await hosts.startedRoute(record, generation: generation,
+                                         recordID: recordID, terminalID: terminalID)
+        await peer.setRows([TerminalSession(
+            id: terminalID, title: "fenced", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: terminalID)
+        #expect(await peer.inputs == [terminalID])
+
+        await peer.setGeneration(UUID())
+        await #expect(throws: TerminalHostError.self) {
+            try await facade.sendInput([2], to: terminalID)
+        }
+        #expect(await peer.inputs == [terminalID])
+        await facade.disconnect()
+    }
+
+    /// A warm route must not outlive its runtime's retirement. Even though the
+    /// record route is unchanged, a retired owner is still catalogue-only.
+    @Test func warmDirectRouteStopsAfterOwnerRetires() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let terminalID = TerminalSessionID()
+        let (record, peer) = try await hosts.addPeer("a", generation: generation)
+        try await hosts.activate(record)
+        let started = try await hosts.fixture.startedRoute(
+            store: hosts.directory, runtime: record, recordID: recordID,
+            terminalID: terminalID, generation: generation)
+        await peer.setRows([TerminalSession(
+            id: terminalID, title: "archived", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: terminalID)
+        #expect(await peer.inputs == [terminalID])
+
+        // The owner reports the process ended, releasing its counted slot, then
+        // the build is retired through the production directory transitions.
+        try await hosts.directory.recordAllocationOutcome(
+            id: started.allocation.id, outcome: .ended)
+        let (replacement, _) = try await hosts.addPeer("b")
+        try await hosts.activate(replacement)
+        try await hosts.retire(record, generation: generation)
+        await peer.setRows([TerminalSession(
+            id: terminalID, title: "archived", workingDirectory: "/tmp", harness: .shell,
+            process: .exited(code: 0), recordID: recordID)])
+
+        await #expect(throws: TerminalHostError.self) {
+            try await facade.sendInput([2], to: terminalID)
+        }
+        #expect(await peer.inputs == [terminalID])
+        await facade.disconnect()
+    }
+
+    /// An ambiguous send result is returned to the caller exactly once. The
+    /// facade never falls back to a second resolution or retry.
+    @Test func ambiguousInputFailureIsNotRetried() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let terminalID = TerminalSessionID()
+        let (record, peer) = try await hosts.addPeer("a", generation: generation)
+        let (_, unrelated) = try await hosts.addPeer("b")
+        try await hosts.activate(record)
+        _ = try await hosts.startedRoute(record, generation: generation,
+                                         recordID: recordID, terminalID: terminalID)
+        await peer.setRows([TerminalSession(
+            id: terminalID, title: "ambiguous", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        let facade = hosts.facade()
+        try await facade.sendInput([1], to: terminalID)
+        let ownerReads = await peer.sessionCallCount()
+        let unrelatedReads = await unrelated.sessionCallCount()
+
+        await peer.failNextInput(.notRunning)
+        await #expect(throws: TerminalHostError.notRunning) {
+            try await facade.sendInput([2], to: terminalID)
+        }
+        // One attempt at the owner; no resolver merge or second send.
+        #expect(await peer.inputs == [terminalID, terminalID])
+        #expect(await peer.sessionCallCount() == ownerReads)
+        #expect(await unrelated.sessionCallCount() == unrelatedReads)
+        await facade.disconnect()
+    }
+
+    /// A cancellation that arrives while the cold/fallback catalogue read is
+    /// held is observed after the resolver returns and before the input dispatch.
+    @Test func fallbackCancellationStopsBeforeInput() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let recordID = SessionRecordID()
+        let terminalID = TerminalSessionID()
+        let (record, peer) = try await hosts.addPeer("a", generation: generation)
+        try await hosts.activate(record)
+        _ = try await hosts.startedRoute(record, generation: generation,
+                                         recordID: recordID, terminalID: terminalID)
+        await peer.setRows([TerminalSession(
+            id: terminalID, title: "fallback", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: recordID)])
+        let facade = hosts.facade()
+        // Establish the owner connection without warming the input route cache.
+        _ = await facade.sessions()
+        let gate = AsyncGate()
+        await peer.setSessionGate(gate)
+
+        let send = Task { try await facade.sendInput([1], to: terminalID) }
+        #expect(await waitUntil { gate.isWaiting() })
+        send.cancel()
+        gate.open()
+
+        switch await send.result {
+        case .success:
+            Issue.record("A cancelled fallback send dispatched input")
+        case .failure(let error):
+            #expect(error is CancellationError)
+        }
+        #expect(await peer.inputs.isEmpty)
+        await facade.disconnect()
     }
 
     @Test func duplicateTerminalIdentityIsRejected() async throws {

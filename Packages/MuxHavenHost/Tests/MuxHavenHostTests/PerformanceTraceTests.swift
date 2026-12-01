@@ -112,6 +112,20 @@ struct PerformanceTraceTests {
         #expect(mirror.children.allSatisfy { !($0.value is String) })
     }
 
+    @Test func inputSubstageDurationsAreRecordedWithoutContent() throws {
+        let trace = PresentationPerformanceTrace(isEnabled: true)
+        trace.record(phase: .inputQueueWait, byteCount: 1, rowCount: 0, durationNanoseconds: 7)
+        trace.record(phase: .inputWriteWait, byteCount: 1, rowCount: 0, durationNanoseconds: 8)
+        trace.record(phase: .inputWrite, byteCount: 1, rowCount: 0, durationNanoseconds: 9)
+
+        let marks = trace.snapshot()
+        #expect(marks.map(\.phase) == [.inputQueueWait, .inputWriteWait, .inputWrite])
+        #expect(marks.map(\.durationNanoseconds) == [7, 8, 9])
+        #expect(marks.allSatisfy { $0.byteCount == 1 && $0.rowCount == 0 })
+        let mirror = Mirror(reflecting: try #require(marks.first))
+        #expect(mirror.children.allSatisfy { !($0.value is String) })
+    }
+
     @Test func enabledTraceKeepsOnlyItsBoundedCapacity() {
         let counters = TraceFixtureCounters()
         let trace = PresentationPerformanceTrace(
