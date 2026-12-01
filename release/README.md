@@ -13,9 +13,9 @@ xcodegen generate --spec release/project.yml --project release
 ```
 
 Regenerate and commit the project whenever app Swift files are added, moved, or
-removed. The release policy suite compares each native target's resolved source
-paths with its current `Apps/` directory before reserving a release or starting
-the hosted archive. Run it with `python3 -m unittest discover -s scripts/release/tests -v`.
+removed. The release policy suite checks each native target's resolved source
+paths against its current `Apps/` directory. Run it with
+`python3 -m unittest discover -s scripts/release/tests -v`.
 
 The root workspace and inner project both carry `xcshareddata/swiftpm/Package.resolved`
 with identical pins. Xcode 26.3's workspace resolution can update only the inner
@@ -86,15 +86,19 @@ public CI. Python receipt tests can run with
 
 The release build uses the existing `MuxHavenRelease` scheme. Its Run
 configuration is Release so the hosted archive compiles the actual native
-Release targets. No separate preflight workflow or Cloud candidate branch is
+Release targets. No separate preflight workflow or release candidate branch is
 needed.
 
 A real release requires both `Linux portable` and `macOS Swift` jobs to succeed
-in the same `ci.yml` `main` push attempt at the exact source SHA before the
-workflow creates any tag or draft. The `macos-26` build job then archives that
-SHA with Xcode 26.3, and `scripts/release/package-dmg.sh` signs, notarizes,
-staples and validates the app and DMG. The workflow uploads exactly the DMG,
-`release-manifest.json` and `SHA256SUMS` to the verified draft and publishes it
-last. It re-reads the CI evidence and source SHA before reservation and
-publication. See the release runbook for setup, the nonpublishing `dry_run`,
-resume by exact tag and historical failed reservations.
+in the same first `ci.yml` `main` push attempt at the exact source SHA before
+the workflow creates any tag or draft. The `macos-26` build job then archives
+that SHA with Xcode 26.3, runs `scripts/release/package-dmg.sh` to sign,
+notarize, staple and validate the app and DMG, and uploads exactly the DMG,
+`release-manifest.json` and `SHA256SUMS` as the same-run Actions build
+artifact. The publication job downloads and verifies that artifact, uploads the
+three assets to the verified draft and publishes it last. It verifies the CI
+evidence and source SHA before reservation and re-verifies the reservation,
+tag/source and build artifact before publication. The build job uses the
+protected `release` Environment, restricted to `main`, for the five signing and
+notary secrets. See the release runbook for setup, the nonpublishing `dry_run`,
+`resume_tag`, `retry_failed_build` and historical failed reservations.

@@ -76,18 +76,19 @@ documentation-only changes. The Linux job runs the portable Python/Node group.
 
 A release is dispatched by the repository owner from `main` only; reruns are
 also owner-only. The five signing and notary secrets are GitHub Environment
-secrets consumed only by the macOS build job, never repository secrets. Do not
-add an extra release PAT: publication uses the workflow's scoped `GITHUB_TOKEN`.
-Xcode Cloud, its workflow variables and its environment secrets are retired.
-Never move a release tag, mutate a published release or its assets, or treat a
-nonpublishing `dry_run` as release evidence.
+secrets on the `release` Environment, restricted to `main` and consumed only by
+the macOS build job, never repository secrets. Do not add an extra release PAT:
+publication uses the workflow's scoped `GITHUB_TOKEN`. Xcode Cloud, its workflow
+variables and its environment secrets are retired. Never move a release tag,
+mutate a published release or its assets, or treat a nonpublishing `dry_run` as
+release evidence.
 
 ## Testing and checks
 
 Automatic CI provides pull-request and main-push checks but does not publish a
 release. A real release requires both `Linux portable` and `macOS Swift` jobs to
-succeed in the same `ci.yml` `main` push attempt at the exact SHA before its
-formal version tag is created; the release job then archives that SHA on
+succeed in the same first `ci.yml` `main` push attempt at the exact SHA before
+its formal version tag is created; the release job then archives that SHA on
 `macos-26` with Xcode 26.3. See the release runbook. CI does not waive the local
 regression checks below.
 

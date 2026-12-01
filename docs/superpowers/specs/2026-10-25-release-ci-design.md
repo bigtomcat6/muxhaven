@@ -14,8 +14,8 @@ second authorization for the same work.
 > dispatched by the repository owner from `main`, with owner-only reruns and one
 > no-cancel concurrency group. Xcode Cloud, its workflow variables and the extra
 > release PAT are retired. A real release is gated on both successful `ci.yml`
-> jobs from the same `main` push attempt at the exact SHA, then archives on
-> `macos-26` with Xcode 26.3. Historical reports remain historical evidence.
+> jobs from the same first `main` push attempt at the exact SHA, then archives
+> on `macos-26` with Xcode 26.3. Historical reports remain historical evidence.
 
 Produce a Developer ID signed, notarized DMG for macOS 26.0 and newer on arm64.
 Use GitHub-hosted Linux runners for public portable CI, `macos-26` with an
@@ -39,11 +39,11 @@ v0.1.20 release is the current version floor.
 - A single repository-wide concurrency group serializes releases without
   canceling a run already in progress.
 - A real release requires both `Linux portable` and `macOS Swift` jobs to have
-  succeeded in the same `.github/workflows/ci.yml` `push` run attempt on `main`
-  at the exact checked-out source SHA, before any tag or draft reservation is
-  created. Pull-request runs, manual `ci.yml` dispatches, another attempt or an
-  older SHA are not evidence. A later `main` commit does not silently become the
-  candidate.
+  succeeded in the same first `.github/workflows/ci.yml` `push` run attempt on
+  `main` at the exact checked-out source SHA, before any tag or draft
+  reservation is created. Pull-request runs, manual `ci.yml` dispatches, a CI
+  rerun, another attempt or an older SHA are not evidence. A later `main` commit
+  does not silently become the candidate.
 - Create an immutable, create-only release tag and a draft reservation on the
   selected source SHA. Publish only from that verified draft. Drafts and
   prereleases do not advance the published baseline, but every occupied canonical
@@ -53,9 +53,11 @@ v0.1.20 release is the current version floor.
   reuse an occupied tag. Never move a tag, delete a published release or replace
   published assets.
 - Resume an owned draft by its exact tag. Resume builds the original tested SHA,
-  keeps the tag's version and build number, revalidates the original CI evidence
-  and preserves partial upload progress. It never creates a replacement tag,
-  moves a tag or mutates published assets.
+  keeps the tag's version and build number and revalidates the original CI
+  evidence. It preserves only attached assets whose bytes match the fresh build;
+  `retry_failed_build` with the same tag removes the known draft assets before
+  publishing a fresh set. It never creates a replacement tag, moves a tag or
+  mutates published assets.
 - Xcode Cloud is not involved. The release archive and its provenance are built
   by the `macos-26` release job from the exact checked-out SHA.
 
@@ -63,17 +65,17 @@ v0.1.20 release is the current version floor.
 
 The only release workflow is manually dispatched from trusted repository code.
 Every dispatch and rerun must be triggered by the repository owner and must
-target `refs/heads/main`; another ref, actor or attempt fails closed. The build
-job runs on GitHub-hosted `macos-26` with Xcode 26.3. A separate public `ci.yml`
+target `refs/heads/main`; another ref or actor fails closed. The build job runs
+on GitHub-hosted `macos-26` with Xcode 26.3. A separate public `ci.yml`
 handles `pull_request`, `push` to `main` and `workflow_dispatch` with read-only
 `contents` permission, no secrets and no self-hosted labels. Fork PR code is
 untrusted: use `pull_request`, never `pull_request_target`, and keep public CI
 separate from release jobs.
 
-The release build uses one protected GitHub Actions Environment restricted to
-deployment from `main`. Only the macOS build job receives its secrets; the CI
-verification/orchestration path must not. Configure these five values as
-Environment secrets, not repository secrets:
+The release build uses one protected GitHub Actions Environment named `release`,
+restricted to deployment from `main`. Only the macOS build job receives its
+secrets; the CI verification/orchestration path must not. Configure these five
+values as Environment secrets, not repository secrets:
 
 - `DEVELOPER_ID_P12_BASE64` — base64 of an encrypted `.p12` containing only the
   personal Developer ID Application certificate and private key.
@@ -98,13 +100,18 @@ checks the mounted app. It never prints or persists secret material outside the
 temporary keychain and private staging directory.
 
 A real release publishes exactly `MuxHaven-0.1.PATCH-macOS-arm64.dmg`,
-`release-manifest.json` and `SHA256SUMS`. The build uploads those assets to the
-reserved draft with `GITHUB_TOKEN`. The manifest binds the tag, semantic version,
-source SHA, GitHub Actions release run/attempt, CI gate evidence, build number,
-personal Team ID, architecture, minimum OS, notary submission IDs and final file
-size/checksum. The release job rejects missing/extra assets, inconsistent
-metadata, altered bytes or a draft/tag/source mismatch, and publishes only after
-the archive, packaging and downloaded-DMG checks all succeed.
+`release-manifest.json` and `SHA256SUMS`. The macOS build job uploads those
+assets as the exact same-run Actions build artifact; a separate publication job
+downloads and verifies that artifact before uploading the three assets to the
+reserved draft with `GITHUB_TOKEN`. The manifest binds the repository, tag,
+semantic version, source SHA, GitHub Actions release run/attempt, build number,
+personal Team ID, architecture, minimum OS, app/DMG notarization submission IDs
+and final DMG name, size and checksum. It does not contain CI evidence; the CI
+gate is verified before reservation, and publication re-verifies the draft,
+tag/source association and exact same-run build artifact. The release job rejects
+missing/extra assets, inconsistent metadata, altered bytes or a
+draft/tag/source mismatch, and publishes only after the archive, packaging and
+downloaded-DMG checks all succeed.
 
 A default-off boolean `dry_run` exercises the hosted archive, Developer ID
 signing, app/DMG notarization, stapling and validation without the CI gate or any
@@ -168,11 +175,12 @@ documentation-only changes, and a local ad-hoc build is not release evidence.
 Missing credentials, unavailable Environment approval, signing/keychain denial,
 failed CI evidence, absent artifacts or inaccessible accounts are explicit
 blockers, never successful dry runs. Preserve the reserved draft/tag and report
-the exact retry requirement; document only `resume_tag` until the workflow and
-tests expose any other recovery input. Success requires a real hosted release
-with a signed/stapled/notarized arm64 DMG, verified download integrity and a
-published GitHub Release. Installation/update runtime acceptance is reported
-separately from CI completion.
+the exact retry requirement. The workflow exposes `resume_tag` for the exact
+reserved tag and, with it, `retry_failed_build` to remove only known draft assets
+before publishing a fresh hosted build; do not invent other recovery inputs.
+Success requires a real hosted release with a signed/stapled/notarized arm64
+DMG, verified download integrity and a published GitHub Release.
+Installation/update runtime acceptance is reported separately from CI completion.
 
 ## References
 

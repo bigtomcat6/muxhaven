@@ -127,16 +127,16 @@ The macOS 26+ arm64 Developer ID DMG release workflow is documented in
 [the release runbook](docs/runbooks/release.md). It is manually dispatched by
 the repository owner from `main` only, and reruns are also owner-only. A real
 release requires both `ci.yml` jobs, Linux portable and macOS Swift, to succeed
-in the same `main` push attempt at the exact source SHA before any tag or draft
-is created. The workflow then archives with `macos-26` and Xcode 26.3, signs in
-a temporary keychain, notarizes with a Team App Store Connect API key, staples
-and validates, and publishes only the DMG, `release-manifest.json` and
+in the same first `main` push attempt at the exact source SHA before any tag or
+draft is created. The workflow then archives with `macos-26` and Xcode 26.3,
+signs in a temporary keychain, notarizes with a Team App Store Connect API key,
+staples and validates, and publishes only the DMG, `release-manifest.json` and
 `SHA256SUMS` from a verified draft using `GITHUB_TOKEN`. Versions are restricted
 to v0.1.x; the archived v0.1.20 release is the floor and later build numbers
 increase by one for each patch. Xcode Cloud, its workflow variables and the extra
 release PAT are retired. The five signing and notary secrets are configured on
-the protected GitHub Environment used only by the build job, not as repository
-secrets.
+the protected GitHub Environment named `release`, restricted to `main`
+deployments and used only by the macOS build job, not as repository secrets.
 
 A nonpublishing `dry_run` dispatch skips the CI gate and every tag, reservation
 and release mutation, uses preview version 0.1.21/build 60, still builds, signs,

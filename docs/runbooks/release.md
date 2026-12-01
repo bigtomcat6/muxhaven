@@ -35,10 +35,10 @@ AGENTS.md.
    GitHub-hosted runners only. Public CI uses GitHub-hosted Linux and
    `macos-26`; the release build uses `macos-26` with Xcode 26.3. Do not register
    a self-hosted runner for this repository.
-2. Create the protected GitHub Actions Environment declared by `release.yml`
-   for the release build, and restrict its deployment branches to `main`. Only
-   the macOS build job uses this Environment; the CI verification and
-   orchestration path must not receive its secrets.
+2. Create the protected GitHub Actions Environment named `release` declared by
+   `release.yml` for the release build, and restrict its deployment branches to
+   `main`. Only the macOS build job uses this Environment; the CI verification
+   and orchestration path must not receive its secrets.
 3. Add these as **Environment secrets**, not repository secrets, without pasting
    values in issues, pull requests, shell history or chat:
    - `DEVELOPER_ID_P12_BASE64`: base64 of an encrypted `.p12` containing only
@@ -56,9 +56,10 @@ AGENTS.md.
    and do not use the separate company identity.
 5. Export the Team API private key as raw PEM for `ASC_PRIVATE_KEY`. This single
    raw value replaces the former Cloud-only `ASC_PRIVATE_KEY_BASE64` transport.
-6. The release build uses its automatic `GITHUB_TOKEN` with `contents: write` to
-   create and publish the draft. Do not create or store an extra release PAT.
-   `GITHUB_TOKEN` is scoped to the repository and the workflow run.
+6. The reserve and publish jobs use the workflow's automatic `GITHUB_TOKEN` with
+   `contents: write` to create and publish the draft. Do not create or store an
+   extra release PAT. `GITHUB_TOKEN` is scoped to the repository and the
+   workflow run.
 
 Xcode Cloud, its workflow UUID variables (`XCODE_CLOUD_WORKFLOW_ID`,
 `XCODE_CLOUD_PREFLIGHT_WORKFLOW_ID`), `ASC_PRIVATE_KEY_BASE64`,
@@ -77,10 +78,10 @@ Git history, artifacts or logs.
 A real release has no separate native preflight workflow. Before creating any
 version tag or draft reservation, the workflow requires both jobs from
 `.github/workflows/ci.yml` — `Linux portable` and `macOS Swift` — to have
-succeeded in the same `push` run attempt on `main` at the dispatch's exact
-source SHA. Pull-request runs, manual `ci.yml` dispatches, an older run, or a
-different attempt cannot substitute for that evidence. If `main` advances, the
-previous run no longer qualifies.
+succeeded in the same first `push` run attempt on `main` at the dispatch's exact
+source SHA. Pull-request runs, manual `ci.yml` dispatches, an older run,
+a CI rerun or a different attempt cannot substitute for that evidence. If
+`main` advances, the previous run no longer qualifies.
 
 After that gate passes, the release job selects the next unoccupied version,
 creates its immutable create-only tag and verifies the source again before
@@ -108,9 +109,10 @@ Do not create a release tag manually. A single dispatch completes these stages:
    checked-out SHA.
 2. Select the next unoccupied v0.1.x version and its build number, then create
    its immutable create-only tag and draft reservation at the exact source SHA.
-   The reservation binds the tag, version, build number and source SHA; the
-   workflow rechecks the same CI evidence and draft association before
-   publication.
+   The reservation binds the tag, version, build number, source SHA and release
+   run identity; publication re-verifies the draft, immutable tag/source
+   association and exact same-run build artifact before switching the draft to
+   published.
 3. Archive `MuxHavenRelease.xcworkspace` on `macos-26` with Xcode 26.3. The
    archive is built from the reserved source SHA; it does not follow a newer
    `main`.
@@ -122,8 +124,9 @@ Do not create a release tag manually. A single dispatch completes these stages:
    checksums.
 5. Upload exactly the DMG, `release-manifest.json` and `SHA256SUMS` to the owned
    draft using `GITHUB_TOKEN`. No extra asset is accepted.
-6. Re-read the original CI evidence, archive source, tag/draft association,
-   manifest, checksums and downloaded DMG bytes. Publish the verified draft last.
+6. Re-read the reservation, archive source, tag/draft association, exact
+   same-run build artifact, manifest, checksums and downloaded DMG bytes.
+   Publish the verified draft last.
 
 A failure before publication leaves the owned tag/draft and bounded logs for
 diagnosis; it never publishes an invalid release or advances the published
@@ -143,8 +146,9 @@ gh workflow run release.yml --repo bigtomcat6/muxhaven --ref main \
 The dry run uses preview version 0.1.21 and `CFBundleVersion` 60 regardless of
 the next real version. It still performs the archive, Developer ID signing,
 app/DMG notarization, stapling, `spctl` checks and artifact validation, but it
-uploads only the DMG as an Actions artifact. It creates no release, tag, draft
-or published asset and is not release evidence.
+uploads only the DMG as the nonpublishing `muxhaven-preview-0.1.21` Actions
+artifact. It creates no release, tag, draft or published asset and is not
+release evidence.
 
 The signing and notary dry run has not been performed yet. Report it as
 `not run` until a dispatch supplies the actual evidence; do not claim it from
@@ -162,14 +166,33 @@ gh workflow run release.yml --repo bigtomcat6/muxhaven --ref main \
 Resume rejects a missing, duplicate, foreign or legacy reservation, a moved tag,
 or a draft whose version, build number or source SHA does not match. It builds
 the draft's original tested SHA even if `main` advanced, keeps the same version
-and build number, and revalidates the original CI evidence. It preserves a
-partial upload and completes only the missing verified assets before publishing.
+and build number, and revalidates the original CI evidence. A plain resume keeps
+an attached asset only when its bytes exactly match the fresh hosted build,
+completes only missing assets and refuses different, incomplete, unknown or
+duplicate draft assets.
 
 A resume never creates a replacement tag, moves a tag, deletes a draft or
 mutates a published release or its assets. If the draft cannot be recovered,
 fix the source on `main`, run the complete flow for a new SHA, and leave the old
 draft/tag for audit. Do not invent recovery flags, edit a draft manually or
 delete published assets to force a retry.
+
+### Retry a failed publication
+
+After a failed or incomplete publication, dispatch the same exact `resume_tag`
+together with the boolean `retry_failed_build=true`:
+
+```sh
+gh workflow run release.yml --repo bigtomcat6/muxhaven --ref main \
+  -f resume_tag=v0.1.PATCH -f retry_failed_build=true
+```
+
+The workflow first rebuilds the reserved source and downloads and verifies the
+fresh same-run build artifact. Only then does the publication job delete the
+draft's attached release assets, refusing any unknown or duplicate asset name,
+and upload the fresh verified set. It publishes last and does not move or delete
+the tag, delete the draft or mutate a published release or its assets.
+`retry_failed_build` is rejected without `resume_tag`.
 
 ## Published assets and manifest
 
@@ -179,19 +202,29 @@ The final published assets are exactly:
 - `release-manifest.json`
 - `SHA256SUMS`
 
-The manifest binds the version, tag, source commit, GitHub Actions release
-run/attempt, CI gate evidence, build number, personal Team ID, architecture,
-minimum OS, notarization submissions, DMG size and checksum. The release job
-downloads and independently hashes the DMG after the build and packaging
-succeed. It publishes only from the owned draft after every required artifact
-and byte check passes. Native script success alone cannot publish a release.
+`release-source.json` inside the app is the schema-2 receipt. It binds the
+repository, source commit, tag, version, build number, release run/attempt and
+`refs/heads/main`; packaging rejects an archive whose receipt does not match the
+reserved identity and actual Git HEAD.
+
+`release-manifest.json` is schema 1. It binds the repository, tag, version,
+source commit, GitHub Actions release run/attempt, build number, personal Team
+ID, architecture, minimum OS, the app and DMG notarization submission IDs and the
+DMG name, size and SHA-256. `SHA256SUMS` is exactly that DMG SHA-256 and
+filename. The CI gate is verified before reservation; it is not stored in either
+receipt. The publication job downloads the exact same-run build artifact,
+validates this metadata and the DMG bytes, uploads only missing known assets,
+then re-downloads the attached manifest, checksums and DMG and verifies their
+bytes and SHA-256 before publishing the draft. Native script success alone
+cannot publish a release.
 
 ## Failure and diagnosis
 
 Failure never publishes an invalid release. Fix application code on a branch,
 review/squash it into `main`, wait for the new `ci.yml` push attempt, and run the
-complete manual release flow for the new SHA. Do not inherit a feature-branch or
-pull-request test pass, move a version tag or modify a published release.
+complete manual release flow for the new SHA. Do not inherit a
+feature-branch or pull-request test pass, move a version tag or modify a
+published release.
 
 The legacy v0.1.12 tag/draft binds
 `972fa445181498f14157570badffe29dea9b1091` and a failed Cloud build. Keep this
