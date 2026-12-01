@@ -1,0 +1,1347 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 90;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		01918CDED9A64DA5E8D42921 /* OpenCodeConfigurationFilePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A800AEB6212FD51D579C351B /* OpenCodeConfigurationFilePicker.swift */; };
+		01CC9A80741FF6B79C7BC026 /* DemoTerminalHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE1975B4C963692C5161D175 /* DemoTerminalHost.swift */; };
+		0409513375747BB9858F1CD2 /* ConversationModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7435B2CA118EFECA09C614D5 /* ConversationModel.swift */; };
+		06FC5ABCC9F35DA0181403F3 /* muxhaven-hook in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = D9C8B24A1A5DC6569FF90DC6 /* muxhaven-hook */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		086D51BF6F243B1AF7543166 /* ConversationMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4B3E1C54B7E31DF23BC0C53 /* ConversationMarkdown.swift */; };
+		0BF5AC970BA9604F8AC3AD08 /* Lucide-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 4C745A122E96E7B84B6FC5AE /* Lucide-LICENSE.txt */; };
+		0CB61851D8671EC86167F020 /* AppModel+RepositoryReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ECCC9A4AC77886F6B2E5FE9 /* AppModel+RepositoryReview.swift */; };
+		0FCFF88D0E2A56BDFF493375 /* AppModel+SessionOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4D9AB5FFA39A3622505AF56 /* AppModel+SessionOrder.swift */; };
+		15AB49F550DFBE728FEA5132 /* LaunchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC1430B241C29A12A5E281D /* LaunchPanel.swift */; };
+		17817D419241DCC986515D6B /* ExternalEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F131E06FE7FAC17C1FCB96B1 /* ExternalEditor.swift */; };
+		1E212D8DEB98B47B2AE1C47F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91D38537D784EEEB7F1F13FE /* SettingsView.swift */; };
+		24B8C2EC17E4C29BDF20294D /* SidebarSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = C99375C377D10AA8077543F8 /* SidebarSelection.swift */; };
+		26489379EAA8D38CC6F393BF /* AppModel+ProjectOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC761282DB5FB5ECF42F35D5 /* AppModel+ProjectOrder.swift */; };
+		3090E2A04E07DAFB6BFB1D92 /* NoticeBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C17CBB84D88C78445B18CDB /* NoticeBar.swift */; };
+		30ADD189B4B9B6E4CDF02517 /* HarnessMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86D8028E4BCC9326B5964474 /* HarnessMark.swift */; };
+		31F21AEC80BE6CD64F215293 /* BackgroundHostService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16B3C261B8DAA05F63FEFF5C /* BackgroundHostService.swift */; };
+		34C83EA7E61EEB2B6C16D49D /* lucide-loader-circle.svg in Resources */ = {isa = PBXBuildFile; fileRef = 01F9DD364A1CAE605460B5D1 /* lucide-loader-circle.svg */; };
+		35016F2F2C2A412BE401331D /* ConversationTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CD405D2F6E2F235382D76F7 /* ConversationTimelineView.swift */; };
+		35B064598AD93AAE502B1BAD /* QuickSwitchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92622C20985DE4EB973BEB36 /* QuickSwitchPanel.swift */; };
+		35B0ABC38CEE9EEEA426371E /* RecoveryFormModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E7C9E5424485E8275BF341A /* RecoveryFormModel.swift */; };
+		36C88B31053B57A7C964A172 /* ConversationRowViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48A4A66BDCEFC5F73BA3646B /* ConversationRowViews.swift */; };
+		3841DF8907166C8BCC93C21A /* MuxHavenCore in Frameworks */ = {isa = PBXBuildFile; productRef = 738BF3C1943918A0C1A9D3CE /* MuxHavenCore */; };
+		397084FD225E0FE65FCD4E9E /* AppModel+Window.swift in Sources */ = {isa = PBXBuildFile; fileRef = 450886380F4AD5B0EB66C6A0 /* AppModel+Window.swift */; };
+		3D33BB3F751F2B8218B2D397 /* OpenCodeConfigurationSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A9FBC7B3FAAD284212DFE5E /* OpenCodeConfigurationSettings.swift */; };
+		3D380B016E7BAF8A34300B63 /* SidebarReveal.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA562952EC38473D590F299B /* SidebarReveal.swift */; };
+		41B64B11DD4A70DBCAFA2391 /* AppModel+HostUpgrades.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F52DB327C1174466CED2FA /* AppModel+HostUpgrades.swift */; };
+		44C80E90F95FB2EA44339838 /* Lucide-NOTICE.md in Resources */ = {isa = PBXBuildFile; fileRef = F693457CA26D6C2BB3EAA038 /* Lucide-NOTICE.md */; };
+		44D08A6D1CE35CBFEA764CC6 /* MainWindowToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23771406C36295203FBA2424 /* MainWindowToolbar.swift */; };
+		46E06E4C3120EC48EF4DEBA6 /* SSHObservationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F435759667548C48AC506FE4 /* SSHObservationView.swift */; };
+		473096F5BEBA2C0052D5422D /* AttentionNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35AC3825C47145F3C6779640 /* AttentionNotifier.swift */; };
+		47ABE57945B2B0BA5756DE8B /* AppModel+OpenCodeConfigurations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EF09BDC84BA52F647F53AF5 /* AppModel+OpenCodeConfigurations.swift */; };
+		48B828D55BA22CD8972B1F86 /* MuxHavenHost.plist in CopyFiles */ = {isa = PBXBuildFile; fileRef = D313593D610129BA5CA0269B /* MuxHavenHost.plist */; };
+		4ED37D6270FF715B365DB505 /* HostUpgradeReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EF48E3818F3DD8D900E8091 /* HostUpgradeReview.swift */; };
+		4FA0878CC35AB285CB29DA06 /* ItemDragPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = E85F9FD7A3007D7D5BAFEDDE /* ItemDragPreview.swift */; };
+		55DB6E39B50DB139A8F48787 /* SessionOrderDrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A08FE928B5237493407902C /* SessionOrderDrop.swift */; };
+		57892ACABEB26096E99640E3 /* MuxHavenIngress in Frameworks */ = {isa = PBXBuildFile; productRef = 9C6153E4AA31614E8F7A3D98 /* MuxHavenIngress */; };
+		5A91DCF3CD6A3B8172F050F9 /* SSHObservationClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEFF63F3931010B3185E986D /* SSHObservationClient.swift */; };
+		629C062C717D75EA551044D9 /* HostRuntimeSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06FB65B3A6760F1C2E2D8153 /* HostRuntimeSettings.swift */; };
+		6390C385EADE4904C22FB94D /* MuxHaven_MuxHavenMac.bundle in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 7729FE11B8328B7C5F523A63 /* MuxHaven_MuxHavenMac.bundle */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		642EF90FE724CC63CFDA08F3 /* StatusIndicator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB24AC3436E75E9671EAA4DD /* StatusIndicator.swift */; };
+		65928C6F3355881518D82275 /* HostLifecycleController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0D61ADA27A50D1B570068D /* HostLifecycleController.swift */; };
+		692708493158A06C6E6B29F2 /* AppModel+Attention.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FB771F54E9BE713021259D /* AppModel+Attention.swift */; };
+		69DE38D7DDA6348135C3E06C /* WorkspaceDeletionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48F5E8CD78D9262477DCAB90 /* WorkspaceDeletionSheet.swift */; };
+		6AE6420DDC442F77A8B791D9 /* AppModel+Organization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D6EDEFDEC2682047E8A5B0D /* AppModel+Organization.swift */; };
+		6F9416178871ABE1AE9950DA /* OpenCodeNativeTabStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1231C9AE1AA97DFB88070E9C /* OpenCodeNativeTabStrip.swift */; };
+		718FB9E38405650C8584EDA9 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF254C38F489644990E20A35 /* main.swift */; };
+		7238A4186EC5AC9C887C97A5 /* MuxHavenHost in Frameworks */ = {isa = PBXBuildFile; productRef = E4F4B663A78DFAD14FEE8D0E /* MuxHavenHost */; };
+		74CB1C5D296F3F89617006FD /* SessionPageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BDAF41BF4D76315E0889C1D /* SessionPageView.swift */; };
+		781C3F4DF098A2154C66FC83 /* Strings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EBF837413595FEEF3B61C1C /* Strings.swift */; };
+		7955BE99B3A69AA86A00EF68 /* SessionPresentationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F55CA12E2CC8ACD2F3084F5A /* SessionPresentationStore.swift */; };
+		7A542D3B5C272E42E4848431 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 536981FB58AAC83B16EB8FBB /* AppModel.swift */; };
+		7DD0CC2E8EB9AE855115D5B3 /* SessionVisuals.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E787A3C545FB52D53585B49 /* SessionVisuals.swift */; };
+		866EBA9739F0B39F73E74EC2 /* AppModel+Conversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5526DEE3B2B9DC8D7CBA5DE /* AppModel+Conversation.swift */; };
+		8DAAA7548E7779C68F46A392 /* TerminalPerformanceTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 545B7AD87A286AE7A3328A97 /* TerminalPerformanceTrace.swift */; };
+		8EBDCD6B4EF001371A08A925 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85BDB66B8311604D16FD014A /* AppDelegate.swift */; };
+		97B479F8C88616A96438A1E7 /* WorktreeLaunchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57C53CAE14B5ED28FC28241D /* WorktreeLaunchModel.swift */; };
+		9AA696B2BF5EB1FE6DF753A6 /* AppModel+SessionControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = E77AC57BE558E726CABFCF42 /* AppModel+SessionControl.swift */; };
+		9D3E6740ACEF1A845960430C /* AppModel+BranchRefresh.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBB2DEC9C5C444C7120D8340 /* AppModel+BranchRefresh.swift */; };
+		9F3F7F56AF6120E48AF5399C /* MuxHavenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26C8637970D1CDDDC4EA394 /* MuxHavenMacApp.swift */; };
+		9FEA5D4E400E990E1F3952BA /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 00185763A8AC28490930886B /* Localizable.strings */; };
+		A1C1D82BF5A7EDFF646CB781 /* AppModel+WorktreeLaunch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85554F31C1B2ADCBE424D13 /* AppModel+WorktreeLaunch.swift */; };
+		A2C4DB3FFF7871F6643BE5E9 /* SidebarProjectHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20FCC2A4E3C6441DA3531F8F /* SidebarProjectHeader.swift */; };
+		A4BF8817590E7B1E0A4C7A55 /* MuxHavenCore in Frameworks */ = {isa = PBXBuildFile; productRef = A5F2C0BB29BAA9A3F0236CF9 /* MuxHavenCore */; };
+		A4E02D81CE69DBD431918D36 /* RecoveryForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = EADBA5EAF48940535B22F77D /* RecoveryForm.swift */; };
+		A568B5ECDB2DC9ECC72E578A /* StatusIndicatorSpec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C0211FFB26ABE87010C67E0 /* StatusIndicatorSpec.swift */; };
+		A5FAF21DD2FD41C031D42ACD /* MuxHavenIngress in Frameworks */ = {isa = PBXBuildFile; productRef = 3AFC95DFC6572098779068BE /* MuxHavenIngress */; };
+		A6FE398F04DEA90F112B0617 /* ChangesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F1858B96B41018A6F36890E /* ChangesPanel.swift */; };
+		AC8CE239DD79AA11A2FED558 /* ConversationCommandPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DD225593D4208D8460A4711 /* ConversationCommandPalette.swift */; };
+		AD5BFD9006ADE416FAA76F22 /* HostDistributionProvenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A64FEFA44FC4C5F7C1A76900 /* HostDistributionProvenance.swift */; };
+		B0CD65BB2E01BBA1987A0929 /* OpenCodeConfigurationPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B838FC5C32BA6B97F67FF8F1 /* OpenCodeConfigurationPicker.swift */; };
+		B0DC9ACF7DE88334E9DEC073 /* ReadOnlyDiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C88EB3D66F2E6C3558D7E56 /* ReadOnlyDiffView.swift */; };
+		B1F5FE26225E2E79D2BB6EF1 /* HarnessMarkShapes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F19BEAB64C1765E7385F4C7 /* HarnessMarkShapes.swift */; };
+		B2B407238660E128618BF296 /* StatusSymbol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A287530C369947C9F70C4F02 /* StatusSymbol.swift */; };
+		B58EE82B6AE92FBD1A347773 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A39597298462F30BC6B719A2 /* ContentView.swift */; };
+		B5C2D10BD7F2496CAC69C3EE /* ConversationPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 385208C4E7F28A402E725790 /* ConversationPage.swift */; };
+		B93392D363B2B2530DE364E3 /* QuickSwitchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 466B96FB41E7FC65F5AFC02A /* QuickSwitchModel.swift */; };
+		BC21AC3F867B6DBD20321A49 /* HostServiceCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8B90DD219C5C0BD57065088 /* HostServiceCommand.swift */; };
+		BF4D814C92F1F4A7E293C527 /* FolderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6C4A67119E3FC9F7103F41 /* FolderPicker.swift */; };
+		BF9281853B5872D4BDE308F0 /* ConversationComposerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 013DF93FA97A2CF3C3A3B97C /* ConversationComposerModel.swift */; };
+		C2CD70607A4A4EFC4FA63EE3 /* RepositoryReviewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CD7EF4F2928CF120E51B429 /* RepositoryReviewModel.swift */; };
+		C39543ABDE57F2808E59D1DB /* AppModel+QuickSwitch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9B0AD9F8E8D8226A4353B9E /* AppModel+QuickSwitch.swift */; };
+		C55A304742CC9E6FC890D352 /* SessionStatusPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 418B2866AA5DDAF0D23FE995 /* SessionStatusPopover.swift */; };
+		C73227BD63A011684154108F /* HostServiceProcessLauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = E04CCF903350BE2252E72848 /* HostServiceProcessLauncher.swift */; };
+		C85D106B56491D50718064C5 /* TerminalProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FC1DDEE41C079B645D68369 /* TerminalProfile.swift */; };
+		CAA641F20872384961A68217 /* muxhaven-host in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = FC9FBAAB150CB855B4DD4B70 /* muxhaven-host */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		CC5853435B82B9DC0817F794 /* MuxHavenHostService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A1AC9D063B36653A8279014 /* MuxHavenHostService.swift */; };
+		CEA16BD5EC492560D87AB7C0 /* SidebarTitlebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CFF95EDD2CEC4F2B0C05F9E /* SidebarTitlebar.swift */; };
+		D0ADABBC60822D862CF3DEF0 /* WorktreeLaunchControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF3DFE6979304C777819F0B4 /* WorktreeLaunchControls.swift */; };
+		D34E493A81C7878BC7119090 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 6DC90A6AEF99FE84CDDBD511 /* SwiftTerm */; };
+		D5993DC67176D535C52EC01A /* WorkspaceEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0173D6413F1E515B0A3F1FD7 /* WorkspaceEditor.swift */; };
+		D64BB97E6E5EEF83D18AA436 /* AppModel+OpenCodeTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B312FF83B4ACAB96CD273C /* AppModel+OpenCodeTabs.swift */; };
+		DA5F692BA9B7FD1604CF8309 /* ConversationBottomArea.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31AFBC7C9FF8E1CA769F1EA /* ConversationBottomArea.swift */; };
+		DAF3848E880ABAFFE5A9393D /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 236CF7F5CB69A62F8BB1B0D0 /* SidebarView.swift */; };
+		DDFEC4057DBBA53424FECB3A /* TerminalAttachmentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 544BF8D3C1F0FBF52125D8D0 /* TerminalAttachmentView.swift */; };
+		DE36CAE8ACF8D9B6B2F4518F /* SSHObservationModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEBD89EE9661CE988CB5B276 /* SSHObservationModel.swift */; };
+		DE914ECE281A3B11E0508F7A /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7588306AE54ADE7FC45282E /* HomeView.swift */; };
+		DF325A42F0AE55BF05276A3D /* ProjectOrderDrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E294B7C4804677B4A74311C /* ProjectOrderDrop.swift */; };
+		E7AC0D8AD740FF13F6E11FE3 /* HostRuntimeDeployment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 801385FB9FEC2E8CAF98D408 /* HostRuntimeDeployment.swift */; };
+		EE443431B32E650CF376BC34 /* NightSlate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 884D1707C4C6206327463672 /* NightSlate.swift */; };
+		FA087BFA24D2BDADAC42562D /* MuxHavenHost in Frameworks */ = {isa = PBXBuildFile; productRef = CA6C85C6CBD3B30055D564E6 /* MuxHavenHost */; };
+		FAD81CC4FCEF205ABF3A5C97 /* MuxHavenCore in Frameworks */ = {isa = PBXBuildFile; productRef = 091D873969EA1EBAF764E3CE /* MuxHavenCore */; };
+		AB0000000000000000000002 /* AppModel+Automations.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000002 /* AppModel+Automations.swift */; };
+		AB0000000000000000000003 /* AutomationsPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000003 /* AutomationsPresentation.swift */; };
+		AB0000000000000000000004 /* AutomationsEditorModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000004 /* AutomationsEditorModel.swift */; };
+		AB0000000000000000000005 /* AutomationsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000005 /* AutomationsModel.swift */; };
+		AB0000000000000000000006 /* AutomationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000006 /* AutomationsView.swift */; };
+		AB0000000000000000000007 /* AutomationsEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000007 /* AutomationsEditorView.swift */; };
+		AB0000000000000000000008 /* HostAutomationsProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* HostAutomationsProvider.swift */; };
+		AB0000000000000000000009 /* AppModel+ClaudeCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000009 /* AppModel+ClaudeCode.swift */; };
+		AB0000000000000000000010 /* ClaudeCodePresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* ClaudeCodePresentation.swift */; };
+		AB0000000000000000000011 /* ClaudePermissionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* ClaudePermissionModel.swift */; };
+		AB0000000000000000000012 /* ClaudePermissionBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* ClaudePermissionBanner.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		666ABE4CCFC73ABF33F78779 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A8A3A36D54D3157B5B00D24E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 842F3BD75FA2CABD6289C0F0;
+			remoteInfo = "muxhaven-hook";
+		};
+		6A1F2A1A7AF3BC7919193F06 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A8A3A36D54D3157B5B00D24E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E620479B99F0F53B455C5FF6;
+			remoteInfo = MuxHaven_MuxHavenMac;
+		};
+		C3E083B63FC04F3B2CBAD768 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A8A3A36D54D3157B5B00D24E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 16694E456B023C33F8157069;
+			remoteInfo = "muxhaven-host";
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		449E06652357456C06C94A3C /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				06FC5ABCC9F35DA0181403F3 /* muxhaven-hook in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4D49434F4AEDB8AF79D7E798 /* CopyFiles */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Library/LaunchAgents;
+			dstSubfolderSpec = 1;
+			files = (
+				48B828D55BA22CD8972B1F86 /* MuxHavenHost.plist in CopyFiles */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0ECAEE3B221D76AE70C7721 /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (
+				CAA641F20872384961A68217 /* muxhaven-host in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3750CA4D71FEB46B661B015 /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 7;
+			files = (
+				6390C385EADE4904C22FB94D /* MuxHaven_MuxHavenMac.bundle in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		013DF93FA97A2CF3C3A3B97C /* ConversationComposerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationComposerModel.swift; sourceTree = "<group>"; };
+		0173D6413F1E515B0A3F1FD7 /* WorkspaceEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceEditor.swift; sourceTree = "<group>"; };
+		01F9DD364A1CAE605460B5D1 /* lucide-loader-circle.svg */ = {isa = PBXFileReference; path = "lucide-loader-circle.svg"; sourceTree = "<group>"; };
+		06FB65B3A6760F1C2E2D8153 /* HostRuntimeSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostRuntimeSettings.swift; sourceTree = "<group>"; };
+		0C0211FFB26ABE87010C67E0 /* StatusIndicatorSpec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusIndicatorSpec.swift; sourceTree = "<group>"; };
+		0CD7EF4F2928CF120E51B429 /* RepositoryReviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryReviewModel.swift; sourceTree = "<group>"; };
+		0CFF95EDD2CEC4F2B0C05F9E /* SidebarTitlebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarTitlebar.swift; sourceTree = "<group>"; };
+		1231C9AE1AA97DFB88070E9C /* OpenCodeNativeTabStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeNativeTabStrip.swift; sourceTree = "<group>"; };
+		16B3C261B8DAA05F63FEFF5C /* BackgroundHostService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundHostService.swift; sourceTree = "<group>"; };
+		20FCC2A4E3C6441DA3531F8F /* SidebarProjectHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarProjectHeader.swift; sourceTree = "<group>"; };
+		236CF7F5CB69A62F8BB1B0D0 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
+		23771406C36295203FBA2424 /* MainWindowToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowToolbar.swift; sourceTree = "<group>"; };
+		2A1AC9D063B36653A8279014 /* MuxHavenHostService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxHavenHostService.swift; sourceTree = "<group>"; };
+		2EF48E3818F3DD8D900E8091 /* HostUpgradeReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostUpgradeReview.swift; sourceTree = "<group>"; };
+		35AC3825C47145F3C6779640 /* AttentionNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionNotifier.swift; sourceTree = "<group>"; };
+		385208C4E7F28A402E725790 /* ConversationPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationPage.swift; sourceTree = "<group>"; };
+		3C88EB3D66F2E6C3558D7E56 /* ReadOnlyDiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadOnlyDiffView.swift; sourceTree = "<group>"; };
+		3DD225593D4208D8460A4711 /* ConversationCommandPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationCommandPalette.swift; sourceTree = "<group>"; };
+		418B2866AA5DDAF0D23FE995 /* SessionStatusPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStatusPopover.swift; sourceTree = "<group>"; };
+		450886380F4AD5B0EB66C6A0 /* AppModel+Window.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+Window.swift"; sourceTree = "<group>"; };
+		466B96FB41E7FC65F5AFC02A /* QuickSwitchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickSwitchModel.swift; sourceTree = "<group>"; };
+		48A4A66BDCEFC5F73BA3646B /* ConversationRowViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationRowViews.swift; sourceTree = "<group>"; };
+		48F5E8CD78D9262477DCAB90 /* WorkspaceDeletionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDeletionSheet.swift; sourceTree = "<group>"; };
+		4A08FE928B5237493407902C /* SessionOrderDrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionOrderDrop.swift; sourceTree = "<group>"; };
+		4C745A122E96E7B84B6FC5AE /* Lucide-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Lucide-LICENSE.txt"; sourceTree = "<group>"; };
+		4ECCC9A4AC77886F6B2E5FE9 /* AppModel+RepositoryReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+RepositoryReview.swift"; sourceTree = "<group>"; };
+		536981FB58AAC83B16EB8FBB /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		544BF8D3C1F0FBF52125D8D0 /* TerminalAttachmentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalAttachmentView.swift; sourceTree = "<group>"; };
+		545B7AD87A286AE7A3328A97 /* TerminalPerformanceTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalPerformanceTrace.swift; sourceTree = "<group>"; };
+		57C53CAE14B5ED28FC28241D /* WorktreeLaunchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorktreeLaunchModel.swift; sourceTree = "<group>"; };
+		5A9FBC7B3FAAD284212DFE5E /* OpenCodeConfigurationSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeConfigurationSettings.swift; sourceTree = "<group>"; };
+		5C17CBB84D88C78445B18CDB /* NoticeBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoticeBar.swift; sourceTree = "<group>"; };
+		5CD405D2F6E2F235382D76F7 /* ConversationTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTimelineView.swift; sourceTree = "<group>"; };
+		5E787A3C545FB52D53585B49 /* SessionVisuals.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionVisuals.swift; sourceTree = "<group>"; };
+		6D6EDEFDEC2682047E8A5B0D /* AppModel+Organization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+Organization.swift"; sourceTree = "<group>"; };
+		6EBF837413595FEEF3B61C1C /* Strings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Strings.swift; sourceTree = "<group>"; };
+		6FC1DDEE41C079B645D68369 /* TerminalProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalProfile.swift; sourceTree = "<group>"; };
+		7435B2CA118EFECA09C614D5 /* ConversationModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationModel.swift; sourceTree = "<group>"; };
+		7729FE11B8328B7C5F523A63 /* MuxHaven_MuxHavenMac.bundle */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MuxHaven_MuxHavenMac.bundle; sourceTree = BUILT_PRODUCTS_DIR; };
+		7C0D61ADA27A50D1B570068D /* HostLifecycleController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostLifecycleController.swift; sourceTree = "<group>"; };
+		7F19BEAB64C1765E7385F4C7 /* HarnessMarkShapes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessMarkShapes.swift; sourceTree = "<group>"; };
+		801385FB9FEC2E8CAF98D408 /* HostRuntimeDeployment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostRuntimeDeployment.swift; sourceTree = "<group>"; };
+		813546899F86C811E4C87B61 /* MuxHaven package */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "MuxHaven package"; path = ..; sourceTree = SOURCE_ROOT; };
+		85BDB66B8311604D16FD014A /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		86D8028E4BCC9326B5964474 /* HarnessMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessMark.swift; sourceTree = "<group>"; };
+		884D1707C4C6206327463672 /* NightSlate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightSlate.swift; sourceTree = "<group>"; };
+		8E7C9E5424485E8275BF341A /* RecoveryFormModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecoveryFormModel.swift; sourceTree = "<group>"; };
+		8F1858B96B41018A6F36890E /* ChangesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangesPanel.swift; sourceTree = "<group>"; };
+		91D38537D784EEEB7F1F13FE /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		92622C20985DE4EB973BEB36 /* QuickSwitchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickSwitchPanel.swift; sourceTree = "<group>"; };
+		9BDAF41BF4D76315E0889C1D /* SessionPageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionPageView.swift; sourceTree = "<group>"; };
+		9E294B7C4804677B4A74311C /* ProjectOrderDrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectOrderDrop.swift; sourceTree = "<group>"; };
+		9EF09BDC84BA52F647F53AF5 /* AppModel+OpenCodeConfigurations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+OpenCodeConfigurations.swift"; sourceTree = "<group>"; };
+		A26C8637970D1CDDDC4EA394 /* MuxHavenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxHavenMacApp.swift; sourceTree = "<group>"; };
+		A287530C369947C9F70C4F02 /* StatusSymbol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusSymbol.swift; sourceTree = "<group>"; };
+		A39597298462F30BC6B719A2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		A4B3E1C54B7E31DF23BC0C53 /* ConversationMarkdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationMarkdown.swift; sourceTree = "<group>"; };
+		A4D9AB5FFA39A3622505AF56 /* AppModel+SessionOrder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+SessionOrder.swift"; sourceTree = "<group>"; };
+		A64FEFA44FC4C5F7C1A76900 /* HostDistributionProvenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostDistributionProvenance.swift; sourceTree = "<group>"; };
+		A800AEB6212FD51D579C351B /* OpenCodeConfigurationFilePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeConfigurationFilePicker.swift; sourceTree = "<group>"; };
+		ACC1430B241C29A12A5E281D /* LaunchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchPanel.swift; sourceTree = "<group>"; };
+		B5F52DB327C1174466CED2FA /* AppModel+HostUpgrades.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+HostUpgrades.swift"; sourceTree = "<group>"; };
+		B838FC5C32BA6B97F67FF8F1 /* OpenCodeConfigurationPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeConfigurationPicker.swift; sourceTree = "<group>"; };
+		B85554F31C1B2ADCBE424D13 /* AppModel+WorktreeLaunch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+WorktreeLaunch.swift"; sourceTree = "<group>"; };
+		B9B0AD9F8E8D8226A4353B9E /* AppModel+QuickSwitch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+QuickSwitch.swift"; sourceTree = "<group>"; };
+		BA37C1C66B801772E038BD71 /* MuxHaven.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MuxHaven.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BC761282DB5FB5ECF42F35D5 /* AppModel+ProjectOrder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+ProjectOrder.swift"; sourceTree = "<group>"; };
+		C0FB771F54E9BE713021259D /* AppModel+Attention.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+Attention.swift"; sourceTree = "<group>"; };
+		C5526DEE3B2B9DC8D7CBA5DE /* AppModel+Conversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+Conversation.swift"; sourceTree = "<group>"; };
+		C7588306AE54ADE7FC45282E /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		C9609A334C00C68BC3FA5CCC /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		C99375C377D10AA8077543F8 /* SidebarSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarSelection.swift; sourceTree = "<group>"; };
+		CEBD89EE9661CE988CB5B276 /* SSHObservationModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHObservationModel.swift; sourceTree = "<group>"; };
+		D313593D610129BA5CA0269B /* MuxHavenHost.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = MuxHavenHost.plist; sourceTree = "<group>"; };
+		D31AFBC7C9FF8E1CA769F1EA /* ConversationBottomArea.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationBottomArea.swift; sourceTree = "<group>"; };
+		D9C8B24A1A5DC6569FF90DC6 /* muxhaven-hook */ = {isa = PBXFileReference; includeInIndex = 0; path = "muxhaven-hook"; sourceTree = BUILT_PRODUCTS_DIR; };
+		D9CD4C5E631BEE1AFFC4A787 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		DB24AC3436E75E9671EAA4DD /* StatusIndicator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusIndicator.swift; sourceTree = "<group>"; };
+		DE1975B4C963692C5161D175 /* DemoTerminalHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoTerminalHost.swift; sourceTree = "<group>"; };
+		DE6C4A67119E3FC9F7103F41 /* FolderPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderPicker.swift; sourceTree = "<group>"; };
+		DEFF63F3931010B3185E986D /* SSHObservationClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHObservationClient.swift; sourceTree = "<group>"; };
+		E04CCF903350BE2252E72848 /* HostServiceProcessLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostServiceProcessLauncher.swift; sourceTree = "<group>"; };
+		E77AC57BE558E726CABFCF42 /* AppModel+SessionControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+SessionControl.swift"; sourceTree = "<group>"; };
+		E85F9FD7A3007D7D5BAFEDDE /* ItemDragPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemDragPreview.swift; sourceTree = "<group>"; };
+		E8B312FF83B4ACAB96CD273C /* AppModel+OpenCodeTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+OpenCodeTabs.swift"; sourceTree = "<group>"; };
+		EADBA5EAF48940535B22F77D /* RecoveryForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecoveryForm.swift; sourceTree = "<group>"; };
+		EBB2DEC9C5C444C7120D8340 /* AppModel+BranchRefresh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+BranchRefresh.swift"; sourceTree = "<group>"; };
+		F131E06FE7FAC17C1FCB96B1 /* ExternalEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalEditor.swift; sourceTree = "<group>"; };
+		F435759667548C48AC506FE4 /* SSHObservationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHObservationView.swift; sourceTree = "<group>"; };
+		F55CA12E2CC8ACD2F3084F5A /* SessionPresentationStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionPresentationStore.swift; sourceTree = "<group>"; };
+		F693457CA26D6C2BB3EAA038 /* Lucide-NOTICE.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "Lucide-NOTICE.md"; sourceTree = "<group>"; };
+		F8B90DD219C5C0BD57065088 /* HostServiceCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostServiceCommand.swift; sourceTree = "<group>"; };
+		FA562952EC38473D590F299B /* SidebarReveal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarReveal.swift; sourceTree = "<group>"; };
+		FC9FBAAB150CB855B4DD4B70 /* muxhaven-host */ = {isa = PBXFileReference; includeInIndex = 0; path = "muxhaven-host"; sourceTree = BUILT_PRODUCTS_DIR; };
+		FF254C38F489644990E20A35 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		FF3DFE6979304C777819F0B4 /* WorktreeLaunchControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorktreeLaunchControls.swift; sourceTree = "<group>"; };
+		AA0000000000000000000002 /* AppModel+Automations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+Automations.swift"; sourceTree = "<group>"; };
+		AA0000000000000000000003 /* AutomationsPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationsPresentation.swift; sourceTree = "<group>"; };
+		AA0000000000000000000004 /* AutomationsEditorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationsEditorModel.swift; sourceTree = "<group>"; };
+		AA0000000000000000000005 /* AutomationsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationsModel.swift; sourceTree = "<group>"; };
+		AA0000000000000000000006 /* AutomationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationsView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000007 /* AutomationsEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationsEditorView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000008 /* HostAutomationsProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostAutomationsProvider.swift; sourceTree = "<group>"; };
+		AA0000000000000000000009 /* AppModel+ClaudeCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+ClaudeCode.swift"; sourceTree = "<group>"; };
+		AA0000000000000000000010 /* ClaudeCodePresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeCodePresentation.swift; sourceTree = "<group>"; };
+		AA0000000000000000000011 /* ClaudePermissionModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudePermissionModel.swift; sourceTree = "<group>"; };
+		AA0000000000000000000012 /* ClaudePermissionBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudePermissionBanner.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		2701F19B4BB7EB11CA7AC97C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A4BF8817590E7B1E0A4C7A55 /* MuxHavenCore in Frameworks */,
+				57892ACABEB26096E99640E3 /* MuxHavenIngress in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CCD5A61770D566BE2FCBB5CB /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3841DF8907166C8BCC93C21A /* MuxHavenCore in Frameworks */,
+				FA087BFA24D2BDADAC42562D /* MuxHavenHost in Frameworks */,
+				A5FAF21DD2FD41C031D42ACD /* MuxHavenIngress in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EB913586F08C67E4BA3EB50A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FAD81CC4FCEF205ABF3A5C97 /* MuxHavenCore in Frameworks */,
+				7238A4186EC5AC9C887C97A5 /* MuxHavenHost in Frameworks */,
+				D34E493A81C7878BC7119090 /* SwiftTerm in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA0000000000000000000001 /* Automations */ = {
+			isa = PBXGroup;
+			children = (
+				AA0000000000000000000003 /* AutomationsPresentation.swift */,
+				AA0000000000000000000005 /* AutomationsModel.swift */,
+				AA0000000000000000000004 /* AutomationsEditorModel.swift */,
+				AA0000000000000000000006 /* AutomationsView.swift */,
+				AA0000000000000000000007 /* AutomationsEditorView.swift */,
+				AA0000000000000000000008 /* HostAutomationsProvider.swift */,
+			);
+			path = Automations;
+			sourceTree = "<group>";
+		};
+
+		02445CBB18E4371AF9D64F80 /* Terminal */ = {
+			isa = PBXGroup;
+			children = (
+				544BF8D3C1F0FBF52125D8D0 /* TerminalAttachmentView.swift */,
+				545B7AD87A286AE7A3328A97 /* TerminalPerformanceTrace.swift */,
+				6FC1DDEE41C079B645D68369 /* TerminalProfile.swift */,
+			);
+			path = Terminal;
+			sourceTree = "<group>";
+		};
+		38571B40D88DE12FB2CE0054 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				7729FE11B8328B7C5F523A63 /* MuxHaven_MuxHavenMac.bundle */,
+				D9C8B24A1A5DC6569FF90DC6 /* muxhaven-hook */,
+				FC9FBAAB150CB855B4DD4B70 /* muxhaven-host */,
+				BA37C1C66B801772E038BD71 /* MuxHaven.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		40276AC6AFC2718A00D94E66 /* Notifications */ = {
+			isa = PBXGroup;
+			children = (
+				35AC3825C47145F3C6779640 /* AttentionNotifier.swift */,
+			);
+			path = Notifications;
+			sourceTree = "<group>";
+		};
+		44734B0DAA825AC5A05E640E /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				00185763A8AC28490930886B /* Localizable.strings */,
+				A1A222C80F1D6F9CDC704704 /* ThirdParty */,
+			);
+			name = Resources;
+			path = ../Apps/MuxHavenMac/Resources;
+			sourceTree = "<group>";
+		};
+		62DFD49C364B3D582C9CD586 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				8F1858B96B41018A6F36890E /* ChangesPanel.swift */,
+				AA0000000000000000000012 /* ClaudePermissionBanner.swift */,
+				DE6C4A67119E3FC9F7103F41 /* FolderPicker.swift */,
+				86D8028E4BCC9326B5964474 /* HarnessMark.swift */,
+				7F19BEAB64C1765E7385F4C7 /* HarnessMarkShapes.swift */,
+				C7588306AE54ADE7FC45282E /* HomeView.swift */,
+				06FB65B3A6760F1C2E2D8153 /* HostRuntimeSettings.swift */,
+				2EF48E3818F3DD8D900E8091 /* HostUpgradeReview.swift */,
+				E85F9FD7A3007D7D5BAFEDDE /* ItemDragPreview.swift */,
+				ACC1430B241C29A12A5E281D /* LaunchPanel.swift */,
+				23771406C36295203FBA2424 /* MainWindowToolbar.swift */,
+				884D1707C4C6206327463672 /* NightSlate.swift */,
+				5C17CBB84D88C78445B18CDB /* NoticeBar.swift */,
+				A800AEB6212FD51D579C351B /* OpenCodeConfigurationFilePicker.swift */,
+				B838FC5C32BA6B97F67FF8F1 /* OpenCodeConfigurationPicker.swift */,
+				5A9FBC7B3FAAD284212DFE5E /* OpenCodeConfigurationSettings.swift */,
+				1231C9AE1AA97DFB88070E9C /* OpenCodeNativeTabStrip.swift */,
+				9E294B7C4804677B4A74311C /* ProjectOrderDrop.swift */,
+				92622C20985DE4EB973BEB36 /* QuickSwitchPanel.swift */,
+				3C88EB3D66F2E6C3558D7E56 /* ReadOnlyDiffView.swift */,
+				EADBA5EAF48940535B22F77D /* RecoveryForm.swift */,
+				4A08FE928B5237493407902C /* SessionOrderDrop.swift */,
+				9BDAF41BF4D76315E0889C1D /* SessionPageView.swift */,
+				418B2866AA5DDAF0D23FE995 /* SessionStatusPopover.swift */,
+				5E787A3C545FB52D53585B49 /* SessionVisuals.swift */,
+				91D38537D784EEEB7F1F13FE /* SettingsView.swift */,
+				20FCC2A4E3C6441DA3531F8F /* SidebarProjectHeader.swift */,
+				FA562952EC38473D590F299B /* SidebarReveal.swift */,
+				C99375C377D10AA8077543F8 /* SidebarSelection.swift */,
+				0CFF95EDD2CEC4F2B0C05F9E /* SidebarTitlebar.swift */,
+				236CF7F5CB69A62F8BB1B0D0 /* SidebarView.swift */,
+				F435759667548C48AC506FE4 /* SSHObservationView.swift */,
+				DB24AC3436E75E9671EAA4DD /* StatusIndicator.swift */,
+				0C0211FFB26ABE87010C67E0 /* StatusIndicatorSpec.swift */,
+				A287530C369947C9F70C4F02 /* StatusSymbol.swift */,
+				48F5E8CD78D9262477DCAB90 /* WorkspaceDeletionSheet.swift */,
+				0173D6413F1E515B0A3F1FD7 /* WorkspaceEditor.swift */,
+				FF3DFE6979304C777819F0B4 /* WorktreeLaunchControls.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		700BA4D520838922AD9A0246 /* Demo */ = {
+			isa = PBXGroup;
+			children = (
+				DE1975B4C963692C5161D175 /* DemoTerminalHost.swift */,
+			);
+			path = Demo;
+			sourceTree = "<group>";
+		};
+		788E60E5D429A401DAF86282 /* MuxHavenHook */ = {
+			isa = PBXGroup;
+			children = (
+				FF254C38F489644990E20A35 /* main.swift */,
+			);
+			name = MuxHavenHook;
+			path = ../Apps/MuxHavenHook;
+			sourceTree = "<group>";
+		};
+		8590051DFCF8E029AC276CE9 /* MuxHavenMac */ = {
+			isa = PBXGroup;
+			children = (
+				85BDB66B8311604D16FD014A /* AppDelegate.swift */,
+				536981FB58AAC83B16EB8FBB /* AppModel.swift */,
+				C0FB771F54E9BE713021259D /* AppModel+Attention.swift */,
+				EBB2DEC9C5C444C7120D8340 /* AppModel+BranchRefresh.swift */,
+				AA0000000000000000000009 /* AppModel+ClaudeCode.swift */,
+				C5526DEE3B2B9DC8D7CBA5DE /* AppModel+Conversation.swift */,
+				B5F52DB327C1174466CED2FA /* AppModel+HostUpgrades.swift */,
+				9EF09BDC84BA52F647F53AF5 /* AppModel+OpenCodeConfigurations.swift */,
+				E8B312FF83B4ACAB96CD273C /* AppModel+OpenCodeTabs.swift */,
+				6D6EDEFDEC2682047E8A5B0D /* AppModel+Organization.swift */,
+				BC761282DB5FB5ECF42F35D5 /* AppModel+ProjectOrder.swift */,
+				B9B0AD9F8E8D8226A4353B9E /* AppModel+QuickSwitch.swift */,
+				4ECCC9A4AC77886F6B2E5FE9 /* AppModel+RepositoryReview.swift */,
+				E77AC57BE558E726CABFCF42 /* AppModel+SessionControl.swift */,
+				A4D9AB5FFA39A3622505AF56 /* AppModel+SessionOrder.swift */,
+				450886380F4AD5B0EB66C6A0 /* AppModel+Window.swift */,
+				B85554F31C1B2ADCBE424D13 /* AppModel+WorktreeLaunch.swift */,
+				16B3C261B8DAA05F63FEFF5C /* BackgroundHostService.swift */,
+				AA0000000000000000000010 /* ClaudeCodePresentation.swift */,
+				AA0000000000000000000011 /* ClaudePermissionModel.swift */,
+				A39597298462F30BC6B719A2 /* ContentView.swift */,
+				F131E06FE7FAC17C1FCB96B1 /* ExternalEditor.swift */,
+				A64FEFA44FC4C5F7C1A76900 /* HostDistributionProvenance.swift */,
+				7C0D61ADA27A50D1B570068D /* HostLifecycleController.swift */,
+				801385FB9FEC2E8CAF98D408 /* HostRuntimeDeployment.swift */,
+				E04CCF903350BE2252E72848 /* HostServiceProcessLauncher.swift */,
+				A26C8637970D1CDDDC4EA394 /* MuxHavenMacApp.swift */,
+				466B96FB41E7FC65F5AFC02A /* QuickSwitchModel.swift */,
+				8E7C9E5424485E8275BF341A /* RecoveryFormModel.swift */,
+				0CD7EF4F2928CF120E51B429 /* RepositoryReviewModel.swift */,
+				F55CA12E2CC8ACD2F3084F5A /* SessionPresentationStore.swift */,
+				DEFF63F3931010B3185E986D /* SSHObservationClient.swift */,
+				CEBD89EE9661CE988CB5B276 /* SSHObservationModel.swift */,
+				6EBF837413595FEEF3B61C1C /* Strings.swift */,
+				AA0000000000000000000002 /* AppModel+Automations.swift */,
+				AA0000000000000000000001 /* Automations */,
+				57C53CAE14B5ED28FC28241D /* WorktreeLaunchModel.swift */,
+				B0B26DFFEF4C3D3E69F765E1 /* Conversation */,
+				700BA4D520838922AD9A0246 /* Demo */,
+				40276AC6AFC2718A00D94E66 /* Notifications */,
+				02445CBB18E4371AF9D64F80 /* Terminal */,
+				62DFD49C364B3D582C9CD586 /* Views */,
+			);
+			name = MuxHavenMac;
+			path = ../Apps/MuxHavenMac;
+			sourceTree = "<group>";
+		};
+		A1A222C80F1D6F9CDC704704 /* ThirdParty */ = {
+			isa = PBXGroup;
+			children = (
+				4C745A122E96E7B84B6FC5AE /* Lucide-LICENSE.txt */,
+				01F9DD364A1CAE605460B5D1 /* lucide-loader-circle.svg */,
+				F693457CA26D6C2BB3EAA038 /* Lucide-NOTICE.md */,
+			);
+			path = ThirdParty;
+			sourceTree = "<group>";
+		};
+		B0B26DFFEF4C3D3E69F765E1 /* Conversation */ = {
+			isa = PBXGroup;
+			children = (
+				D31AFBC7C9FF8E1CA769F1EA /* ConversationBottomArea.swift */,
+				3DD225593D4208D8460A4711 /* ConversationCommandPalette.swift */,
+				013DF93FA97A2CF3C3A3B97C /* ConversationComposerModel.swift */,
+				A4B3E1C54B7E31DF23BC0C53 /* ConversationMarkdown.swift */,
+				7435B2CA118EFECA09C614D5 /* ConversationModel.swift */,
+				385208C4E7F28A402E725790 /* ConversationPage.swift */,
+				48A4A66BDCEFC5F73BA3646B /* ConversationRowViews.swift */,
+				5CD405D2F6E2F235382D76F7 /* ConversationTimelineView.swift */,
+			);
+			path = Conversation;
+			sourceTree = "<group>";
+		};
+		E7A5F4D620718E36540908FE = {
+			isa = PBXGroup;
+			children = (
+				813546899F86C811E4C87B61 /* MuxHaven package */,
+				D313593D610129BA5CA0269B /* MuxHavenHost.plist */,
+				788E60E5D429A401DAF86282 /* MuxHavenHook */,
+				ECE18FC0B2578E65517526BF /* MuxHavenHostService */,
+				8590051DFCF8E029AC276CE9 /* MuxHavenMac */,
+				44734B0DAA825AC5A05E640E /* Resources */,
+				38571B40D88DE12FB2CE0054 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		ECE18FC0B2578E65517526BF /* MuxHavenHostService */ = {
+			isa = PBXGroup;
+			children = (
+				F8B90DD219C5C0BD57065088 /* HostServiceCommand.swift */,
+				2A1AC9D063B36653A8279014 /* MuxHavenHostService.swift */,
+			);
+			name = MuxHavenHostService;
+			path = ../Apps/MuxHavenHostService;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		16694E456B023C33F8157069 /* muxhaven-host */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AFB307CC14602C215BCA16BE /* Build configuration list for PBXNativeTarget "muxhaven-host" */;
+			buildPhases = (
+				071396510D256F4D9E59E1FE /* Sources */,
+				CCD5A61770D566BE2FCBB5CB /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "muxhaven-host";
+			packageProductDependencies = (
+				738BF3C1943918A0C1A9D3CE /* MuxHavenCore */,
+				CA6C85C6CBD3B30055D564E6 /* MuxHavenHost */,
+				3AFC95DFC6572098779068BE /* MuxHavenIngress */,
+			);
+			productName = "muxhaven-host";
+			productReference = FC9FBAAB150CB855B4DD4B70 /* muxhaven-host */;
+			productType = "com.apple.product-type.tool";
+		};
+		842F3BD75FA2CABD6289C0F0 /* muxhaven-hook */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0163023D55D17042B113AAB3 /* Build configuration list for PBXNativeTarget "muxhaven-hook" */;
+			buildPhases = (
+				0A56453C3B049976826B0DF9 /* Sources */,
+				2701F19B4BB7EB11CA7AC97C /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "muxhaven-hook";
+			packageProductDependencies = (
+				A5F2C0BB29BAA9A3F0236CF9 /* MuxHavenCore */,
+				9C6153E4AA31614E8F7A3D98 /* MuxHavenIngress */,
+			);
+			productName = "muxhaven-hook";
+			productReference = D9C8B24A1A5DC6569FF90DC6 /* muxhaven-hook */;
+			productType = "com.apple.product-type.tool";
+		};
+		AE7A3D2D93625799523FADEC /* MuxHaven */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8C96C83B721ECEF69A318278 /* Build configuration list for PBXNativeTarget "MuxHaven" */;
+			buildPhases = (
+				8DA4B4A690D0B4E090B08F37 /* Sources */,
+				4D49434F4AEDB8AF79D7E798 /* CopyFiles */,
+				EB913586F08C67E4BA3EB50A /* Frameworks */,
+				449E06652357456C06C94A3C /* Embed Dependencies */,
+				C3750CA4D71FEB46B661B015 /* Embed Dependencies */,
+				C0ECAEE3B221D76AE70C7721 /* Embed Dependencies */,
+				AA01A5B9994FCAA3B37B5D29 /* Decode committed application icon */,
+				3EF858094F419E74EAF75A04 /* Assemble Host support app and pinned observation helper */,
+				7AA8250525EF9381C8C6CE83 /* Record verified Cloud archive source */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D756B322A50872566E76E6D7 /* PBXTargetDependency */,
+				5DDE0A259AD372B25CEA5F75 /* PBXTargetDependency */,
+				7E1FA23A773F47D930170CD7 /* PBXTargetDependency */,
+			);
+			name = MuxHaven;
+			packageProductDependencies = (
+				091D873969EA1EBAF764E3CE /* MuxHavenCore */,
+				E4F4B663A78DFAD14FEE8D0E /* MuxHavenHost */,
+				6DC90A6AEF99FE84CDDBD511 /* SwiftTerm */,
+			);
+			productName = MuxHaven;
+			productReference = BA37C1C66B801772E038BD71 /* MuxHaven.app */;
+			productType = "com.apple.product-type.application";
+		};
+		E620479B99F0F53B455C5FF6 /* MuxHaven_MuxHavenMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CBB9EB71FD220C42449CB7B0 /* Build configuration list for PBXNativeTarget "MuxHaven_MuxHavenMac" */;
+			buildPhases = (
+				B789D6FCDDB2EEAF4C79D0A4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MuxHaven_MuxHavenMac;
+			packageProductDependencies = (
+			);
+			productName = MuxHaven_MuxHavenMac;
+			productReference = 7729FE11B8328B7C5F523A63 /* MuxHaven_MuxHavenMac.bundle */;
+			productType = "com.apple.product-type.bundle";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A8A3A36D54D3157B5B00D24E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2630;
+				TargetAttributes = {
+					16694E456B023C33F8157069 = {
+						DevelopmentTeam = XD63JV858G;
+						ProvisioningStyle = Automatic;
+					};
+					842F3BD75FA2CABD6289C0F0 = {
+						DevelopmentTeam = XD63JV858G;
+						ProvisioningStyle = Automatic;
+					};
+					AE7A3D2D93625799523FADEC = {
+						DevelopmentTeam = XD63JV858G;
+						ProvisioningStyle = Automatic;
+					};
+					E620479B99F0F53B455C5FF6 = {
+						DevelopmentTeam = XD63JV858G;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 27FEB9C8BCC8326A919128D1 /* Build configuration list for PBXProject "MuxHaven" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				"zh-Hans",
+			);
+			mainGroup = E7A5F4D620718E36540908FE;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				985F344333988726FF8DCC11 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
+				1B6A4313E4C3E84AC5BE978E /* XCLocalSwiftPackageReference ".." */,
+			);
+			preferredProjectObjectVersion = 90;
+			productRefGroup = 38571B40D88DE12FB2CE0054 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AE7A3D2D93625799523FADEC /* MuxHaven */,
+				E620479B99F0F53B455C5FF6 /* MuxHaven_MuxHavenMac */,
+				842F3BD75FA2CABD6289C0F0 /* muxhaven-hook */,
+				16694E456B023C33F8157069 /* muxhaven-host */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B789D6FCDDB2EEAF4C79D0A4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9FEA5D4E400E990E1F3952BA /* Localizable.strings in Resources */,
+				0BF5AC970BA9604F8AC3AD08 /* Lucide-LICENSE.txt in Resources */,
+				44C80E90F95FB2EA44339838 /* Lucide-NOTICE.md in Resources */,
+				34C83EA7E61EEB2B6C16D49D /* lucide-loader-circle.svg in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		3EF858094F419E74EAF75A04 /* Assemble Host support app and pinned observation helper */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../Apps/MuxHavenHostService",
+				"$(SRCROOT)/../Apps/MuxHavenHook",
+				"$(SRCROOT)/../Packages/MuxHavenCore",
+				"$(SRCROOT)/../Packages/MuxHavenHost",
+				"$(SRCROOT)/../Packages/MuxHavenIngress",
+				"$(SRCROOT)/../Packages/CSQLite",
+				"$(SRCROOT)/../Package.swift",
+				"$(SRCROOT)/../Package.resolved",
+				"$(SRCROOT)/../build/rust-observe/cloud/muxhaven-observe",
+				"$(SRCROOT)/../scripts/app/assemble-host-runtime.sh",
+				"$(SRCROOT)/../scripts/app/check-observe-helper.py",
+				"$(SRCROOT)/../scripts/app/host-build-manifest.py",
+				"$(SRCROOT)/../scripts/app/HostRuntime-Info.plist",
+				"$(SRCROOT)/../scripts/app/MuxHavenHost.plist",
+				"$(SRCROOT)/../scripts/app/write-host-settings.py",
+				"$(SRCROOT)/embed-observe-helper.sh",
+				"$(SRCROOT)/MuxHavenHost.plist",
+			);
+			name = "Assemble Host support app and pinned observation helper";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/MuxHavenHostRuntime.app/Contents/Resources/host-build.json",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/muxhaven-observe",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "#!/bin/bash\n# Build-phase owner for the nested, independent Host support app.\n#\n# Xcode compiles the Host and Hook targets and embeds them in the desktop app.\n# This phase then uses Task 2's manifest generator and Task 3's assembler with\n# the native build's own effective settings. The nested app carries its own\n# host-build.json, launch agent and resources; it never inherits the desktop's\n# release-source.json or runtime-build.json. At the end of this phase the\n# desktop's pinned Rust observation helper is embedded and signed by the\n# separate embed-observe-helper.sh path; it never enters this support runtime or\n# its Host build key.\n# Archive tool products may be symlinks;\n# use the regular copies Xcode has already embedded at TARGET_BUILD_DIR instead.\n# When Xcode signs the outer desktop after this phase, the nested support app must\n# already be sealed inside-out; the later Developer ID re-sign remains separate.\nset -euo pipefail\nexport PATH=/usr/bin:/bin:/usr/sbin:/sbin\numask 077\nfail() { printf 'Refusing %s\\n' \"$*\" >&2; exit 1; }\ntest ! -L \"${BASH_SOURCE[0]}\" || fail 'a symlinked support-app build phase'\ntest -n \"${SRCROOT:-}\" && test -n \"${TARGET_BUILD_DIR:-}\" \\\n    && test -n \"${CONTENTS_FOLDER_PATH:-}\" && test -n \"${TARGET_TEMP_DIR:-}\" \\\n    && test -n \"${CONFIGURATION:-}\" && test -n \"${MACOSX_DEPLOYMENT_TARGET:-}\" \\\n    && test -n \"${SWIFT_VERSION:-}\" \\\n    || fail 'a missing Xcode build setting for the Host support app'\nrepository=$(cd -P \"${SRCROOT}/..\" && pwd -P)\ninstall_root=$(cd -P \"$TARGET_BUILD_DIR\" && pwd -P)\ncontents=\"$install_root/$CONTENTS_FOLDER_PATH\"\ncase \"/$CONTENTS_FOLDER_PATH/\" in\n    //*|*/../*|*/./*) fail \"an unsafe desktop contents path: $CONTENTS_FOLDER_PATH\" ;;\nesac\noutput=\"$contents/Helpers/MuxHavenHostRuntime.app\"\ncase \"$output\" in\n    \"$install_root\"/*/Helpers/MuxHavenHostRuntime.app) ;;\n    *) fail \"unexpected Host support app path: $output\" ;;\nesac\nparent=$(dirname \"$output\")\nfor directory in \"$install_root/${CONTENTS_FOLDER_PATH%/*}\" \"$contents\" \\\n                 \"$contents/MacOS\" \"$parent\" \"$TARGET_TEMP_DIR\"; do\n    test -d \"$directory\" && test ! -L \"$directory\" && test -O \"$directory\" \\\n        || fail \"an unsafe Host support app input directory: $directory\"\ndone\nfor executable in \"$contents/MacOS/muxhaven-host\" \"$contents/Helpers/muxhaven-hook\"; do\n    test -f \"$executable\" && test -x \"$executable\" && test ! -L \"$executable\" \\\n        && test -O \"$executable\" || fail \"an unsafe embedded executable: $executable\"\ndone\narchitecture=${ARCHS:-}\ncase \"$architecture\" in\n    arm64) ;;\n    *) fail \"an unexpected Host architecture: $architecture\" ;;\nesac\n# Keep Task 3's strict flat-products contract without following Archive symlinks.\nproducts=$(mktemp -d \"$TARGET_TEMP_DIR/host-support-inputs.XXXXXXXX\")\ntrap '/bin/rm -rf \"$products\"' EXIT\n/bin/cp -P \"$contents/MacOS/muxhaven-host\" \"$products/muxhaven-host\"\n/bin/cp -P \"$contents/Helpers/muxhaven-hook\" \"$products/muxhaven-hook\"\nsettings=\"$TARGET_TEMP_DIR/host-settings.json\"\n/usr/bin/python3 \"$repository/scripts/app/write-host-settings.py\" \"$settings\" \\\n    --configuration \"$CONFIGURATION\" \\\n    --architecture \"$architecture\" \\\n    --minimum-os \"$MACOSX_DEPLOYMENT_TARGET\" \\\n    --swift-language-version \"$SWIFT_VERSION\" \\\n    --parse-as-library \\\n    || fail 'to write normalized Host build settings'\n# A previous incremental build may hold a stale key. Remove only this exact\n# build product so the assembler can publish the current immutable runtime.\nif test -e \"$output\" || test -L \"$output\"; then\n    test -d \"$output\" && test ! -L \"$output\" || fail \"an unsafe existing Host support app: $output\"\n    /bin/rm -rf \"$output\"\nfi\n/bin/bash \"$repository/scripts/app/assemble-host-runtime.sh\" \\\n    --repository \"$repository\" --products \"$products\" --output \"$output\" \\\n    --settings \"$settings\" --namespace org.muxhaven.local.app \\\n    || fail 'to assemble the Host support app'\n# Xcode automatically signs the outer desktop after this post-build phase, and\n# signing a tool executable does not seal the app bundle that contains it. Seal\n# the nested support app inside-out in the current build's signing context so an\n# archive never contains an unsigned support app. The separate Developer ID\n# re-sign in package-dmg.sh remains the release qualification step.\ncase \"${CODE_SIGNING_ALLOWED:-}\" in\n    NO)\n        # An explicitly unsigned build has no signing context; leave the future\n        # packaging re-sign required instead of inventing one here.\n        ;;\n    YES)\n        identity=${EXPANDED_CODE_SIGN_IDENTITY:-}\n        test -n \"$identity\" || fail 'a missing Xcode code-signing identity'\n        options=()\n        case \"${ENABLE_HARDENED_RUNTIME:-}\" in\n            YES|true|TRUE) options=(--options runtime) ;;\n        esac\n        for target in \"$output/Contents/Helpers/muxhaven-hook\" \\\n                      \"$output/Contents/MacOS/muxhaven-host\" \"$output\"; do\n            /usr/bin/codesign --force --sign \"$identity\" \\\n                ${options[@]+\"${options[@]}\"} \"$target\" \\\n                || fail \"to sign the Host support app target: $target\"\n            /usr/bin/codesign --verify --strict --verbose=2 \"$target\" \\\n                || fail \"to verify the signed Host support app target: $target\"\n        done\n        /usr/bin/codesign --verify --deep --strict --verbose=2 \"$output\" \\\n            || fail 'to verify the sealed Host support app'\n        ;;\n    *) fail 'an unexpected Xcode code-signing state for the Host support app' ;;\nesac\n# Require the staged desktop helper before Xcode seals the enclosing app.\ntest -f \"$repository/release/embed-observe-helper.sh\" && test ! -L \"$repository/release/embed-observe-helper.sh\" \\\n    || fail 'a missing pinned observation-helper embed phase'\n/bin/bash \"$repository/release/embed-observe-helper.sh\" \\\n    || fail 'to embed the pinned observation helper'\nprintf 'Assembled %s\\n' \"$output\"\n";
+			showEnvVarsInLog = 0;
+		};
+		7AA8250525EF9381C8C6CE83 /* Record verified Cloud archive source */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Record verified Cloud archive source";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/release-source.json",
+			);
+			runOnlyForDeploymentPostprocessing = 1;
+			shellPath = /bin/sh;
+			shellScript = "/usr/bin/python3 \"${SRCROOT}/write-source-provenance.py\"";
+			showEnvVarsInLog = 0;
+		};
+		AA01A5B9994FCAA3B37B5D29 /* Decode committed application icon */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../scripts/app/AppIcon.icns.base64",
+			);
+			name = "Decode committed application icon";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "#!/bin/sh\n# Decode the canonical committed icon before Xcode signs the finished app bundle.\nset -eu\nexport PATH=/usr/bin:/bin:/usr/sbin:/sbin\nicon_source=\"${SCRIPT_INPUT_FILE_0:?Missing icon input}\"\nicon_output=\"${SCRIPT_OUTPUT_FILE_0:?Missing icon output}\"\n/bin/mkdir -p \"$(/usr/bin/dirname \"$icon_output\")\"\n/usr/bin/base64 -D -i \"$icon_source\" -o \"$icon_output\"\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		071396510D256F4D9E59E1FE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BC21AC3F867B6DBD20321A49 /* HostServiceCommand.swift in Sources */,
+				CC5853435B82B9DC0817F794 /* MuxHavenHostService.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0A56453C3B049976826B0DF9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				718FB9E38405650C8584EDA9 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8DA4B4A690D0B4E090B08F37 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8EBDCD6B4EF001371A08A925 /* AppDelegate.swift in Sources */,
+				692708493158A06C6E6B29F2 /* AppModel+Attention.swift in Sources */,
+				9D3E6740ACEF1A845960430C /* AppModel+BranchRefresh.swift in Sources */,
+				AB0000000000000000000009 /* AppModel+ClaudeCode.swift in Sources */,
+				866EBA9739F0B39F73E74EC2 /* AppModel+Conversation.swift in Sources */,
+				41B64B11DD4A70DBCAFA2391 /* AppModel+HostUpgrades.swift in Sources */,
+				47ABE57945B2B0BA5756DE8B /* AppModel+OpenCodeConfigurations.swift in Sources */,
+				D64BB97E6E5EEF83D18AA436 /* AppModel+OpenCodeTabs.swift in Sources */,
+				6AE6420DDC442F77A8B791D9 /* AppModel+Organization.swift in Sources */,
+				26489379EAA8D38CC6F393BF /* AppModel+ProjectOrder.swift in Sources */,
+				C39543ABDE57F2808E59D1DB /* AppModel+QuickSwitch.swift in Sources */,
+				0CB61851D8671EC86167F020 /* AppModel+RepositoryReview.swift in Sources */,
+				9AA696B2BF5EB1FE6DF753A6 /* AppModel+SessionControl.swift in Sources */,
+				0FCFF88D0E2A56BDFF493375 /* AppModel+SessionOrder.swift in Sources */,
+				397084FD225E0FE65FCD4E9E /* AppModel+Window.swift in Sources */,
+				A1C1D82BF5A7EDFF646CB781 /* AppModel+WorktreeLaunch.swift in Sources */,
+				7A542D3B5C272E42E4848431 /* AppModel.swift in Sources */,
+				473096F5BEBA2C0052D5422D /* AttentionNotifier.swift in Sources */,
+				31F21AEC80BE6CD64F215293 /* BackgroundHostService.swift in Sources */,
+				A6FE398F04DEA90F112B0617 /* ChangesPanel.swift in Sources */,
+				AB0000000000000000000010 /* ClaudeCodePresentation.swift in Sources */,
+				AB0000000000000000000012 /* ClaudePermissionBanner.swift in Sources */,
+				AB0000000000000000000011 /* ClaudePermissionModel.swift in Sources */,
+				B58EE82B6AE92FBD1A347773 /* ContentView.swift in Sources */,
+				DA5F692BA9B7FD1604CF8309 /* ConversationBottomArea.swift in Sources */,
+				AC8CE239DD79AA11A2FED558 /* ConversationCommandPalette.swift in Sources */,
+				BF9281853B5872D4BDE308F0 /* ConversationComposerModel.swift in Sources */,
+				086D51BF6F243B1AF7543166 /* ConversationMarkdown.swift in Sources */,
+				0409513375747BB9858F1CD2 /* ConversationModel.swift in Sources */,
+				B5C2D10BD7F2496CAC69C3EE /* ConversationPage.swift in Sources */,
+				36C88B31053B57A7C964A172 /* ConversationRowViews.swift in Sources */,
+				35016F2F2C2A412BE401331D /* ConversationTimelineView.swift in Sources */,
+				01CC9A80741FF6B79C7BC026 /* DemoTerminalHost.swift in Sources */,
+				17817D419241DCC986515D6B /* ExternalEditor.swift in Sources */,
+				BF4D814C92F1F4A7E293C527 /* FolderPicker.swift in Sources */,
+				30ADD189B4B9B6E4CDF02517 /* HarnessMark.swift in Sources */,
+				B1F5FE26225E2E79D2BB6EF1 /* HarnessMarkShapes.swift in Sources */,
+				DE914ECE281A3B11E0508F7A /* HomeView.swift in Sources */,
+				AD5BFD9006ADE416FAA76F22 /* HostDistributionProvenance.swift in Sources */,
+				65928C6F3355881518D82275 /* HostLifecycleController.swift in Sources */,
+				E7AC0D8AD740FF13F6E11FE3 /* HostRuntimeDeployment.swift in Sources */,
+				629C062C717D75EA551044D9 /* HostRuntimeSettings.swift in Sources */,
+				C73227BD63A011684154108F /* HostServiceProcessLauncher.swift in Sources */,
+				4ED37D6270FF715B365DB505 /* HostUpgradeReview.swift in Sources */,
+				4FA0878CC35AB285CB29DA06 /* ItemDragPreview.swift in Sources */,
+				15AB49F550DFBE728FEA5132 /* LaunchPanel.swift in Sources */,
+				44D08A6D1CE35CBFEA764CC6 /* MainWindowToolbar.swift in Sources */,
+				9F3F7F56AF6120E48AF5399C /* MuxHavenMacApp.swift in Sources */,
+				EE443431B32E650CF376BC34 /* NightSlate.swift in Sources */,
+				3090E2A04E07DAFB6BFB1D92 /* NoticeBar.swift in Sources */,
+				01918CDED9A64DA5E8D42921 /* OpenCodeConfigurationFilePicker.swift in Sources */,
+				B0CD65BB2E01BBA1987A0929 /* OpenCodeConfigurationPicker.swift in Sources */,
+				3D33BB3F751F2B8218B2D397 /* OpenCodeConfigurationSettings.swift in Sources */,
+				6F9416178871ABE1AE9950DA /* OpenCodeNativeTabStrip.swift in Sources */,
+				DF325A42F0AE55BF05276A3D /* ProjectOrderDrop.swift in Sources */,
+				B93392D363B2B2530DE364E3 /* QuickSwitchModel.swift in Sources */,
+				35B064598AD93AAE502B1BAD /* QuickSwitchPanel.swift in Sources */,
+				B0DC9ACF7DE88334E9DEC073 /* ReadOnlyDiffView.swift in Sources */,
+				A4E02D81CE69DBD431918D36 /* RecoveryForm.swift in Sources */,
+				35B0ABC38CEE9EEEA426371E /* RecoveryFormModel.swift in Sources */,
+				C2CD70607A4A4EFC4FA63EE3 /* RepositoryReviewModel.swift in Sources */,
+				5A91DCF3CD6A3B8172F050F9 /* SSHObservationClient.swift in Sources */,
+				DE36CAE8ACF8D9B6B2F4518F /* SSHObservationModel.swift in Sources */,
+				46E06E4C3120EC48EF4DEBA6 /* SSHObservationView.swift in Sources */,
+				55DB6E39B50DB139A8F48787 /* SessionOrderDrop.swift in Sources */,
+				74CB1C5D296F3F89617006FD /* SessionPageView.swift in Sources */,
+				7955BE99B3A69AA86A00EF68 /* SessionPresentationStore.swift in Sources */,
+				C55A304742CC9E6FC890D352 /* SessionStatusPopover.swift in Sources */,
+				7DD0CC2E8EB9AE855115D5B3 /* SessionVisuals.swift in Sources */,
+				1E212D8DEB98B47B2AE1C47F /* SettingsView.swift in Sources */,
+				A2C4DB3FFF7871F6643BE5E9 /* SidebarProjectHeader.swift in Sources */,
+				3D380B016E7BAF8A34300B63 /* SidebarReveal.swift in Sources */,
+				24B8C2EC17E4C29BDF20294D /* SidebarSelection.swift in Sources */,
+				CEA16BD5EC492560D87AB7C0 /* SidebarTitlebar.swift in Sources */,
+				DAF3848E880ABAFFE5A9393D /* SidebarView.swift in Sources */,
+				642EF90FE724CC63CFDA08F3 /* StatusIndicator.swift in Sources */,
+				A568B5ECDB2DC9ECC72E578A /* StatusIndicatorSpec.swift in Sources */,
+				B2B407238660E128618BF296 /* StatusSymbol.swift in Sources */,
+				781C3F4DF098A2154C66FC83 /* Strings.swift in Sources */,
+				AB0000000000000000000002 /* AppModel+Automations.swift in Sources */,
+				AB0000000000000000000003 /* AutomationsPresentation.swift in Sources */,
+				AB0000000000000000000004 /* AutomationsEditorModel.swift in Sources */,
+				AB0000000000000000000005 /* AutomationsModel.swift in Sources */,
+				AB0000000000000000000006 /* AutomationsView.swift in Sources */,
+				AB0000000000000000000007 /* AutomationsEditorView.swift in Sources */,
+				AB0000000000000000000008 /* HostAutomationsProvider.swift in Sources */,
+				DDFEC4057DBBA53424FECB3A /* TerminalAttachmentView.swift in Sources */,
+				8DAAA7548E7779C68F46A392 /* TerminalPerformanceTrace.swift in Sources */,
+				C85D106B56491D50718064C5 /* TerminalProfile.swift in Sources */,
+				69DE38D7DDA6348135C3E06C /* WorkspaceDeletionSheet.swift in Sources */,
+				D5993DC67176D535C52EC01A /* WorkspaceEditor.swift in Sources */,
+				D0ADABBC60822D862CF3DEF0 /* WorktreeLaunchControls.swift in Sources */,
+				97B479F8C88616A96438A1E7 /* WorktreeLaunchModel.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		5DDE0A259AD372B25CEA5F75 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 842F3BD75FA2CABD6289C0F0 /* muxhaven-hook */;
+			targetProxy = 666ABE4CCFC73ABF33F78779 /* PBXContainerItemProxy */;
+		};
+		7E1FA23A773F47D930170CD7 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E620479B99F0F53B455C5FF6 /* MuxHaven_MuxHavenMac */;
+			targetProxy = 6A1F2A1A7AF3BC7919193F06 /* PBXContainerItemProxy */;
+		};
+		D756B322A50872566E76E6D7 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 16694E456B023C33F8157069 /* muxhaven-host */;
+			targetProxy = C3E083B63FC04F3B2CBAD768 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		00185763A8AC28490930886B /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				C9609A334C00C68BC3FA5CCC /* en */,
+				D9CD4C5E631BEE1AFFC4A787 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
+/* Begin XCBuildConfiguration section */
+		04A7CA3F49FD2A43A08F0F83 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				EXECUTABLE_NAME = MuxHavenMac;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				INSTALL_PATH = "$(LOCAL_APPS_DIR)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app;
+				PRODUCT_MODULE_NAME = MuxHavenMac;
+				PRODUCT_NAME = MuxHaven;
+				SDKROOT = macosx;
+				SKIP_INSTALL = NO;
+			};
+			name = Debug;
+		};
+		2E0F45A95E30529F88B75EBA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_SWIFT_FLAGS = "$(inherited) -parse-as-library";
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app.host;
+				PRODUCT_MODULE_NAME = MuxHavenHostService;
+				PRODUCT_NAME = "muxhaven-host";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		2E56ACC5B452ED1C70511E08 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app.hook;
+				PRODUCT_MODULE_NAME = MuxHavenHook;
+				PRODUCT_NAME = "muxhaven-hook";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		4CAAB13A75EB96B02366E271 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_SWIFT_FLAGS = "$(inherited) -parse-as-library";
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app.host;
+				PRODUCT_MODULE_NAME = MuxHavenHostService;
+				PRODUCT_NAME = "muxhaven-host";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		6F4E0705033A59341227A20F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CONTENTS_FOLDER_PATH = "$(WRAPPER_NAME)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Resources-Info.plist";
+				INFOPLIST_PATH = "$(CONTENTS_FOLDER_PATH)/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app.resources;
+				PRODUCT_NAME = MuxHaven_MuxHavenMac;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				UNLOCALIZED_RESOURCES_FOLDER_PATH = "$(CONTENTS_FOLDER_PATH)";
+			};
+			name = Debug;
+		};
+		83C545A453185946DF9E86DA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = XD63JV858G;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_PACKAGE_NAME = "$(SRCROOT:dir:standardizepath:file:lower:c99extidentifier)";
+				SWIFT_VERSION = 6.0;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Debug;
+		};
+		9A73B85D48C97FEF7E14205B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				EXECUTABLE_NAME = MuxHavenMac;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				INSTALL_PATH = "$(LOCAL_APPS_DIR)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app;
+				PRODUCT_MODULE_NAME = MuxHavenMac;
+				PRODUCT_NAME = MuxHaven;
+				SDKROOT = macosx;
+				SKIP_INSTALL = NO;
+			};
+			name = Release;
+		};
+		9EFD4487F67877EE8B5C0788 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = XD63JV858G;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_PACKAGE_NAME = "$(SRCROOT:dir:standardizepath:file:lower:c99extidentifier)";
+				SWIFT_VERSION = 6.0;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Release;
+		};
+		E1BFCC78FAF05720613FD3B9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app.hook;
+				PRODUCT_MODULE_NAME = MuxHavenHook;
+				PRODUCT_NAME = "muxhaven-hook";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		FE4810A0F9603F51493B1001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CONTENTS_FOLDER_PATH = "$(WRAPPER_NAME)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Resources-Info.plist";
+				INFOPLIST_PATH = "$(CONTENTS_FOLDER_PATH)/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.muxhaven.local.app.resources;
+				PRODUCT_NAME = MuxHaven_MuxHavenMac;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				UNLOCALIZED_RESOURCES_FOLDER_PATH = "$(CONTENTS_FOLDER_PATH)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0163023D55D17042B113AAB3 /* Build configuration list for PBXNativeTarget "muxhaven-hook" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2E56ACC5B452ED1C70511E08 /* Debug */,
+				E1BFCC78FAF05720613FD3B9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		27FEB9C8BCC8326A919128D1 /* Build configuration list for PBXProject "MuxHaven" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				83C545A453185946DF9E86DA /* Debug */,
+				9EFD4487F67877EE8B5C0788 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		8C96C83B721ECEF69A318278 /* Build configuration list for PBXNativeTarget "MuxHaven" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				04A7CA3F49FD2A43A08F0F83 /* Debug */,
+				9A73B85D48C97FEF7E14205B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AFB307CC14602C215BCA16BE /* Build configuration list for PBXNativeTarget "muxhaven-host" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2E0F45A95E30529F88B75EBA /* Debug */,
+				4CAAB13A75EB96B02366E271 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CBB9EB71FD220C42449CB7B0 /* Build configuration list for PBXNativeTarget "MuxHaven_MuxHavenMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6F4E0705033A59341227A20F /* Debug */,
+				FE4810A0F9603F51493B1001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		1B6A4313E4C3E84AC5BE978E /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		985F344333988726FF8DCC11 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/bigtomcat6/SwiftTerm";
+			requirement = {
+				kind = revision;
+				revision = 2f757cbc0ead70a690fcf8c9776a32ed679314f1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		091D873969EA1EBAF764E3CE /* MuxHavenCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenCore;
+		};
+		3AFC95DFC6572098779068BE /* MuxHavenIngress */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenIngress;
+		};
+		6DC90A6AEF99FE84CDDBD511 /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 985F344333988726FF8DCC11 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
+		};
+		738BF3C1943918A0C1A9D3CE /* MuxHavenCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenCore;
+		};
+		9C6153E4AA31614E8F7A3D98 /* MuxHavenIngress */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenIngress;
+		};
+		A5F2C0BB29BAA9A3F0236CF9 /* MuxHavenCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenCore;
+		};
+		CA6C85C6CBD3B30055D564E6 /* MuxHavenHost */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenHost;
+		};
+		E4F4B663A78DFAD14FEE8D0E /* MuxHavenHost */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MuxHavenHost;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A8A3A36D54D3157B5B00D24E /* Project object */;
+}

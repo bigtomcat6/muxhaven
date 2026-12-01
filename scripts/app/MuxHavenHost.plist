@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<!-- Local ad-hoc desktop legacy agent. It must use the same development
+     namespace as the nested support runtime so first-adoption legacy paths and
+     service evidence never claim the production identity. assemble-host-runtime.sh
+     also uses this template for the nested support agent while replacing Label,
+     BundleProgram and ProgramArguments with the signed deployment namespace and
+     build-qualified label. The distribution project carries its own production
+     template in release/MuxHavenHost.plist. -->
+<key>Label</key><string>org.muxhaven.local.app.development.host</string>
+<key>BundleProgram</key><string>Contents/MacOS/muxhaven-host</string>
+<key>ProgramArguments</key><array><string>muxhaven-host</string><string>--namespace</string><string>org.muxhaven.local.app.development</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>5</integer>
+<key>ProcessType</key><string>Interactive</string>
+</dict></plist>

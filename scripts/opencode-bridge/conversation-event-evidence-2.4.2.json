@@ -1,0 +1,1049 @@
+{
+ "artifactScope": "Artifact/experimental events are present in the public inventory but outside the consumed transcript families; they cannot create rows, requests, capabilities or results.",
+ "commit": "fc31a485317970bcf6be7b431a9830aaef875731",
+ "envelope": {
+  "durableFields": [
+   "aggregateID",
+   "seq",
+   "version"
+  ],
+  "optional": [
+   "location",
+   "metadata"
+  ],
+  "required": [
+   "id",
+   "created",
+   "type",
+   "data"
+  ]
+ },
+ "events": {
+  "form.cancelled": {
+   "durable": null,
+   "payload": [
+    "data.id",
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "form.created": {
+   "durable": null,
+   "payload": [
+    "data.form.id",
+    "data.form.sessionID",
+    "data.form.title",
+    "data.form.fields"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventUsesDataAndNestedSessionOwnership"
+   ]
+  },
+  "form.replied": {
+   "durable": null,
+   "payload": [
+    "data.id",
+    "data.sessionID",
+    "data.answer"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "permission.asked": {
+   "durable": null,
+   "payload": [
+    "data.id",
+    "data.sessionID",
+    "data.action",
+    "data.resources"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventFamiliesDecodeTypedData",
+    "OpenCodeQuestionStatusTests.resolvingOneRequestCannotClearOtherQuestionsOrPermissions"
+   ]
+  },
+  "permission.replied": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.requestID",
+    "data.reply"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "server.connected": {
+   "durable": null,
+   "payload": [],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventWithoutSessionHasNilSessionID"
+   ]
+  },
+  "session.agent.selected": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.agent"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventUsesDataAndNestedSessionOwnership"
+   ]
+  },
+  "session.archived": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.compaction.delta": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.compaction.ended": {
+   "durable": 1,
+   "optional": [
+    "data.native",
+    "data.cost",
+    "data.tokens.input",
+    "data.tokens.output",
+    "data.tokens.reasoning",
+    "data.tokens.cache.read",
+    "data.tokens.cache.write"
+   ],
+   "payload": [
+    "data.sessionID",
+    "data.reason",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.compactionEndedTextBecomesCompletedSummary"
+   ]
+  },
+  "session.compaction.failed": {
+   "durable": 1,
+   "optional": [
+    "data.inputID",
+    "data.cost",
+    "data.tokens.input",
+    "data.tokens.output",
+    "data.tokens.reasoning",
+    "data.tokens.cache.read",
+    "data.tokens.cache.write"
+   ],
+   "payload": [
+    "data.sessionID",
+    "data.reason",
+    "data.error.type",
+    "data.error.message"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.compaction.started": {
+   "durable": 1,
+   "optional": [
+    "data.inputID"
+   ],
+   "payload": [
+    "data.sessionID",
+    "data.reason"
+   ],
+   "tests": [
+    "OpenCodeConversationProjectionTests.pendingCompactionAppearsAndClearsWhenStarted"
+   ]
+  },
+  "session.created": {
+   "durable": 1,
+   "optional": [
+    "data.parentID",
+    "data.title"
+   ],
+   "payload": [
+    "data.sessionID",
+    "data.projectID",
+    "data.location.directory",
+    "data.slug",
+    "data.version"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.deleted": {
+   "durable": 2,
+   "payload": [
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.execution.failed": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.error.type",
+    "data.error.message"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.executionFailuresDecodeTypedData"
+   ]
+  },
+  "session.execution.interrupted": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.reason"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventFamiliesDecodeTypedData",
+    "OpenCodeV2DecodingTests.executionFailuresDecodeTypedData"
+   ]
+  },
+  "session.execution.started": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventFamiliesDecodeTypedData"
+   ]
+  },
+  "session.execution.succeeded": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.executionFailuresDecodeTypedData"
+   ]
+  },
+  "session.inbox.cancelled": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.inboxID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.inbox.delivered": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.inboxID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.inbox.delivery.changed": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.inboxID",
+    "data.delivery"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.inbox.enqueued": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.inboxID",
+    "data.item"
+   ],
+   "tests": [
+    "OpenCodeConversationProjectionTests.pendingCompactionAppearsAndClearsWhenStarted"
+   ]
+  },
+  "session.instructions.updated": {
+   "durable": 2,
+   "payload": [
+    "data.sessionID",
+    "data.delta"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.model.selected": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.model.providerID",
+    "data.model.id"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.moved": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.projectID",
+    "data.location.directory"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.reasoning.delta": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.ordinal",
+    "data.delta"
+   ],
+   "tests": [
+    "OpenCodeConversationProjectionTests.authoritativeMessageReadReconcilesEndedTextAndReasoning"
+   ]
+  },
+  "session.reasoning.ended": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.ordinal",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.decodedEnvelopesEmitPinnedTranscriptReadScopes"
+   ]
+  },
+  "session.reasoning.started": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.ordinal"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.decodedEnvelopesEmitPinnedTranscriptReadScopes"
+   ]
+  },
+  "session.renamed": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.title"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.retry.scheduled": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.attempt",
+    "data.at",
+    "data.error.type",
+    "data.error.message"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventFamiliesDecodeTypedData"
+   ]
+  },
+  "session.revert.cleared": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.revert.committed": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.to"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.revert.staged": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.revert.messageID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.shell.ended": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.shell.id",
+    "data.shell.status",
+    "data.shell.command",
+    "data.shell.cwd",
+    "data.shell.shell",
+    "data.shell.file",
+    "data.shell.metadata",
+    "data.shell.time.started",
+    "data.output.output",
+    "data.output.cursor",
+    "data.output.size",
+    "data.output.truncated"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.shell.started": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.shell.id",
+    "data.shell.status",
+    "data.shell.command",
+    "data.shell.cwd",
+    "data.shell.shell",
+    "data.shell.file",
+    "data.shell.metadata",
+    "data.shell.time.started"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.skill.activated": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.id",
+    "data.name",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.step.ended": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.finish",
+    "data.cost",
+    "data.tokens.input",
+    "data.tokens.output",
+    "data.tokens.reasoning",
+    "data.tokens.cache.read",
+    "data.tokens.cache.write"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.step.failed": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.error.type",
+    "data.error.message"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.step.started": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.agent",
+    "data.model.providerID",
+    "data.model.id",
+    "data.started"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.step.streamed": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.synthetic": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.text.delta": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.ordinal",
+    "data.delta"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventUsesDataAndNestedSessionOwnership"
+   ]
+  },
+  "session.text.ended": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.ordinal",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.decodedEnvelopesEmitPinnedTranscriptReadScopes"
+   ]
+  },
+  "session.text.started": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.ordinal"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.decodedEnvelopesEmitPinnedTranscriptReadScopes"
+   ]
+  },
+  "session.tool.called": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.input",
+    "data.executed"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.eventFamiliesDecodeTypedData"
+   ]
+  },
+  "session.tool.failed": {
+   "durable": 2,
+   "optional": [
+    "data.content",
+    "data.metadata.sessionID",
+    "data.metadata.sessionId"
+   ],
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.error.type",
+    "data.error.message",
+    "data.executed"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.toolEventsPreserveChildSessionMetadata"
+   ]
+  },
+  "session.tool.input.delta": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.delta"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.tool.input.ended": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.text"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.tool.input.started": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.name"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.decodedEnvelopesEmitPinnedTranscriptReadScopes"
+   ]
+  },
+  "session.tool.progress": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.metadata"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.toolEventsPreserveChildSessionMetadata"
+   ]
+  },
+  "session.tool.success": {
+   "durable": 2,
+   "optional": [
+    "data.metadata.sessionID",
+    "data.metadata.sessionId"
+   ],
+   "payload": [
+    "data.sessionID",
+    "data.assistantMessageID",
+    "data.id",
+    "data.content",
+    "data.executed"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.toolEventsPreserveChildSessionMetadata"
+   ]
+  },
+  "session.unarchived": {
+   "durable": 1,
+   "payload": [
+    "data.sessionID"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.remainingEventFamiliesDecodeAtBoundary"
+   ]
+  },
+  "session.usage.updated": {
+   "durable": null,
+   "payload": [
+    "data.sessionID",
+    "data.cost",
+    "data.tokens.input",
+    "data.tokens.output",
+    "data.tokens.reasoning",
+    "data.tokens.cache.read",
+    "data.tokens.cache.write"
+   ],
+   "tests": [
+    "OpenCodeV2DecodingTests.additionalEventFamiliesDecodeAtBoundary"
+   ]
+  }
+ },
+ "review": {
+  "blockers": [
+   {
+    "id": "replay-equivalence",
+    "needed": "A durable-log replay or native 2.4 fixture before claiming replay/error equivalence with 2.2.5.",
+    "statement": "This file pins exact 2.4 source and its consumed event/envelope contract; it does not prove runtime replay or error equivalence with the reviewed 2.2.5 pin. 2.4.x changes first-token timing, part-row storage, retry continuation, handoff interruption and tool/provider error publication. A durable-log or native fixture is required before any equivalence claim; the static-only gap is real.",
+    "status": "blocked-runtime"
+   }
+  ],
+  "claims": [
+   {
+    "evidence": [
+     "packages/schema/src/event.ts:34,67-78,90-126",
+     "packages/core/src/bus.ts:304-312,317,390-431,521"
+    ],
+    "id": "durable-envelope",
+    "statement": "Every durable event payload remains {id, created, type, data, metadata?, location?, durable:{aggregateID, seq, version}}. event.ts is byte-identical to the reviewed 2.2.5 pin at all three 2.4 pins (event.ts:34,67-78,90-126). The bus assigns created from its clock (bus.ts:521), computes the aggregate sequence and runs projectors inside the durable transaction before persistence (bus.ts:304-312,317,390-431). Persistence remains opt-in and retained rows store encoded data plus identity, sequence and created columns, not the full public envelope. The 14-file delta does not change the durable envelope.",
+    "status": "proved-static"
+   },
+   {
+    "evidence": [
+     "packages/schema/src/session-event.ts:162-169,349-358,380-404,567-585,693",
+     "packages/schema/src/event-manifest.ts:12-40,66-86",
+     "packages/protocol/src/groups/event.ts"
+    ],
+    "id": "event-schema-scope",
+    "statement": "session.step.first-token is the only request-path durable event added by 2.4.x: session-event.ts is byte-identical across 2.4.0/.1/.2 and differs from 2.2.5 only by the additive FirstToken declaration/registration and the UsageRecorded source literal \"generate\" (session-event.ts:162-169,349-358,693). event-manifest.ts adds Job, Push and experimental MCP inventory entries but does not change a consumed session family. session.tool.success remains durable v2 and session.step.failed / session.retry.scheduled remain durable v1 with the reviewed 2.2.5 required/optional fields (session-event.ts:380-404,567-585). The product decoder has no session.step.first-token case, so it is an ignored additive event, not a new row or capability.",
+    "status": "proved-static"
+   },
+   {
+    "evidence": [
+     "packages/schema/src/session-event.ts:349-358,693",
+     "packages/schema/src/session-message.ts:240-246",
+     "packages/core/src/session/runner/publish-llm-event.ts:35-41,136-142,154-162,435",
+     "packages/core/src/session/runner/step.ts:81,99",
+     "packages/core/src/session/message-updater.ts:233,266-271",
+     "packages/util/src/session-turn.ts:38-50"
+    ],
+    "id": "first-token-timing",
+    "statement": "All 2.4 pins record first-token time separately from message creation. created remains request dispatch: step.ts:81 captures started, publish-llm-event.ts:136-142 publishes Step.Started.started, and message-updater.ts:233 sets time.created from event.data.started. firstToken is published once, before the event switch, for the first output-bearing LLM event (publish-llm-event.ts:35-41,154-162,435) and projects from the event envelope clock (message-updater.ts:266; session-message.ts:240-246). Upstream tokensPerSecond therefore uses streamed - (firstToken ?? created) for both running and completed turns (session-turn.ts:38-50), excluding time-to-first-token; 2.2.5 has neither the field nor the event and divides by streamed - created. The files carrying this timing are byte-identical across 2.4.0/.1/.2.",
+    "status": "proved-static"
+   },
+   {
+    "evidence": [
+     "packages/core/src/session/history.ts:90-124",
+     "packages/core/src/session/projector.ts:325-350,490-505,604-671",
+     "packages/core/src/session/message-updater.ts:53-59,353-395",
+     "packages/core/src/session/store.ts:190-205,230-245",
+     "packages/core/src/session/runner/live-tool-metadata.ts:1-38",
+     "packages/core/src/session/runner/publish-llm-event.ts:525,573,590"
+    ],
+    "id": "message-part-ownership",
+    "statement": "All 2.4 pins default experimental.part_rows on: projector.ts returns true without Config and unless part_rows === false (2.4.0/.1:317-323; 2.4.2:325-331), so new assistant content is written to owned session_part rows while the whole-message path remains an explicit false escape. Reads fold part rows in ordinal order and append legacy inline content after the parts (history.ts:90-124), whereas 2.2.5 replaced inline content with the parts. Content mutation remains owned by assistantMessageID (message-updater.ts:53-59); terminal tool settlement matches the assistant plus call id and is first-writer-wins because success only accepts running and failure only accepts streaming/running (message-updater.ts:353-395). 2.4.2 additionally overlays in-memory LiveToolMetadata on message reads for running tools (store.ts:190-205,230-245) and clears it before terminal Tool.Failed/Tool.Success publication (publish-llm-event.ts:525,573,590); terminal durable errors do not depend on that overlay.",
+    "status": "proved-static"
+   },
+   {
+    "evidence": [
+     "packages/core/src/session/runner/step.ts:190-196,255-260,303,317-318",
+     "packages/core/src/session/runner/llm.ts:42,345-351,381",
+     "packages/core/src/session/runner/retry.ts:57-77",
+     "packages/core/src/session/message-updater.ts:220-240,283-299,410-425",
+     "packages/schema/src/session-event.ts:380-404,585-600",
+     "packages/core/src/session/runner/publish-llm-event.ts:404-425"
+    ],
+    "id": "error-replay",
+    "statement": "2.4.x removes the 2.2.x mid-output retry continuation. A pre-output retry returns Outcome.Retry without a fresh assistant and publishes durable session.retry.scheduled before sleeping (step.ts:255-258; retry.ts:57-77), so retry projects on the same assistant. A post-output retry first calls failAssistant and publishes durable Step.Failed (step.ts:260,303), then returns Outcome.Retry{freshAssistant:true} (step.ts:317-318); the runner waits, publishes no synthetic incomplete-stream row, and allocates a new assistant ID (llm.ts:345-351). The only remaining continuation synthetic is CONTINUE_AFTER_OUTPUT_LIMIT (llm.ts:42,381). Step.Started resets retry/error/first-token and terminal Step.Failed records the error and clears retry (message-updater.ts:220-240,283-299,410-425). A non-user interrupt during handoff returns Effect.interrupt before failure/tool settlement (step.ts:190-196), so that path writes no Step.Failed and differs from 2.2.5/2.2.7; the next server settles stale tools. The durable Step.Failed and RetryScheduled containers are unchanged (session-event.ts:380-404,585-...); the replay order itself remains unproved without a durable log.",
+    "status": "proved-static"
+   },
+   {
+    "evidence": [
+     "packages/ai/src/schema/events.ts:263-332",
+     "packages/ai/src/tool-runtime.ts:88-110",
+     "packages/core/src/session/runner/step.ts:151-156,222",
+     "packages/core/src/session/runner/publish-llm-event.ts:368-385,520-535",
+     "packages/core/src/session/to-session-error.ts:45-80,100-110"
+    ],
+    "id": "tool-provider-publishing",
+    "statement": "All 2.4 pins remove the 2.2.5 LLMEvent tool-error and provider-error tags, union members and publisher branches: schema/events.ts has no ToolError or ProviderErrorEvent and tool-runtime.ts emits only tool-result. The built-in session runner already bypassed those branches: it catches Tool.Error from executeTool (step.ts:151-156), maps stream AIErrors through toSessionError (step.ts:222), publishes hosted error results as Tool.Failed with error.type tool.execution (publish-llm-event.ts:520-535), and settles local failures through failTool (publish-llm-event.ts:368-385). The typed provider vocabulary remains in to-session-error.ts:45-80,100-110: provider.unknown is reachable only through UnknownProvider and provider.no-route only through model-resolution errors. tool.unknown is no longer constructed by any built-in session publisher. The wire container is unchanged, but 2.2.5 could publish tool.unknown/provider.unknown through the removed branches, so publisher equivalence is not inferred from matching schemas.",
+    "status": "proved-static"
+   }
+  ],
+  "diffFrom225": {
+   "baselineCommit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
+   "baselineVersion": "2.2.5",
+   "count": 14,
+   "files": [
+    "packages/core/src/bus.ts",
+    "packages/core/src/session/history.ts",
+    "packages/core/src/session/message-updater.ts",
+    "packages/core/src/session/runner/llm.ts",
+    "packages/core/src/session/runner/publish-llm-event.ts",
+    "packages/core/src/tool/plugin/edit.ts",
+    "packages/core/src/tool/plugin/patch.ts",
+    "packages/schema/src/event-manifest.ts",
+    "packages/schema/src/session-event.ts",
+    "packages/tui/src/routes/session/group-view.tsx",
+    "packages/tui/src/routes/session/grouping/session.ts",
+    "packages/tui/src/routes/session/index.tsx",
+    "packages/tui/src/routes/session/message-parts.tsx",
+    "packages/util/src/session-turn.ts"
+   ],
+   "statement": "These are exactly the reviewed 2.2.5 source-manifest entries whose 2.4 bytes differ. The other nine reviewed 2.2.5 paths (protocol/groups/event.ts, schema/event.ts, form.ts, permission.ts, server/event-feed.ts, server/handlers/event.ts, tui/context/thinking.ts, tui/util/collapse-tool-output.ts and tui/util/tool-display.ts) are byte-identical."
+  },
+  "mode": "static-source-only",
+  "notObserved": "No OpenCode 2.4 process, socket, SSE stream, durable log, provider account, plugin runtime or migration was observed. The claims are code paths and schema declarations in the pinned tree, not runtime outcomes.",
+  "pinStatus": "No blocker to the exact 2.4 source pin: every listed source hash matches the commit-pinned tree; the archive/tree match, OpenAPI hash and consumed event envelope/schema claims were checked statically.",
+  "provenance": {
+   "archive": "v2.4.2.tar.gz",
+   "archiveMatchesTree": "all 15702 archive entries present (including directories); 14161 regular files and 29 symlinks byte-identical; no file mismatch or missing path",
+   "archiveRoot": "opencode-fc31a485317970bcf6be7b431a9830aaef875731/",
+   "archiveSha256": "81f3d918c5cb1d59cb8d0b333ac485aee57dd5a3ac37bcfc005cda473cf8e9b6",
+   "lineReferences": "2.4.2; source hashes above pin the exact bytes at 2.4.0 and 2.4.1, where line numbers can shift",
+   "openapiSha256": "ad2b140ce534035fb7f36ac516c443b69cc453512d9ab1c4fc388499af5ca376",
+   "openapiVersionField": "0.0.1",
+   "packageVersion": "2.4.2",
+   "sourceUrl": "https://codeload.github.com/anomalyco/opencode/tar.gz/fc31a485317970bcf6be7b431a9830aaef875731",
+   "treeEntries": 14190,
+   "treeEntryBreakdown": "14161 regular files + 29 symlinks (directories excluded from digest)",
+   "treeSha256": "c2d918f513327c13da583c2a639a59bf91b812077f22b0043d710fab7c7f62bd",
+   "treeSha256Recipe": "sha256 over UTF-8 encoded concatenation of sorted lines '<relative-path>\\0<sha256(file-contents)>\\n' for regular files and '<relative-path>\\0symlink:<target>\\n' for symlinks, enumerated via os.walk and excluding directories themselves"
+  },
+  "unproved": [
+   {
+    "id": "runtime-replay-order",
+    "needed": "A durable-log replay or native 2.4 reconnect capture.",
+    "statement": "Source order on a post-output retry is Step.Failed, RetryScheduled, then Step.Started(newID) with no synthetic incomplete-stream row. No 2.4 durable log, SSE capture or reconnect fixture was read, so the order a client observes and the final projected rows are not proven.",
+    "status": "not-proven-static"
+   },
+   {
+    "id": "first-token-runtime",
+    "needed": "A measured first-token delay in both running and completed footers.",
+    "statement": "Source proves created is request dispatch and firstToken is the first output-bearing publish, but no 2.4 runtime or fixture measures the displayed running/completed rate with a real delay.",
+    "status": "not-proven-static"
+   },
+   {
+    "id": "part-row-migration",
+    "needed": "A migration fixture across 2.2.7/2.3.2 and 2.4 write paths.",
+    "statement": "No fixture proves byte-identical transcript content for rows written with both session_part rows and inline content before 2.4 defaults part rows on.",
+    "status": "not-proven-static"
+   },
+   {
+    "id": "live-tool-metadata-race",
+    "needed": "A runtime read racing terminal tool publication and process handoff.",
+    "statement": "LiveToolMetadata is in-memory and cleared before terminal publication; no probe shows a read cannot observe running metadata after the terminal commit or across handoff.",
+    "status": "not-proven-static"
+   },
+   {
+    "id": "handoff-gap",
+    "needed": "A restart-at-handoff capture.",
+    "statement": "No fixture proves that a non-user handoff interrupt plus next-server stale-tool settlement reaches a terminal idle or durable step failure; the assistant row can remain incomplete.",
+    "status": "not-proven-static"
+   }
+  ]
+ },
+ "sources": {
+  "packages/ai/src/provider-error.ts": "5be3eb92dd82edf40d31c1a32bb639bff54f0f658c62471fb7ed759a38a82c61",
+  "packages/ai/src/schema/errors.ts": "6a6b4d99398f3c7ba688f394b80dd3cc10cc5bad3c8c73ddd652de0eb9d42ea4",
+  "packages/ai/src/schema/events.ts": "d7bfdcc4a3637453cbb0e2c9844663e2ca66141c5c89acc349fd95c279512ab0",
+  "packages/ai/src/tool-runtime.ts": "6d51f6fd58e8c21eb11d3459ae772e7b3adf9ffa5b9254b25435241eeb589b48",
+  "packages/core/src/aisdk.ts": "245d3d7c8dec93942466abf1394a8b555c72529ca390dbf27f8c5478d3dd1303",
+  "packages/core/src/bus.ts": "8c68afdcfb7f75456cc6d6d7c4869b0bdd366a065b8fd98a363bd749faacecef",
+  "packages/core/src/model-retry.ts": "346b6116cea6aaa0d3aaf569e054f0f2dba2fd10351741820d76921fa0ab6ad9",
+  "packages/core/src/session/compaction.ts": "899fb63ccacf59c5c06bb56912250266ffc64f4f8b5f504955ef85ba8660e83e",
+  "packages/core/src/session/execution.ts": "bf6f26852912a45139d293f33972945028479b7a5299036a4a340b89556c5698",
+  "packages/core/src/session/history.ts": "e7eebb1a00f48889eb35907a9d8f2080e3ac09b7d0365b50d0450abffd004213",
+  "packages/core/src/session/message-updater.ts": "9a2374f6abc96059e2c943c283efc22784862a12e26b7211c2f394771fb033fa",
+  "packages/core/src/session/message.ts": "67cffbc5963ea2fc7c8f77b64cea661597a4258ecdf6a6185ef4910cb888e8b9",
+  "packages/core/src/session/projector.ts": "b2ccad1f8557175a60f89c84aec8491c2aa0fefe5b6405555e23cfeb58c3fc2e",
+  "packages/core/src/session/runner/live-tool-metadata.ts": "41b75a55148d684d09f312764d94bfccf205fa33466c15dbe7ec8929d56d6c9d",
+  "packages/core/src/session/runner/llm.ts": "bbc2422767ecd1d5b1597dc5b88eb5c663438859dcaf80ccaf76bccbda64e33a",
+  "packages/core/src/session/runner/publish-llm-event.ts": "2dc6f79495fc0ed87016cd5fbe938dc560ba5737226c93d7bf3015fea41464de",
+  "packages/core/src/session/runner/retry.ts": "7d810092f26a00672b41b6279227a81ab58785dec0d5d031b4de5d68532f8df6",
+  "packages/core/src/session/runner/step.ts": "0a0cc4ee22b0c732e8810ad79dd03cdce3f637e5a7d05e6ae41e0f6d69bb7462",
+  "packages/core/src/session/store.ts": "aa6898a1ab199a50ec7386e3fd1ae0018aca68cdbdb970869de0b44be0a62e64",
+  "packages/core/src/session/to-session-error.ts": "82727221505eee54f29cee7d2cf070e64b8922a53b8050442d4d7959e66f7c63",
+  "packages/core/src/tool/plugin/edit.ts": "0d80b789560436611eebce1cfb952adffa3ea8e1ee820ef7266ee4d5774b4740",
+  "packages/core/src/tool/plugin/patch.ts": "bbddc4f2dbe96a8f64130f390e681874585deb2efdacb1dc283d8a5de1c8934d",
+  "packages/protocol/src/groups/event.ts": "cdf88186681b233031bdc70dd478e660680ca0334f82f98d131900c81aae7048",
+  "packages/schema/src/artifact.ts": "051e2198a57d7b62b54596a82539a9adfe229cdd670335b83f60fa70856c08be",
+  "packages/schema/src/event-manifest.ts": "9e6147471cf0805c61abb5adaaa139701f6c573221eba9f7a16306ea2088f200",
+  "packages/schema/src/event.ts": "f39ab332fe69fcb85adeda95bcf4af608e13fc7e32d9dca5887fc35c51390fa9",
+  "packages/schema/src/form.ts": "432caf3dc6f73b02cfa797b2d693dfd503add34575e883202709972e4a39b93a",
+  "packages/schema/src/permission.ts": "45b63a6d9f7619d9285663111f26a9a939d64683cac3272881e6dd196409bc1d",
+  "packages/schema/src/session-error.ts": "ed037377ed49240267e3627bd469facec80df2cd8d3446151002de45d05b6edf",
+  "packages/schema/src/session-event.ts": "a9e47b7d8071c2da806c3c15c6c9abbf516935b5fe44de9925419698279f794c",
+  "packages/schema/src/session-message.ts": "1cafab6ff1e94b1c7749056dc26d32166bd81afde71d0524bc713c8714604e52",
+  "packages/server/src/event-feed.ts": "084572f0669f8484a1c8aca2e27fd8e0ceb8d9b54719f29fdb7428b6417e8987",
+  "packages/server/src/handlers/event.ts": "07d163a142fba915b3b34028f8b3de74679d476f108a0a734b0ac6b863ad1698",
+  "packages/tui/src/context/thinking.ts": "352fc0e17f68a1c04c722d12b7b18e6df04224aae50be5d43d99c51c77acdace",
+  "packages/tui/src/routes/session/group-view.tsx": "369d7342953090512999f38a7c696f81add60e1594e1e2a3193b01ab6f2baab9",
+  "packages/tui/src/routes/session/grouping/session.ts": "bfed1e74da2e6732695f4f5b82bf9b56a08ad4eab5393aac703bfa242e9c9a48",
+  "packages/tui/src/routes/session/index.tsx": "55539a43da691a5ea25c9289698dca4c2dac685dd10d037fc80c42ab2a56c5aa",
+  "packages/tui/src/routes/session/message-parts.tsx": "1b36b79911ec6457a9959ede76ca72373fb52eb257aa4905f980c2b8bb62707e",
+  "packages/tui/src/util/collapse-tool-output.ts": "593aa5c4325991af7382d4635ea8bdcd2021a00727298a251fe556620a9f0e19",
+  "packages/tui/src/util/tool-display.ts": "07d3a0cf620b437a0da227e5870f379f531d40042ca72e607487e6ed8028b9c3",
+  "packages/util/src/session-turn.ts": "ee8e0b6a82e5284adf38aa508b02c7079a0ae385de2fc6f179ae177d84e85182"
+ },
+ "task7Ingestion": {
+  "execution": {
+   "events": {
+    "session.execution.started": [
+     "OpenCodeConversationClientTests.executionEndRereadsFooterBoundaryWithoutInventingOne",
+     "OpenCodeConversationClientTests.createdRootResponseRegistersFamilyBeforeEarlyCreationEvent",
+     "OpenCodeConversationClientTests.foreignRootCreationNeverSchedulesHydrationOrMembership",
+     "OpenCodeConversationClientTests.actualDiscoveryEnvelopesLoadNewRowsAndSeparateIdleFooter"
+    ],
+    "session.execution.succeeded": [
+     "OpenCodeConversationClientTests.executionEndRereadsFooterBoundaryWithoutInventingOne",
+     "OpenCodeConversationClientTests.createdRootResponseRegistersFamilyWithoutCreationEvent",
+     "OpenCodeConversationClientTests.freshPostEvictionWindowCannotReadmitHistoryWithoutOrderProof",
+     "OpenCodeConversationClientTests.thousandsOfUpdatesHaveNoGlobalLatchOrFIFOReplayDuplication"
+    ]
+   },
+   "typedData": [
+    "execution"
+   ]
+  },
+  "formRequests": {
+   "events": {
+    "form.created": [
+     "OpenCodeConversationClientTests.requestCreatedWhileUnselectedAppearsOnSelection",
+     "OpenCodeConversationClientTests.unsupportedOrGlobalFormCannotSubmitOrCancel",
+     "OpenCodeConversationClientTests.wrongOwnerFormReplyRejected"
+    ],
+    "form.replied": [
+     "OpenCodeConversationClientTests.answeredRequestsDoNotReturnAfterSelectingAwayAndBack",
+     "OpenCodeConversationClientTests.bufferedReplyAfterMemberReadClearsPendingRequest"
+    ]
+   },
+   "typedData": [
+    "formCreated",
+    "formReplied"
+   ]
+  },
+  "permissionRequests": {
+   "events": {
+    "permission.asked": [
+     "OpenCodeConversationClientTests.permissionRepliedElsewhereClearsCard",
+     "OpenCodeConversationClientTests.requestCreatedWhileUnselectedAppearsOnSelection",
+     "OpenCodeConversationClientTests.memberHydrationReplyDoesNotResurrectAnsweredRequest"
+    ],
+    "permission.replied": [
+     "OpenCodeConversationClientTests.permissionRepliedElsewhereClearsCard",
+     "OpenCodeConversationClientTests.bufferedReplyAfterMemberReadClearsPendingRequest",
+     "OpenCodeConversationClientTests.answeredRequestsDoNotReturnAfterSelectingAwayAndBack"
+    ]
+   },
+   "typedData": [
+    "permissionAsked",
+    "permissionReplied"
+   ]
+  },
+  "retry": {
+   "events": {
+    "session.retry.scheduled": [
+     "OpenCodeConversationClientTests.missedStartAndRetryOrdinalResetUseWholeMessageRead"
+    ]
+   },
+   "typedData": [
+    "retry"
+   ]
+  },
+  "revert": {
+   "events": {
+    "session.revert.staged": [
+     "OpenCodeConversationClientTests.staleContextCannotClearObservedRevertFence",
+     "OpenCodeConversationClientTests.reconnectChildKeepsStagedRevertAndOwnOptions"
+    ]
+   },
+   "typedData": [
+    "revert"
+   ]
+  },
+  "selectionLocation": {
+   "events": {
+    "session.moved": [
+     "OpenCodeConversationClientTests.delayedMembershipCannotGrantAfterRootDeleted",
+     "OpenCodeConversationClientTests.ownedRootHydrationCannotCommitAfterRootDeletion"
+    ]
+   },
+   "typedData": [
+    "selection"
+   ]
+  },
+  "sessionLifecycle": {
+   "events": {
+    "session.created": [
+     "OpenCodeConversationClientTests.memberHydrationReplyDoesNotResurrectAnsweredRequest",
+     "OpenCodeConversationClientTests.foreignChildOfForeignRootNeverBecomesFamily",
+     "OpenCodeConversationClientTests.authorizedNewChildHydratesBothRequests",
+     "OpenCodeConversationClientTests.delayedMembershipCannotGrantAfterRootDeleted"
+    ],
+    "session.deleted": [
+     "OpenCodeConversationClientTests.delayedMembershipCannotGrantAfterRootDeleted",
+     "OpenCodeConversationClientTests.ownedRootHydrationCannotCommitAfterRootDeletion"
+    ]
+   },
+   "typedData": [
+    "session"
+   ]
+  },
+  "text": {
+   "events": {
+    "session.text.delta": [
+     "OpenCodeConversationClientTests.duplicateInvalidationsCoalesceWithOneReadInFlight",
+     "OpenCodeConversationClientTests.missedStartAndRetryOrdinalResetUseWholeMessageRead",
+     "OpenCodeConversationClientTests.deltaAlreadyIncludedInReadIsNotAppendedAgain",
+     "OpenCodeConversationClientTests.thousandsOfUpdatesHaveNoGlobalLatchOrFIFOReplayDuplication"
+    ],
+    "session.text.ended": [
+     "OpenCodeConversationClientTests.endedTextRecoveredByWholeMessageReadWithoutReplayingDelta",
+     "OpenCodeConversationClientTests.nonresidentEndAfterPageCaptureBeforeDeliveryTriggersOneWindowFollowup",
+     "OpenCodeConversationClientTests.endedDuringHydrationLeavesDirtyForBoundedFollowup"
+    ]
+   },
+   "typedData": [
+    "stream"
+   ]
+  },
+  "tools": {
+   "events": {
+    "session.tool.called": [
+     "OpenCodeConversationClientTests.nonresidentToolUpdateAfterPageCaptureBeforeDeliveryTriggersOneWindowFollowup"
+    ]
+   },
+   "typedData": [
+    "tool"
+   ]
+  }
+ },
+ "task7Reconnect": {
+  "backoffSequence": [
+   "OpenCodeConversationClientTests.reconnectBackoffSequence"
+  ],
+  "changedDuringWindowReadFollowUp": [
+   "OpenCodeConversationClientTests.nonresidentEndAfterPageCaptureBeforeDeliveryTriggersOneWindowFollowup",
+   "OpenCodeConversationClientTests.nonresidentToolUpdateAfterPageCaptureBeforeDeliveryTriggersOneWindowFollowup"
+  ],
+  "coreLossSingleReport": [
+   "OpenCodeConversationClientTests.coreLossReportsOnceAndNeverInventsResult"
+  ],
+  "detachDropsTranscriptKeepsStatus": [
+   "OpenCodeConversationClientTests.detachDropsTranscriptAndKeepsStatus"
+  ],
+  "displayedChildAfterReconnect": [
+   "OpenCodeConversationClientTests.reconnectResolvesDisplayedChildNotTabRoot"
+  ],
+  "failedMemberReadKeepsIncomplete": [
+   "OpenCodeConversationClientTests.failedMemberReadKeepsMonitoringIncompleteAndPendingEvidence"
+  ],
+  "familyRequestHydrationOnReconnect": [
+   "OpenCodeConversationClientTests.reconnectHydratesUnselectedChildInOtherDirectory"
+  ],
+  "fencedReconnectStillRecovers": [
+   "OpenCodeConversationClientTests.disconnectFencesParkedReadAndReconnectStillRecovers"
+  ],
+  "foreignContextKeepsPreviousLocation": [
+   "OpenCodeConversationClientTests.reconnectRejectsContextWithWrongOwner"
+  ],
+  "foreignOwnerCannotDirtyInitialDiscovery": [
+   "OpenCodeConversationClientTests.oldGenerationAndForeignOwnerCannotDirtyActiveDiscovery"
+  ],
+  "gapRereadClearsGap": [
+   "OpenCodeConversationClientTests.reconnectRereadsAndClearsGap"
+  ],
+  "hydrationKeepsUnresolvedPending": [
+   "OpenCodeConversationClientTests.successfulTransportHydrationKeepsUnresolvedPresentationPending"
+  ],
+  "locationAndOptionsRefresh": [
+   "OpenCodeConversationClientTests.reconnectRefreshesLocationAndOptions"
+  ],
+  "noThirdAutomaticRead": [
+   "OpenCodeConversationClientTests.discoveryFollowupMutationRemainsPendingWithoutThirdAutomaticRead"
+  ],
+  "overflowReread": [
+   "OpenCodeConversationClientTests.overflowTriggersReread"
+  ],
+  "staleSelectionRefreshRejectsAndReconnectRecovers": [
+   "OpenCodeConversationClientTests.refreshRejectsStaleSelectionAndFencesReconnectResponses"
+  ]
+ },
+ "version": "2.4.2"
+}

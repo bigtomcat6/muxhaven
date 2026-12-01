@@ -1,0 +1,21 @@
+[package]
+name = "muxhaven-observe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "muxhaven-observe"
+path = "src/main.rs"
+
+[lib]
+name = "muxhaven_observe"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-general-category.workspace = true
+unicode-segmentation.workspace = true

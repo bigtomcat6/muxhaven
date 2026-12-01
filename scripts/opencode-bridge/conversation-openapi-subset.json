@@ -1,0 +1,1027 @@
+{
+ "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
+ "endpoints": {
+  "DELETE /api/session/{}/form/{}": {},
+  "DELETE /api/session/{}/inbox/{}": {},
+  "DELETE /api/session/{}/revert": {},
+  "GET /api/agent": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Agent.Info"
+     },
+     "location": "Location.PublicRef"
+    }
+   }
+  },
+  "GET /api/command": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Command.Info"
+     },
+     "location": "Location.PublicRef"
+    }
+   }
+  },
+  "GET /api/event": {},
+  "GET /api/form": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Form.Info"
+     },
+     "location": "Location.PublicRef"
+    }
+   }
+  },
+  "GET /api/fs/find": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "FileSystem.Entry"
+     },
+     "location": "Location.PublicRef"
+    }
+   }
+  },
+  "GET /api/info": {
+   "response": "ServerInfo"
+  },
+  "GET /api/model": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Model.Info"
+     },
+     "location": "Location.PublicRef"
+    }
+   }
+  },
+  "GET /api/session": {
+   "response": "SessionsResponse"
+  },
+  "GET /api/session/active": {
+   "response": {
+    "required": {
+     "data": {
+      "map": {
+       "pattern": {
+        "^ses": "SessionActive"
+       },
+       "additional": false
+      }
+     }
+    }
+   }
+  },
+  "GET /api/session/{}": {
+   "response": {
+    "required": {
+     "data": "Session.Info"
+    }
+   }
+  },
+  "GET /api/session/{}/form": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Form.Info"
+     }
+    }
+   }
+  },
+  "GET /api/session/{}/inbox": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Session.Inbox.Info"
+     }
+    }
+   }
+  },
+  "GET /api/session/{}/message": {
+   "response": "SessionMessagesResponse"
+  },
+  "GET /api/session/{}/message/{}": {
+   "response": {
+    "required": {
+     "data": "Session.Message.Info"
+    }
+   }
+  },
+  "GET /api/session/{}/permission": {
+   "response": {
+    "required": {
+     "data": {
+      "array": "Permission.Request"
+     }
+    }
+   }
+  },
+  "PATCH /api/session/{}/inbox/{}": {
+   "request": {
+    "required": {
+     "delivery": "Session.Inbox.Delivery"
+    }
+   }
+  },
+  "POST /api/session": {
+   "request": {
+    "required": {}
+   },
+   "response": {
+    "required": {
+     "data": "Session.Info"
+    }
+   }
+  },
+  "POST /api/session/{}/agent": {
+   "request": {
+    "required": {
+     "agent": "Agent.ID"
+    }
+   }
+  },
+  "POST /api/session/{}/background": {},
+  "POST /api/session/{}/command": {
+   "request": {
+    "required": {
+     "name": "string",
+     "text": "string"
+    }
+   }
+  },
+  "POST /api/session/{}/compact": {
+   "request": {
+    "required": {}
+   },
+   "response": {
+    "required": {
+     "data": "Session.Inbox.Compaction"
+    }
+   }
+  },
+  "POST /api/session/{}/fork": {
+   "request": {
+    "required": {}
+   },
+   "response": {
+    "required": {
+     "data": "Session.Info"
+    }
+   }
+  },
+  "POST /api/session/{}/form/{}/reply": {
+   "request": "Form.Reply"
+  },
+  "POST /api/session/{}/interrupt": {
+   "response": "SessionInterruptResponse"
+  },
+  "POST /api/session/{}/model": {
+   "request": {
+    "required": {
+     "model": "Model.Ref"
+    }
+   }
+  },
+  "POST /api/session/{}/permission/{}/reply": {
+   "request": {
+    "required": {
+     "decision": "Permission.Reply"
+    }
+   }
+  },
+  "POST /api/session/{}/prompt": {
+   "request": {
+    "required": {
+     "text": "string"
+    }
+   },
+   "response": {
+    "required": {
+     "data": "Session.Inbox.User"
+    }
+   }
+  },
+  "POST /api/session/{}/revert/commit": {},
+  "POST /api/session/{}/revert/stage": {
+   "request": {
+    "required": {
+     "messageID": "Session.Message.ID"
+    }
+   },
+   "response": {
+    "required": {
+     "data": "Session.Revert"
+    }
+   }
+  },
+  "PUT /api/session/{}/environment": {
+   "request": {
+    "required": {
+     "variables": {
+      "map": {
+       "additional": "string"
+      }
+     }
+    }
+   }
+  }
+ },
+ "schemas": {
+  "Prompt.AgentAttachment": {
+   "required": {
+    "name": "string"
+   }
+  },
+  "SessionActive": {
+   "required": {
+    "type": "string"
+   }
+  },
+  "SessionsResponse": {
+   "required": {
+    "cursor": {
+     "required": {}
+    },
+    "data": {
+     "array": "Session.Info"
+    }
+   }
+  },
+  "Form.Info": {
+   "required": {
+    "fields": "Form.Fields",
+    "id": "Form.ID",
+    "sessionID": "string",
+    "title": "string"
+   }
+  },
+  "Form.Reply": {
+   "required": {
+    "answer": "Form.Answer"
+   }
+  },
+  "Location.PublicRef": {
+   "required": {
+    "directory": "AbsolutePath"
+   }
+  },
+  "Permission.Reply": "string",
+  "FileSystem.Entry": {
+   "required": {
+    "path": "RelativePath",
+    "type": "string"
+   }
+  },
+  "SessionMessagesResponse": {
+   "required": {
+    "cursor": {
+     "required": {}
+    },
+    "data": {
+     "array": "Session.Message.Info"
+    }
+   }
+  },
+  "Session.Message.ID": "string",
+  "SessionsCursor": "string",
+  "Prompt.Mention": {
+   "required": {
+    "end": "number",
+    "start": "number",
+    "text": "string"
+   }
+  },
+  "Agent.ID": "string",
+  "Session.Message.Info": {
+   "anyOf": [
+    "\"Session.Message.AgentSelected\"",
+    "\"Session.Message.Assistant\"",
+    "\"Session.Message.Compaction\"",
+    "\"Session.Message.Idle\"",
+    "\"Session.Message.LocationSwitched\"",
+    "\"Session.Message.ModelSelected\"",
+    "\"Session.Message.Shell\"",
+    "\"Session.Message.Skill\"",
+    "\"Session.Message.Synthetic\"",
+    "\"Session.Message.System\"",
+    "\"Session.Message.User\""
+   ]
+  },
+  "Model.Ref": {
+   "required": {
+    "id": "string",
+    "providerID": "Provider.ID"
+   }
+  },
+  "Session.Inbox.Compaction": {
+   "required": {
+    "delivery": "Session.Inbox.Delivery",
+    "id": "Session.Message.ID",
+    "payload": "Session.Inbox.CompactionPayload",
+    "sessionID": "Session.ID",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.ModelSelected": {
+   "required": {
+    "id": "Session.Message.ID",
+    "model": "Model.Ref",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.System": {
+   "required": {
+    "id": "Session.Message.ID",
+    "text": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Agent.Info": {
+   "required": {
+    "hidden": "boolean",
+    "id": "Agent.ID",
+    "mode": "string",
+    "name": "string",
+    "permissions": "Permission.Ruleset",
+    "request": "Provider.Request"
+   }
+  },
+  "Session.Info": {
+   "required": {
+    "cost": "Money.USD",
+    "id": "Session.ID",
+    "location": "Location.PublicRef",
+    "projectID": "Project.ID",
+    "time": {
+     "required": {
+      "created": "number",
+      "updated": "number"
+     }
+    },
+    "tokens": "TokenUsage.Info"
+   }
+  },
+  "PromptInput.FileAttachment": {
+   "required": {
+    "uri": "string"
+   }
+  },
+  "Session.Message.Assistant": {
+   "required": {
+    "agent": "Agent.ID",
+    "content": {
+     "array": {
+      "anyOf": [
+       "\"Session.Message.Assistant.Reasoning\"",
+       "\"Session.Message.Assistant.Text\"",
+       "\"Session.Message.Assistant.Tool\""
+      ]
+     }
+    },
+    "id": "Session.Message.ID",
+    "model": "Model.Ref",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.Compaction": {
+   "anyOf": [
+    "\"Session.Message.Compaction.Completed\"",
+    "\"Session.Message.Compaction.Failed\"",
+    "\"Session.Message.Compaction.Running\""
+   ]
+  },
+  "Session.Metadata": "object",
+  "TokenUsage.Info": {
+   "required": {
+    "cache": {
+     "required": {
+      "read": "number",
+      "write": "number"
+     }
+    },
+    "input": "number",
+    "output": "number",
+    "reasoning": "number"
+   }
+  },
+  "Session.ForkBoundary": {
+   "anyOf": [
+    "{\"required\": {\"messageID\": \"Session.Message.ID\", \"type\": \"string\"}}",
+    "{\"required\": {\"messageID\": \"Session.Message.ID\", \"type\": \"string\"}}"
+   ]
+  },
+  "Model.Info": {
+   "required": {
+    "capabilities": "Model.Capabilities",
+    "cost": {
+     "array": "Model.Cost"
+    },
+    "enabled": "boolean",
+    "id": "string",
+    "limit": {
+     "required": {
+      "context": "integer",
+      "output": "integer"
+     }
+    },
+    "modelID": "string",
+    "name": "string",
+    "providerID": "Provider.ID",
+    "status": "string",
+    "time": {
+     "required": {
+      "released": "number"
+     }
+    },
+    "variants": {
+     "array": "Model.Variant"
+    }
+   }
+  },
+  "Model.Settings": {
+   "required": {}
+  },
+  "Command.Info": {
+   "required": {
+    "name": "string"
+   }
+  },
+  "Form.ID": "string",
+  "Session.Message.User": {
+   "required": {
+    "id": "Session.Message.ID",
+    "text": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Inbox.Delivery": "string",
+  "Session.Inbox.CompactionPayload": "unknown",
+  "Session.Message.Compaction.Completed": {
+   "required": {
+    "id": "Session.Message.ID",
+    "reason": "string",
+    "status": "string",
+    "summary": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Form.Metadata": "object",
+  "Session.Revert": {
+   "required": {
+    "messageID": "Session.Message.ID"
+   }
+  },
+  "Session.Inbox.Info": {
+   "anyOf": [
+    "\"Session.Inbox.Compaction\"",
+    "\"Session.Inbox.Move\"",
+    "\"Session.Inbox.Synthetic\"",
+    "\"Session.Inbox.User\""
+   ]
+  },
+  "Permission.Request": {
+   "required": {
+    "action": "string",
+    "id": "Permission.ID",
+    "resources": {
+     "array": "string"
+    },
+    "sessionID": "Session.ID"
+   }
+  },
+  "Permission.Source": {
+   "anyOf": [
+    "{\"required\": {\"id\": \"string\", \"messageID\": \"string\", \"type\": \"string\"}}"
+   ]
+  },
+  "Permission.Ruleset": {
+   "array": "Permission.Rule"
+  },
+  "AbsolutePath": "string",
+  "Model.Compatibility": {
+   "required": {}
+  },
+  "Session.Inbox.User": {
+   "required": {
+    "delivery": "Session.Inbox.Delivery",
+    "id": "Session.Message.ID",
+    "payload": "Session.Inbox.UserPayload",
+    "sessionID": "Session.ID",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "PromptInput.SkillAttachment": {
+   "required": {
+    "id": "Skill.ID"
+   }
+  },
+  "Session.Message.Idle": {
+   "required": {
+    "id": "Session.Message.ID",
+    "outcome": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.Skill": {
+   "required": {
+    "id": "Session.Message.ID",
+    "name": "Skill.Name",
+    "skill": "Skill.ID",
+    "text": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.ID": "string",
+  "Permission.ID": "string",
+  "Model.Variant": {
+   "required": {
+    "id": "string"
+   }
+  },
+  "Session.Message.AgentSelected": {
+   "required": {
+    "agent": "Agent.ID",
+    "id": "Session.Message.ID",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Prompt.FileSource": {
+   "anyOf": [
+    "{\"required\": {\"type\": \"string\", \"uri\": \"string\"}}",
+    "{\"required\": {\"type\": \"string\"}}"
+   ]
+  },
+  "RelativePath": "string",
+  "Session.Inbox.Move": {
+   "required": {
+    "delivery": "Session.Inbox.Delivery",
+    "id": "Session.Message.ID",
+    "payload": "Session.Inbox.MovePayload",
+    "sessionID": "Session.ID",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Prompt.FileAttachment": {
+   "required": {
+    "data": "Prompt.Base64",
+    "mime": "string",
+    "source": "Prompt.FileSource"
+   }
+  },
+  "Model.Cost": {
+   "required": {
+    "cache": {
+     "required": {
+      "read": "Money.USDPerMillionTokens",
+      "write": "Money.USDPerMillionTokens"
+     }
+    },
+    "input": "Money.USDPerMillionTokens",
+    "output": "Money.USDPerMillionTokens"
+   }
+  },
+  "Agent.Color": "string",
+  "Provider.Encoding": "string",
+  "Project.ID": "string",
+  "Money.USD": "number",
+  "Session.Inbox.UserPayload": {
+   "required": {
+    "text": "string"
+   }
+  },
+  "Session.StructuredError": {
+   "required": {
+    "message": "string",
+    "type": "string"
+   }
+  },
+  "Session.Message.Assistant.Reasoning": {
+   "required": {
+    "text": "string",
+    "type": "string"
+   }
+  },
+  "Money.USDPerMillionTokens": "number",
+  "Model.ReasoningField": {
+   "anyOf": [
+    "\"string\"",
+    "\"string\""
+   ]
+  },
+  "Session.Message.Assistant.Text": {
+   "required": {
+    "text": "string",
+    "type": "string"
+   }
+  },
+  "Model.Type": {
+   "anyOf": [
+    "\"string\"",
+    "\"string\""
+   ]
+  },
+  "Session.Inbox.Synthetic": {
+   "required": {
+    "delivery": "Session.Inbox.Delivery",
+    "id": "Session.Message.ID",
+    "payload": "Session.Inbox.SyntheticPayload",
+    "sessionID": "Session.ID",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.Shell": {
+   "required": {
+    "command": "string",
+    "id": "Session.Message.ID",
+    "shellID": "Shell.ID",
+    "status": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.Compaction.Running": {
+   "required": {
+    "id": "Session.Message.ID",
+    "reason": "string",
+    "status": "string",
+    "summary": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.Compaction.Failed": {
+   "required": {
+    "error": "Session.StructuredError",
+    "id": "Session.Message.ID",
+    "reason": "string",
+    "status": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Provider.Compaction": {
+   "anyOf": [
+    "{\"required\": {\"type\": \"string\"}}",
+    "{\"required\": {\"type\": \"string\"}}"
+   ]
+  },
+  "Session.Message.Assistant.Tool": {
+   "required": {
+    "id": "string",
+    "name": "string",
+    "state": {
+     "anyOf": [
+      "\"Session.Message.ToolState.Completed\"",
+      "\"Session.Message.ToolState.Error\"",
+      "\"Session.Message.ToolState.Running\"",
+      "\"Session.Message.ToolState.Streaming\""
+     ]
+    },
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.Synthetic": {
+   "required": {
+    "id": "Session.Message.ID",
+    "text": "string",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Model.VariantSettings": {
+   "required": {}
+  },
+  "Prompt.Base64": "string",
+  "ServerInfo": {
+   "required": {
+    "paths": {
+     "required": {
+      "tmp": "string"
+     }
+    },
+    "pid": "integer",
+    "urls": {
+     "array": "string"
+    },
+    "version": "string"
+   }
+  },
+  "Form.Answer": {
+   "map": {
+    "additional": "Form.Value"
+   }
+  },
+  "Session.Message.Assistant.Retry": {
+   "required": {
+    "at": "number",
+    "attempt": "integer",
+    "error": "Session.StructuredError"
+   }
+  },
+  "Model.Capabilities": {
+   "required": {
+    "input": {
+     "array": "string"
+    },
+    "output": {
+     "array": "string"
+    },
+    "tools": "boolean"
+   }
+  },
+  "Model.MediaInput": "string",
+  "Session.Message.ToolState.Running": {
+   "required": {
+    "input": "object",
+    "metadata": "object",
+    "status": "string"
+   }
+  },
+  "Snapshot.ID": "string",
+  "Form.Fields": {
+   "array": "Form.Field"
+  },
+  "Session.Message.LocationSwitched": {
+   "required": {
+    "id": "Session.Message.ID",
+    "location": "Location.PublicRef",
+    "time": {
+     "required": {
+      "created": "number"
+     }
+    },
+    "type": "string"
+   }
+  },
+  "Session.Message.ToolState.Streaming": {
+   "required": {
+    "input": "string",
+    "status": "string"
+   }
+  },
+  "Form.Field": {
+   "anyOf": [
+    "\"Form.BooleanField\"",
+    "\"Form.ExternalField\"",
+    "\"Form.IntegerField\"",
+    "\"Form.MultiselectField\"",
+    "\"Form.NumberField\"",
+    "\"Form.StringField\""
+   ]
+  },
+  "Provider.Cache": {
+   "required": {}
+  },
+  "FileDiff.Info": {
+   "required": {
+    "additions": "integer",
+    "deletions": "integer",
+    "file": "string",
+    "patch": "string",
+    "status": "string"
+   }
+  },
+  "Skill.ID": "string",
+  "Form.Value": {
+   "anyOf": [
+    "\"boolean\"",
+    "\"number\"",
+    "\"string\"",
+    "\"string\"",
+    "{\"array\": \"string\"}"
+   ]
+  },
+  "Session.Message.Native": "object",
+  "Model.MaxTokensField": "string",
+  "Prompt.SkillAttachment": {
+   "required": {
+    "id": "Skill.ID",
+    "name": "Skill.Name"
+   }
+  },
+  "Permission.Rule": {
+   "required": {
+    "action": "string",
+    "effect": "Permission.Effect",
+    "resource": "string"
+   }
+  },
+  "Shell.ID": "string",
+  "Skill.Name": "string",
+  "Form.ExternalField": {
+   "required": {
+    "key": "string",
+    "type": "string",
+    "url": "string"
+   }
+  },
+  "Form.StringField": {
+   "required": {
+    "key": "string",
+    "type": "string"
+   }
+  },
+  "Provider.ID": "string",
+  "SessionInterruptResponse": {
+   "required": {
+    "interrupted": "boolean"
+   }
+  },
+  "Provider.Request": {
+   "required": {
+    "body": "object",
+    "headers": {
+     "map": {
+      "additional": "string"
+     }
+    },
+    "settings": "Provider.Settings"
+   }
+  },
+  "Model.CacheFormat": "string",
+  "Session.Inbox.MovePayload": {
+   "required": {
+    "location": "Location.PublicRef",
+    "projectID": "Project.ID"
+   }
+  },
+  "Session.Inbox.SyntheticPayload": {
+   "required": {
+    "text": "string"
+   }
+  },
+  "Form.MultiselectField": {
+   "required": {
+    "key": "string",
+    "options": {
+     "array": "Form.Option"
+    },
+    "type": "string"
+   }
+  },
+  "Form.IntegerField": {
+   "required": {
+    "key": "string",
+    "type": "string"
+   }
+  },
+  "Form.Option": {
+   "required": {
+    "label": "string",
+    "value": "string"
+   }
+  },
+  "Session.Message.ToolState.Error": {
+   "required": {
+    "error": "Session.StructuredError",
+    "input": "object",
+    "status": "string"
+   }
+  },
+  "Form.NumberField": {
+   "required": {
+    "key": "string",
+    "type": "string"
+   }
+  },
+  "Session.Message.ToolState.Completed": {
+   "required": {
+    "content": {
+     "array": "Tool.Content"
+    },
+    "input": "object",
+    "status": "string"
+   }
+  },
+  "Permission.Effect": "string",
+  "Provider.CacheTTL": "string",
+  "Form.When": {
+   "required": {
+    "key": "string",
+    "op": "string",
+    "value": {
+     "anyOf": [
+      "\"boolean\"",
+      "\"number\"",
+      "\"string\"",
+      "\"string\""
+     ]
+    }
+   }
+  },
+  "Form.BooleanField": {
+   "required": {
+    "key": "string",
+    "type": "string"
+   }
+  },
+  "Provider.Settings": {
+   "required": {}
+  },
+  "Tool.Content": {
+   "anyOf": [
+    "\"Tool.FileContent\"",
+    "\"Tool.TextContent\""
+   ]
+  },
+  "Provider.Transport": "string",
+  "Tool.FileContent": {
+   "required": {
+    "mime": "string",
+    "type": "string",
+    "uri": "string"
+   }
+  },
+  "Tool.TextContent": {
+   "required": {
+    "text": "string",
+    "type": "string"
+   }
+  }
+ },
+ "version": "2.2.5"
+}

@@ -1,0 +1,210 @@
+name: MuxHaven
+options:
+  minimumXcodeGenVersion: 2.45.3
+  xcodeVersion: "26.3"
+  projectFormat: xcode16_3
+  developmentLanguage: en
+  useBaseInternationalization: false
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: false
+  defaultConfig: Release
+  postGenCommand: python3 normalize-project.py
+
+# Xcode Cloud opens the checked-in project; XcodeGen is only a maintenance tool.
+packages:
+  MuxHaven:
+    path: ..
+    group: ""
+  SwiftTerm:
+    url: https://github.com/bigtomcat6/SwiftTerm
+    revision: 2f757cbc0ead70a690fcf8c9776a32ed679314f1
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: false
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    SDKROOT: macosx
+    SWIFT_VERSION: "6.0"
+    # Match SwiftPM's checkout-folder identity; standardizepath removes dir's trailing slash.
+    SWIFT_PACKAGE_NAME: $(SRCROOT:dir:standardizepath:file:lower:c99extidentifier)
+    DEVELOPMENT_TEAM: XD63JV858G
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: true
+    ENABLE_APP_SANDBOX: false
+    ENABLE_USER_SCRIPT_SANDBOXING: true
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    VERSIONING_SYSTEM: apple-generic
+    CLANG_ENABLE_MODULES: true
+  configs:
+    Release:
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      SWIFT_COMPILATION_MODE: wholemodule
+
+targets:
+  MuxHaven:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../Apps/MuxHavenMac
+        excludes: [Resources]
+      - path: MuxHavenHost.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
+    settings:
+      base:
+        PRODUCT_NAME: MuxHaven
+        PRODUCT_MODULE_NAME: MuxHavenMac
+        PRODUCT_BUNDLE_IDENTIFIER: org.muxhaven.local.app
+        EXECUTABLE_NAME: MuxHavenMac
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        SKIP_INSTALL: false
+        INSTALL_PATH: $(LOCAL_APPS_DIR)
+        COMBINE_HIDPI_IMAGES: true
+        # Archive provenance verifies Git HEAD; trusted release scripts need .git access.
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+    dependencies:
+      - package: MuxHaven
+        product: MuxHavenCore
+      - package: MuxHaven
+        product: MuxHavenHost
+      - package: SwiftTerm
+        product: SwiftTerm
+      - target: muxhaven-host
+        link: false
+        embed: true
+        copy:
+          destination: executables
+      - target: muxhaven-hook
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+      - target: MuxHaven_MuxHavenMac
+        link: false
+        embed: true
+        codeSign: false
+        copy:
+          destination: resources
+    postBuildScripts:
+      - name: Decode committed application icon
+        path: decode-icon.sh
+        showEnvVars: false
+        inputFiles:
+          - $(SRCROOT)/../scripts/app/AppIcon.icns.base64
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns
+      - name: Assemble Host support app and pinned observation helper
+        path: assemble-support-app.sh
+        shell: /bin/bash
+        showEnvVars: false
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/../Apps/MuxHavenHostService
+          - $(SRCROOT)/../Apps/MuxHavenHook
+          - $(SRCROOT)/../Packages/MuxHavenCore
+          - $(SRCROOT)/../Packages/MuxHavenHost
+          - $(SRCROOT)/../Packages/MuxHavenIngress
+          - $(SRCROOT)/../Packages/CSQLite
+          - $(SRCROOT)/../Package.swift
+          - $(SRCROOT)/../Package.resolved
+          - $(SRCROOT)/../build/rust-observe/cloud/muxhaven-observe
+          - $(SRCROOT)/../scripts/app/assemble-host-runtime.sh
+          - $(SRCROOT)/../scripts/app/check-observe-helper.py
+          - $(SRCROOT)/../scripts/app/host-build-manifest.py
+          - $(SRCROOT)/../scripts/app/HostRuntime-Info.plist
+          - $(SRCROOT)/../scripts/app/MuxHavenHost.plist
+          - $(SRCROOT)/../scripts/app/write-host-settings.py
+          - $(SRCROOT)/embed-observe-helper.sh
+          - $(SRCROOT)/MuxHavenHost.plist
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/MuxHavenHostRuntime.app/Contents/Resources/host-build.json
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/muxhaven-observe
+      - name: Record verified Cloud archive source
+        script: /usr/bin/python3 "${SRCROOT}/write-source-provenance.py"
+        showEnvVars: false
+        runOnlyWhenInstalling: true
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/release-source.json
+
+  muxhaven-host:
+    type: tool
+    platform: macOS
+    sources: [../Apps/MuxHavenHostService]
+    settings:
+      base:
+        PRODUCT_NAME: muxhaven-host
+        PRODUCT_MODULE_NAME: MuxHavenHostService
+        PRODUCT_BUNDLE_IDENTIFIER: org.muxhaven.local.app.host
+        SKIP_INSTALL: true
+        GENERATE_INFOPLIST_FILE: false
+        # MuxHavenHostService.swift declares @main, as it does under SwiftPM.
+        OTHER_SWIFT_FLAGS: $(inherited) -parse-as-library
+    dependencies:
+      - package: MuxHaven
+        product: MuxHavenCore
+      - package: MuxHaven
+        product: MuxHavenHost
+      - package: MuxHaven
+        product: MuxHavenIngress
+
+  muxhaven-hook:
+    type: tool
+    platform: macOS
+    sources: [../Apps/MuxHavenHook]
+    settings:
+      base:
+        PRODUCT_NAME: muxhaven-hook
+        PRODUCT_MODULE_NAME: MuxHavenHook
+        PRODUCT_BUNDLE_IDENTIFIER: org.muxhaven.local.app.hook
+        SKIP_INSTALL: true
+        GENERATE_INFOPLIST_FILE: false
+    dependencies:
+      - package: MuxHaven
+        product: MuxHavenCore
+      - package: MuxHaven
+        product: MuxHavenIngress
+
+  MuxHaven_MuxHavenMac:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: ../Apps/MuxHavenMac/Resources
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: MuxHaven_MuxHavenMac
+        PRODUCT_BUNDLE_IDENTIFIER: org.muxhaven.local.app.resources
+        INFOPLIST_FILE: Resources-Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        SKIP_INSTALL: true
+        CODE_SIGNING_ALLOWED: false
+        CODE_SIGNING_REQUIRED: false
+        # Match SwiftPM's existing flat resources-only bundle layout.
+        CONTENTS_FOLDER_PATH: $(WRAPPER_NAME)
+        UNLOCALIZED_RESOURCES_FOLDER_PATH: $(CONTENTS_FOLDER_PATH)
+        INFOPLIST_PATH: $(CONTENTS_FOLDER_PATH)/Info.plist
+
+schemes:
+  MuxHavenRelease:
+    build:
+      targets:
+        MuxHaven: all
+      parallelizeBuild: true
+      buildImplicitDependencies: true
+    run:
+      config: Release
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+      revealArchiveInOrganizer: false

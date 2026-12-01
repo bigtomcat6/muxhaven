@@ -1,0 +1,1007 @@
+"""Packaging regressions for the independent Host support app.
+
+The archive test executes the production ``inspect_app`` traversal and plist/
+receipt validation while doubling only the external Apple binary inspectors.
+The signing-order test executes the production packaging script with an
+explicitly fake tool bin (codesign, security, hdiutil, xcrun, ...); no real
+Developer ID identity, keychain, notarization or service is reachable. The
+assembly tests execute the production support-app assembler.
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CLOUD_UPLOAD = ROOT / "scripts/release/cloud-upload.py"
+RELEASE_PACKAGE = ROOT / "scripts/release/package-dmg.sh"
+CI_PACKAGE = ROOT / "ci_scripts/package-dmg.sh"
+ASSEMBLER = ROOT / "scripts/app/assemble-host-runtime.sh"
+RELEASE_PROJECT = ROOT / "release/project.yml"
+DESKTOP_INFO = ROOT / "scripts/app/Info.plist"
+RUNTIME_INFO = ROOT / "scripts/app/HostRuntime-Info.plist"
+LEGACY_TEMPLATE = ROOT / "scripts/app/MuxHavenHost.plist"
+DISTRIBUTION_LEGACY_TEMPLATE = ROOT / "release/MuxHavenHost.plist"
+DEVELOPMENT_NAMESPACE = "org.muxhaven.local.app.development"
+PRODUCTION_NAMESPACE = "org.muxhaven.local.app"
+RUNTIME_BUNDLE = "MuxHavenHostRuntime.app"
+KEY = "a" * 64
+
+
+def deployment_key():
+    """The Info.plist key the owning service reads as its signed namespace."""
+    source = (ROOT / "Apps/MuxHavenHostService/HostServiceCommand.swift").read_text()
+    match = re.search(r'forInfoDictionaryKey: "([^"]+)"', source)
+    if match is None:
+        raise AssertionError("Host service has no deployment namespace lookup")
+    return match.group(1)
+
+
+DEPLOYMENT_KEY = deployment_key()
+
+
+def load_cloud_upload():
+    spec = importlib.util.spec_from_file_location("release_cloud_upload", CLOUD_UPLOAD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cloud_env(commit):
+    return {
+        "CI_XCODE_CLOUD": "TRUE", "CI": "TRUE",
+        "CI_TEAM_ID": "1295ac53-300c-466c-9a88-829422a421c6",
+        "CI_PRODUCT_PLATFORM": "macOS", "CI_XCODE_SCHEME": "MuxHavenRelease",
+        "CI_START_CONDITION": "manual", "CI_TAG": "v0.1.0",
+        "CI_GIT_REF": "refs/tags/v0.1.0", "CI_COMMIT": commit,
+        "CI_BUILD_ID": "11111111-1111-4111-8111-111111111111",
+        "CI_WORKFLOW_ID": "22222222-2222-4222-8222-222222222222",
+        "CI_BUILD_NUMBER": "1", "CI_XCODEBUILD_ACTION": "archive",
+        "CI_XCODEBUILD_EXIT_CODE": "0",
+    }
+
+
+def runtime_relative(*parts):
+    return "/".join(("Contents/Helpers", RUNTIME_BUNDLE, *parts))
+
+
+class PackagingFixture:
+    """Assemble a support app through the production assembler."""
+
+    def __init__(self, test, root):
+        self.test = test
+        self.root = Path(root)
+        self.products = self.root / "products"
+        self.products.mkdir()
+        for name in ("muxhaven-host", "muxhaven-hook"):
+            path = self.products / name
+            path.write_bytes(b"synthetic release product; never executed\n")
+            path.chmod(0o700)
+        self.manifest = self.root / "host-build.json"
+        self.manifest.write_text(json.dumps(
+            {"schema": 1, "inputsSchema": 1, "key": KEY}) + "\n")
+        self.manifest.chmod(0o600)
+
+    def assemble(self, output, namespace):
+        output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["/bin/bash", str(ASSEMBLER),
+             "--repository", str(ROOT), "--products", str(self.products),
+             "--output", str(output), "--namespace", namespace,
+             "--manifest", str(self.manifest)],
+            capture_output=True, text=True, timeout=60)
+        self.test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return output
+
+
+class ArchiveSupportAppTests(unittest.TestCase):
+    def make_archive_app(self, root, *, include_runtime):
+        app = Path(root) / "MuxHaven.app"
+        app.mkdir(parents=True)
+        executables = [
+            "Contents/MacOS/MuxHavenMac",
+            "Contents/MacOS/muxhaven-host",
+            "Contents/Helpers/muxhaven-hook",
+            "Contents/Helpers/muxhaven-observe",
+        ]
+        runtime_executables = [
+            runtime_relative("Contents/MacOS/muxhaven-host"),
+            runtime_relative("Contents/Helpers/muxhaven-hook"),
+        ]
+        for relative in executables + (runtime_executables if include_runtime else []):
+            path = app / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"Mach-O fixture inspected only through fake Apple tools\n")
+        resources = app / "Contents/Resources"
+        resources.mkdir(parents=True)
+        (resources / "AppIcon.icns").write_bytes(b"icns fixture")
+        (resources / "MuxHaven_MuxHavenMac.bundle").mkdir()
+        (resources / "release-source.json").write_text(json.dumps({
+            "schema": 1, "commit": "a" * 40, "tag": "v0.1.0",
+            "build_id": cloud_env("a" * 40)["CI_BUILD_ID"],
+            "workflow_id": cloud_env("a" * 40)["CI_WORKFLOW_ID"],
+        }))
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": PRODUCTION_NAMESPACE,
+            "CFBundleExecutable": "MuxHavenMac",
+            "LSMinimumSystemVersion": "26.0",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": "1",
+        }))
+        agent = app / "Contents/Library/LaunchAgents/MuxHavenHost.plist"
+        agent.parent.mkdir(parents=True)
+        agent.write_bytes(plistlib.dumps({
+            "Label": PRODUCTION_NAMESPACE + ".host",
+            "ProcessType": "Interactive",
+            "BundleProgram": "Contents/MacOS/muxhaven-host",
+            "ProgramArguments": ["muxhaven-host", "--namespace", PRODUCTION_NAMESPACE],
+        }))
+        if include_runtime:
+            runtime = app / "Contents/Helpers" / RUNTIME_BUNDLE
+            (runtime / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": PRODUCTION_NAMESPACE + ".hostruntime." + KEY,
+                "CFBundleExecutable": "muxhaven-host",
+                "CFBundlePackageType": "APPL",
+                "LSMinimumSystemVersion": "26.0",
+                DEPLOYMENT_KEY: PRODUCTION_NAMESPACE,
+            }))
+            (runtime / "Contents/Resources").mkdir(parents=True)
+            (runtime / "Contents/Resources/host-build.json").write_text(
+                json.dumps({"schema": 1, "inputsSchema": 1, "key": KEY}))
+            runtime_agents = runtime / "Contents/Library/LaunchAgents"
+            runtime_agents.mkdir(parents=True)
+            (runtime_agents / (PRODUCTION_NAMESPACE + ".host." + KEY + ".plist")).write_bytes(
+                plistlib.dumps({
+                    "Label": PRODUCTION_NAMESPACE + ".host." + KEY,
+                    "BundleProgram": "Contents/MacOS/muxhaven-host",
+                    "ProgramArguments": ["muxhaven-host", "--namespace", PRODUCTION_NAMESPACE],
+                }))
+        return app
+
+    def inspect(self, module, app):
+        mux = ["Contents/MacOS/MuxHavenMac", "Contents/MacOS/muxhaven-host",
+               "Contents/Helpers/muxhaven-hook", "Contents/Helpers/muxhaven-observe"]
+        runtime = [runtime_relative("Contents/MacOS/muxhaven-host"),
+                   runtime_relative("Contents/Helpers/muxhaven-hook")]
+        expected = {str(app / relative) for relative in mux + runtime}
+
+        def apple_tool(*arguments):
+            if arguments[:2] == ("/usr/bin/file", "-b"):
+                return ("Mach-O executable" if arguments[2] in expected else "data")
+            if arguments[:2] == ("/usr/bin/lipo", "-archs"):
+                return "arm64"
+            if arguments[:2] == ("/usr/bin/otool", "-l"):
+                return "platform MACOS\nminos 26.0\n"
+            if arguments[:2] == ("/usr/bin/otool", "-L"):
+                return ("fixture:\n\t/usr/lib/libSystem.B.dylib "
+                        "(compatibility version 1.0.0)\n")
+            raise AssertionError("Unexpected Apple inspection request: " + repr(arguments))
+
+        with mock.patch.object(module, "run_tool", side_effect=apple_tool):
+            module.inspect_app(app, cloud_env("a" * 40), "a" * 40,
+                               distribution=True)
+
+    def test_archive_contains_independent_host_app(self):
+        module = load_cloud_upload()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # A desktop-only archive must not be accepted: the desktop's four
+            # Mach-O members are not the complete distribution shape.
+            desktop_only = self.make_archive_app(root / "desktop-only",
+                                                 include_runtime=False)
+            with self.assertRaises(module.ReleaseError,
+                                   msg="desktop-only archive was accepted without a support app"):
+                self.inspect(module, desktop_only)
+
+            complete = self.make_archive_app(root / "complete", include_runtime=True)
+            # The production validator must also accept the real nested support
+            # app: six Mach-O members, its own manifest and build-qualified IDs.
+            try:
+                self.inspect(module, complete)
+            except module.ReleaseError as error:
+                self.fail("production archive validator rejected the complete "
+                          f"nested support app: {error}")
+            # The production traversal must see a self-identifying support app
+            # carrying its own manifest and no desktop receipt.
+            runtime = complete / "Contents/Helpers" / RUNTIME_BUNDLE
+            self.assertTrue((runtime / "Contents/Resources/host-build.json").is_file())
+            self.assertFalse((runtime / "Contents/Resources/release-source.json").exists())
+            self.assertFalse((runtime / "Contents/Resources/runtime-build.json").exists())
+            self.assertEqual(json.loads(
+                (runtime / "Contents/Resources/host-build.json").read_text())["key"], KEY)
+
+    def test_archive_requires_observation_helper(self):
+        module = load_cloud_upload()
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.make_archive_app(Path(temporary), include_runtime=True)
+            (app / "Contents/Helpers/muxhaven-observe").unlink()
+            with self.assertRaisesRegex(module.ReleaseError, "missing a required app helper"):
+                self.inspect(module, app)
+
+
+class HostManifestIndependenceTests(unittest.TestCase):
+    def test_host_manifest_has_no_desktop_release_dependency(self):
+        if sys.platform != "darwin":
+            self.skipTest("support-app assembly is macOS-only")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = PackagingFixture(self, root)
+            output = fixture.assemble(
+                root / "Runtimes" / KEY / RUNTIME_BUNDLE, PRODUCTION_NAMESPACE)
+            manifest = output / "Contents/Resources/host-build.json"
+            self.assertEqual(json.loads(manifest.read_text()),
+                             {"schema": 1, "inputsSchema": 1, "key": KEY})
+            for desktop_only in ("release-source.json", "runtime-build.json"):
+                self.assertFalse((output / "Contents/Resources" / desktop_only).exists(),
+                                 f"support app inherited desktop {desktop_only}")
+            info = plistlib.loads((output / "Contents/Info.plist").read_bytes())
+            self.assertEqual(info[DEPLOYMENT_KEY], PRODUCTION_NAMESPACE)
+            self.assertEqual(info["CFBundleExecutable"], "muxhaven-host")
+            self.assertEqual(info["CFBundleIdentifier"],
+                             f"{PRODUCTION_NAMESPACE}.hostruntime.{KEY}")
+            agents = list((output / "Contents/Library/LaunchAgents").iterdir())
+            self.assertEqual([path.name for path in agents],
+                             [f"{PRODUCTION_NAMESPACE}.host.{KEY}.plist"])
+
+            desktop = root / "desktop"
+            helpers = desktop / "Contents/Helpers"
+            helpers.mkdir(parents=True)
+            desktop_resources = desktop / "Contents/Resources"
+            desktop_resources.mkdir()
+            (desktop_resources / "release-source.json").write_text(
+                json.dumps({"schema": 1, "commit": "b" * 40, "dirty": True}))
+            shutil.copytree(output, helpers / RUNTIME_BUNDLE)
+            staged = helpers / RUNTIME_BUNDLE
+            self.assertEqual(json.loads(
+                (staged / "Contents/Resources/host-build.json").read_text()),
+                {"schema": 1, "inputsSchema": 1, "key": KEY})
+            self.assertFalse((staged / "Contents/Resources/release-source.json").exists())
+            self.assertFalse((staged / "Contents/Resources/runtime-build.json").exists())
+            self.assertEqual(
+                plistlib.loads((staged / "Contents/Info.plist").read_bytes())[DEPLOYMENT_KEY],
+                PRODUCTION_NAMESPACE)
+
+        # The release Xcode graph still must stage this independent app through
+        # the owning build-phase script, which supplies normalized Host settings.
+        project = RELEASE_PROJECT.read_text()
+        self.assertIn("assemble-support-app.sh", project,
+                      "release build graph does not assemble the support app")
+        self.assertIn(RUNTIME_BUNDLE, project,
+                      "release build graph does not embed the support app")
+        phase = (ROOT / "release/assemble-support-app.sh").read_text()
+        self.assertIn("assemble-host-runtime.sh", phase,
+                      "release build phase does not use the owning support app assembler")
+        self.assertIn("--settings", phase,
+                      "release build phase does not pass normalized Host settings")
+        self.assertIn("--namespace org.muxhaven.local.app", phase,
+                      "release build phase does not bind the distribution namespace")
+
+
+class SigningAndStagingTests(unittest.TestCase):
+    def write_executable(self, path, body):
+        path.write_text(body)
+        path.chmod(0o755)
+        return path
+
+    def fake_environment(self, temporary, archive_app):
+        """Production packaging script with explicitly fake external tools.
+
+        Only the final Developer ID/keychain/notary/tool calls are doubles. The
+        script's actual sign_code order, plist edits, staging and DMG path run.
+        """
+        temporary = Path(temporary)
+        fakebin = temporary / "fakebin"
+        fakebin.mkdir()
+        log = temporary / "codesign-invocations"
+        source_state = temporary / "hdiutil-source"
+        bash_env = temporary / "bash-env.sh"
+        bash_env.write_text(
+            "export() {\n"
+            "  local arg\n"
+            "  for arg in \"$@\"; do\n"
+            "    case \"$arg\" in PATH=*) return 0;; esac\n"
+            "  done\n"
+            "  if [ \"$#\" -gt 0 ]; then builtin export \"$@\"; fi\n"
+            "}\n"
+            "function /usr/libexec/PlistBuddy() { return 0; }\n")
+
+        package_text = RELEASE_PACKAGE.read_text()
+        team = re.search(r"grep -q '\^TeamIdentifier=(.*?)\$'", package_text)
+        authority = re.search(r"grep -q '\^Authority=(.*?)\$'", package_text)
+        self.assertIsNotNone(team, "package script has no team assertion")
+        self.assertIsNotNone(authority, "package script has no identity assertion")
+        team_literal = team.group(1)
+        authority_literal = authority.group(1)
+
+        self.write_executable(fakebin / "codesign", """#!/bin/bash
+for arg in "$@"; do printf '%s\\t' "$arg"; done >> "$FAKE_CODESIGN_LOG"
+printf '\\n' >> "$FAKE_CODESIGN_LOG"
+case " $* " in
+    *" --display "*)
+        printf 'TeamIdentifier=%s\\n' "$FAKE_TEAM" >&2
+        printf 'Authority=%s\\n' "$FAKE_AUTHORITY" >&2
+        printf 'CodeDirectory fixture flags=0x10000(runtime)\\n' >&2
+        printf 'Timestamp=Oct 30, 2026\\n' >&2
+        ;;
+esac
+exit 0
+""")
+        self.write_executable(fakebin / "security", """#!/bin/bash
+case "$1" in
+    find-identity)
+        printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "%s"\\n' "$FAKE_AUTHORITY"
+        ;;
+    list-keychains)
+        if [ "${2:-}" = "-d" ]; then printf '/Library/Keychains/System.keychain\\n'; fi
+        ;;
+esac
+exit 0
+""")
+        self.write_executable(fakebin / "openssl", """#!/bin/bash
+if [ "$1" = "rand" ]; then printf '%064d\\n' 0; exit 0; fi
+exit 0
+""")
+        self.write_executable(fakebin / "ditto", """#!/bin/bash
+if [ "$1" = "-c" ]; then printf 'zip fixture\\n' > "${@: -1}"; exit 0; fi
+cp -R "$1" "$2"
+""")
+        self.write_executable(fakebin / "hdiutil", """#!/bin/bash
+case "$1" in
+    create)
+        previous=
+        for arg in "$@"; do
+            if [ "$previous" = "-srcfolder" ]; then printf '%s\\n' "$arg" > "$FAKE_HDIUTIL_SOURCE"; fi
+            previous=$arg
+        done
+        printf 'dmg fixture\\n' > "${@: -1}"
+        ;;
+    attach)
+        previous=
+        for arg in "$@"; do
+            if [ "$previous" = "-mountpoint" ]; then mount=$arg; fi
+            previous=$arg
+        done
+        source=$(<"$FAKE_HDIUTIL_SOURCE")
+        mkdir -p "$mount"
+        cp -R "$source/MuxHaven.app" "$mount/"
+        ln -s /Applications "$mount/Applications"
+        ;;
+esac
+exit 0
+""")
+        self.write_executable(fakebin / "xcrun", """#!/bin/bash
+if [ "$1" = "notarytool" ]; then
+    printf '{"id":"33333333-3333-4333-8333-333333333333","status":"Accepted"}\\n'
+    exit 0
+fi
+exit 0
+""")
+        for name in ("plutil", "spctl"):
+            self.write_executable(fakebin / name, "#!/bin/bash\nexit 0\n")
+        # The uploader boundary is doubled only for Cloud-environment, secrets,
+        # Apple-inspection, notary-result, manifest and upload subcommands. The
+        # packaging script's own control flow, paths and codesign order are real.
+        self.write_executable(fakebin / "python3", """#!/bin/bash
+if [ "${1:-}" = "-" ]; then
+    case "${2:-}" in
+        *identities) printf '%040d\\n' 0 ;;
+        *search-list) printf '/Library/Keychains/System.keychain\\n' ;;
+    esac
+    exit 0
+fi
+case "${2:-}" in
+    validate-env) printf '0.1.0\\n';;
+    validate-toolchain) ;;
+    prepare-secrets)
+        mkdir -p "$3"
+        printf 'p12 fixture\\n' > "$3/signing.p12"
+        printf -- '-----BEGIN PRIVATE KEY-----\\n' > "$3/AuthKey.p8"
+        chmod 600 "$3/signing.p12" "$3/AuthKey.p8"
+        ;;
+    inspect-app) ;;
+    notary-result) printf '33333333-3333-4333-8333-333333333333\\n';;
+    write-manifest)
+        printf '{"fixture":true}\\n' > "$3/release-manifest.json"
+        printf '%s  %s\\n' 0 "MuxHaven-0.1.0-macOS-arm64.dmg" > "$3/SHA256SUMS"
+        ;;
+    upload) ;;
+esac
+exit 0
+""")
+        env = {
+            "PATH": f"{fakebin}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "BASH_ENV": str(bash_env),
+            "HOME": os.environ["HOME"],
+            "TMPDIR": str(temporary),
+            "FAKE_CODESIGN_LOG": str(log),
+            "FAKE_HDIUTIL_SOURCE": str(source_state),
+            "FAKE_TEAM": team_literal,
+            "FAKE_AUTHORITY": authority_literal,
+            "CI_ARCHIVE_PATH": str(temporary / "archive"),
+            **{name: "fixture-secret" for name in (
+                "DEVELOPER_ID_P12_BASE64",
+                "DEVELOPER_ID_P12_PASSWORD", "ASC_KEY_ID", "ASC_ISSUER_ID",
+                "ASC_PRIVATE_KEY_BASE64", "RELEASE_GITHUB_TOKEN")},
+            **cloud_env("a" * 40),
+        }
+        archive_products = temporary / "archive/Products/Applications"
+        archive_products.mkdir(parents=True)
+        shutil.copytree(archive_app, archive_products / "MuxHaven.app")
+        return env, log
+
+    def make_distribution_archive(self, root):
+        app = Path(root) / "MuxHaven.app"
+        app.mkdir(parents=True)
+        for relative in [
+            "Contents/MacOS/MuxHavenMac",
+            "Contents/MacOS/muxhaven-host",
+            "Contents/Helpers/muxhaven-hook",
+            "Contents/Helpers/muxhaven-observe",
+            runtime_relative("Contents/MacOS/muxhaven-host"),
+            runtime_relative("Contents/Helpers/muxhaven-hook"),
+        ]:
+            path = app / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture executable; fake codesign only\n")
+        resources = app / "Contents/Resources"
+        resources.mkdir(parents=True)
+        (resources / "AppIcon.icns").write_bytes(b"icns fixture")
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": PRODUCTION_NAMESPACE,
+            "CFBundleExecutable": "MuxHavenMac",
+            "LSMinimumSystemVersion": "26.0",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": "1",
+        }))
+        return app
+
+    def test_signing_order_preserves_nested_host_signature(self):
+        if sys.platform != "darwin":
+            self.skipTest("production packaging invokes the macOS Developer ID toolchain")
+        with tempfile.TemporaryDirectory() as temporary:
+            archive_app = self.make_distribution_archive(temporary)
+            env, log = self.fake_environment(temporary, archive_app)
+            result = subprocess.run(
+                ["/bin/bash", str(RELEASE_PACKAGE)],
+                capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(result.returncode, 0,
+                             result.stdout[-4000:] + result.stderr[-4000:])
+            calls = [[part for part in line.split("\t") if part]
+                     for line in log.read_text().splitlines() if line]
+
+        signs = [call for call in calls if "--sign" in call]
+        signed = [Path(call[-1]) for call in signs]
+        apps = [path for path in signed
+                if path.name == "MuxHaven.app" and path.parent.name == "disk"]
+        self.assertEqual(len(apps), 1, f"desktop app was not signed exactly once: {signed}")
+        app_root = apps[0]
+        legacy_hook = app_root / "Contents/Helpers/muxhaven-hook"
+        legacy_host = app_root / "Contents/MacOS/muxhaven-host"
+        observer = app_root / "Contents/Helpers/muxhaven-observe"
+        self.assertEqual(signed.count(observer), 1, "observation helper must be Developer ID signed exactly once")
+        support = app_root / "Contents/Helpers" / RUNTIME_BUNDLE
+        support_hook = support / "Contents/Helpers/muxhaven-hook"
+        support_host = support / "Contents/MacOS/muxhaven-host"
+
+        for path, label in ((support, "support app"),
+                            (support_hook, "support hook"),
+                            (support_host, "support Host")):
+            self.assertIn(path, signed, f"nested {label} was never signed")
+        order = {path: index for index, path in enumerate(signed)}
+        self.assertLess(order[observer], order[app_root])
+        self.assertLess(order[legacy_hook], order[legacy_host])
+        self.assertLess(order[support_hook], order[support_host])
+        self.assertLess(order[support_host], order[support])
+        self.assertLess(order[legacy_host], order[support])
+        self.assertLess(order[support], order[app_root])
+
+        verification = [call for call in calls if "--verify" in call]
+        self.assertTrue(
+            any(call[-1] == str(support) and "--strict" in call
+                for call in verification),
+            "support app was not verified as a standalone signed artifact")
+
+    def test_helpers_resolve_after_host_staging(self):
+        if sys.platform != "darwin":
+            self.skipTest("support-app assembly is macOS-only")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = PackagingFixture(self, root)
+            staged = fixture.assemble(
+                root / "Runtimes" / KEY / RUNTIME_BUNDLE, PRODUCTION_NAMESPACE)
+            hook = staged / "Contents/Helpers/muxhaven-hook"
+            host = staged / "Contents/MacOS/muxhaven-host"
+            self.assertTrue(hook.is_file())
+            self.assertTrue(host.is_file())
+            self.assertEqual(hook.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(host.stat().st_mode & 0o777, 0o700)
+            # The helper layout is the same one HookExecutableLocator derives
+            # for an executable under Contents/MacOS; helpers are never flattened.
+            self.assertFalse((staged / "Contents/muxhaven-hook").exists())
+            self.assertFalse((staged / "muxhaven-hook").exists())
+
+            desktop = root / "desktop"
+            legacy = desktop / "Contents/Helpers"
+            legacy.mkdir(parents=True)
+            (legacy / "muxhaven-hook").write_bytes(b"legacy desktop hook\n")
+            (legacy / "muxhaven-hook").chmod(0o700)
+            legacy_host = desktop / "Contents/MacOS"
+            legacy_host.mkdir(parents=True)
+            (legacy_host / "muxhaven-host").write_bytes(b"legacy desktop host\n")
+            shutil.copytree(staged, legacy / RUNTIME_BUNDLE)
+            support = legacy / RUNTIME_BUNDLE
+            self.assertNotEqual((legacy / "muxhaven-hook").read_bytes(),
+                                (support / "Contents/Helpers/muxhaven-hook").read_bytes(),
+                                "staged support helper aliases the desktop legacy hook")
+            self.assertTrue((support / "Contents/Resources/host-build.json").is_file())
+
+        # The release build graph must carry the staged app into the archive.
+        release_project = RELEASE_PROJECT.read_text()
+        self.assertIn(RUNTIME_BUNDLE, release_project,
+                      "release build graph does not embed the support app")
+        self.assertIn("Contents/Helpers", release_project,
+                      "release build graph does not preserve the support helper path")
+
+
+class XcodeSupportPhaseTests(unittest.TestCase):
+    """Execute the production post-build phase with Xcode's distinct roots.
+
+    The toolchain/SwiftPM metadata readers, observer binary inspection and
+    Apple ``codesign`` boundary are doubled. Both assembly scripts and the
+    desktop embed run against synthetic products without a Rust workspace.
+    """
+
+    PHASE = ROOT / "release/assemble-support-app.sh"
+
+    def write(self, path, text, mode=0o644):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(mode)
+        return path
+
+    def make_fixture(self, root, *, signing_allowed, identity, refuse_sign=False,
+                     hardened_runtime="YES", archive_symlinks=False):
+        # The production phase canonicalizes Xcode roots with `pwd -P`; keep the
+        # fixture's own expectations on the same resolved paths.
+        root = Path(root).resolve()
+        checkout = root / "checkout"
+        release = checkout / "release"
+        scripts = checkout / "scripts/app"
+        release.mkdir(parents=True)
+        scripts.mkdir(parents=True)
+        shutil.copy2(self.PHASE, release / "assemble-support-app.sh")
+        shutil.copy2(ROOT / "release/embed-observe-helper.sh", release)
+        artifact = self.write(checkout / "build/rust-observe/cloud/muxhaven-observe",
+                              "synthetic staged observer\n", 0o755)
+        self.write(scripts / "check-observe-helper.py", '''\
+import pathlib
+import sys
+assert sys.argv[2:] == ["--minimum-os", "26.0"]
+assert pathlib.Path(sys.argv[1]).read_bytes() == b"synthetic staged observer\\n"
+''')
+        for name in ("assemble-host-runtime.sh", "HostRuntime-Info.plist",
+                     "MuxHavenHost.plist"):
+            shutil.copy2(ROOT / "scripts/app" / name, scripts / name)
+        # These two readers normally evaluate the real toolchain and SwiftPM
+        # graph. Fixture copies keep those external build-system queries out
+        # while the owning phase and assembler checks remain the production
+        # scripts.
+        self.write(scripts / "write-host-settings.py", '''\
+import json
+import pathlib
+import sys
+output = pathlib.Path(sys.argv[1])
+output.parent.mkdir(parents=True, exist_ok=True)
+settings = {
+    "platform": "macos", "configuration": "release", "architecture": "arm64",
+    "minimumOS": "26.0", "swiftLanguageVersion": "6",
+    "toolchain": "Apple Swift fixture",
+    "compilerFlags": ["-parse-as-library"],
+    "linkerFlags": [], "generatedInputs": [],
+}
+output.write_text(json.dumps(settings, sort_keys=True) + "\\n", encoding="utf-8")
+''', 0o755)
+        self.write(scripts / "host-build-manifest.py", '''\
+import json
+import pathlib
+import sys
+output = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
+output.write_text(json.dumps(
+    {"schema": 1, "inputsSchema": 1, "key": "a" * 64}) + "\\n", encoding="utf-8")
+''', 0o755)
+
+        # Archive SKIP_INSTALL products can be symlinks to UninstalledProducts,
+        # away from the desktop app's installation root. Xcode's earlier copy
+        # phases have already embedded regular copies before this phase runs.
+        products = root / "built-products"
+        products.mkdir()
+        uninstalled = root / "UninstalledProducts/macosx"
+        uninstalled.mkdir(parents=True)
+        host_product = b"#!/bin/sh\n# built Host product\nexit 0\n"
+        hook_product = b"#!/bin/sh\n# built hook product\nexit 0\n"
+        for name, body in (("muxhaven-host", host_product),
+                           ("muxhaven-hook", hook_product)):
+            path = (uninstalled if archive_symlinks else products) / name
+            path.write_bytes(body)
+            path.chmod(0o755)
+            if archive_symlinks:
+                (products / name).symlink_to(path)
+
+        install = root / "install-root"
+        contents = install / "MuxHaven.app/Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "Helpers").mkdir()
+        embedded_host = contents / "MacOS/muxhaven-host"
+        embedded_hook = contents / "Helpers/muxhaven-hook"
+        embedded_host.write_bytes(
+            b"#!/bin/sh\n# embedded desktop Host copy\nexit 0\n")
+        embedded_hook.write_bytes(
+            b"#!/bin/sh\n# embedded desktop hook copy\nexit 0\n")
+        embedded_host.chmod(0o755)
+        embedded_hook.chmod(0o755)
+
+        temporary = root / "target-temp"
+        temporary.mkdir()
+        # A neighboring input directory is not owned by this phase's mktemp.
+        foreign_inputs = temporary / "host-support-inputs.foreign"
+        foreign_inputs.mkdir()
+        (foreign_inputs / "keep").write_bytes(b"unrelated temporary input\n")
+        log = root / "codesign-log"
+        bash_env = root / "bash-env.sh"
+        bash_env.write_text('''\
+function /usr/bin/codesign() {
+    local arg last= deep=0 sign=0 verify=0
+    for arg in "$@"; do printf '%s\\t' "$arg"; done >> "$FAKE_CODESIGN_LOG"
+    printf '\\n' >> "$FAKE_CODESIGN_LOG"
+    for arg in "$@"; do
+        case "$arg" in
+            --deep) deep=1 ;;
+            --sign) sign=1 ;;
+            --verify) verify=1 ;;
+        esac
+        last=$arg
+    done
+    if [ "$sign" = 1 ]; then
+        if [ "${FAKE_CODESIGN_REFUSE:-0}" = 1 ]; then return 42; fi
+        if [ -d "$last" ]; then
+            mkdir -p "$last/Contents/_CodeSignature" || return 1
+            : > "$last/Contents/_CodeSignature/CodeResources" || return 1
+        else
+            : > "$last.sealed" || return 1
+        fi
+    elif [ "$verify" = 1 ]; then
+        if [ -d "$last" ]; then
+            test -d "$last/Contents/_CodeSignature" || return 1
+            if [ "$deep" = 1 ]; then
+                test -f "$last/Contents/MacOS/muxhaven-host.sealed" || return 1
+                test -f "$last/Contents/Helpers/muxhaven-hook.sealed" || return 1
+            fi
+        else
+            test -f "$last.sealed" || return 1
+        fi
+    fi
+    return 0
+}
+''')
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "BASH_ENV": str(bash_env),
+            "SRCROOT": str(release),
+            "TARGET_BUILD_DIR": str(install),
+            "BUILT_PRODUCTS_DIR": str(products),
+            "CONTENTS_FOLDER_PATH":
+                "MuxHaven.app/Contents",
+            "TARGET_TEMP_DIR": str(temporary),
+            "CONFIGURATION": "Release",
+            "MACOSX_DEPLOYMENT_TARGET": "26.0",
+            "SWIFT_VERSION": "6.0",
+            "ARCHS": "arm64",
+            "CODE_SIGNING_ALLOWED": signing_allowed,
+            "EXPANDED_CODE_SIGN_IDENTITY": identity,
+            "ENABLE_HARDENED_RUNTIME": hardened_runtime,
+            "FAKE_CODESIGN_LOG": str(log),
+            "FAKE_CODESIGN_REFUSE": "1" if refuse_sign else "0",
+        }
+        return {
+            "env": env,
+            "log": log,
+            "support": contents / "Helpers/MuxHavenHostRuntime.app",
+            "desktop": install / "MuxHaven.app",
+            "observer": contents / "Helpers/muxhaven-observe",
+            "artifact": artifact,
+            "host": embedded_host.read_bytes(),
+            "hook": embedded_hook.read_bytes(),
+            "products": products,
+            "temporary": temporary,
+        }
+
+    def run_phase(self, root, **fixture_options):
+        fixture = self.make_fixture(root, **fixture_options)
+        return fixture, self.run_fixture(fixture)
+
+    def run_fixture(self, fixture):
+        return subprocess.run(
+            ["/bin/bash", str(Path(fixture["env"]["SRCROOT"]) /
+                              "assemble-support-app.sh")],
+            capture_output=True, text=True, timeout=120, env=fixture["env"])
+
+    def codesign_calls(self, fixture):
+        log = fixture["log"]
+        if not log.exists():
+            return []
+        return [[part for part in line.split("\t") if part]
+                for line in log.read_text().splitlines() if line]
+
+    def file_state(self, path):
+        # Reads can update atime; track identity, permissions, writes and content.
+        info = path.lstat()
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                path.readlink() if path.is_symlink() else path.read_bytes())
+
+    def seal_desktop(self, fixture):
+        result = subprocess.run(
+            ["/bin/bash", "-c",
+             '/usr/bin/codesign --force --sign "$IDENTITY" --options runtime "$APP"'],
+            capture_output=True, text=True, timeout=60,
+            env={**fixture["env"], "IDENTITY": "FAKE-CODE-SIGN-IDENTITY",
+                 "APP": str(fixture["desktop"])})
+        self.assertEqual(result.returncode, 0,
+                         result.stdout[-4000:] + result.stderr[-4000:])
+
+    def test_xcode_phase_uses_embedded_tool_copies(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture, result = self.run_phase(
+                Path(temporary), signing_allowed="NO", identity="")
+            self.assertEqual(result.returncode, 0,
+                             result.stdout[-4000:] + result.stderr[-4000:])
+            support = fixture["support"]
+            host = support / "Contents/MacOS/muxhaven-host"
+            hook = support / "Contents/Helpers/muxhaven-hook"
+            self.assertEqual(host.read_bytes(), fixture["host"],
+                             "support Host did not come from the embedded copy")
+            self.assertEqual(hook.read_bytes(), fixture["hook"],
+                             "support hook did not come from the embedded copy")
+            self.assertNotEqual(
+                host.read_bytes(), (fixture["products"] / "muxhaven-host").read_bytes(),
+                "support Host was sourced from the unembedded product")
+            self.assertEqual(host.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(hook.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(fixture["observer"].read_bytes(), fixture["artifact"].read_bytes())
+            self.assertFalse((support / "Contents/Helpers/muxhaven-observe").exists())
+            self.assertIn("Assembled %s" % support, result.stdout)
+            self.assertFalse(fixture["log"].exists()
+                              and fixture["log"].read_text(),
+                              "an unsigned build context invoked codesign")
+
+    def test_xcode_phase_accepts_archive_product_symlinks_via_embedded_copies(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.make_fixture(
+                Path(temporary), signing_allowed="YES",
+                identity="FAKE-CODE-SIGN-IDENTITY", archive_symlinks=True)
+            products = [fixture["products"] / name
+                        for name in ("muxhaven-host", "muxhaven-hook")]
+            before = [(self.file_state(path), self.file_state(path.resolve()))
+                      for path in products]
+            result = self.run_fixture(fixture)
+            self.assertEqual(result.returncode, 0,
+                             result.stdout[-4000:] + result.stderr[-4000:])
+            support = fixture["support"]
+            host = support / "Contents/MacOS/muxhaven-host"
+            hook = support / "Contents/Helpers/muxhaven-hook"
+            self.assertEqual(host.read_bytes(), fixture["host"])
+            self.assertEqual(hook.read_bytes(), fixture["hook"])
+            for path, snapshot in zip(products, before):
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(
+                    (self.file_state(path), self.file_state(path.resolve())),
+                    snapshot, "Archive product link or original target was modified")
+                self.assertNotEqual(path.read_bytes(), fixture[
+                    "host" if path.name == "muxhaven-host" else "hook"])
+            calls = self.codesign_calls(fixture)
+            signs = [call for call in calls if "--sign" in call]
+            self.assertEqual([Path(call[-1]) for call in signs],
+                             [hook, host, support, fixture["observer"]])
+            for call in signs:
+                self.assertEqual(call[call.index("--sign") + 1],
+                                 "FAKE-CODE-SIGN-IDENTITY")
+            self.assertTrue(any("--deep" in call and "--verify" in call
+                                and call[-1] == str(support) for call in calls))
+            self.assertIn("Assembled %s" % support, result.stdout.splitlines())
+            self.assertEqual(
+                sorted(path.name for path in fixture["temporary"].iterdir()),
+                ["host-settings.json", "host-support-inputs.foreign"],
+                "phase leaked its private products stage or removed foreign inputs")
+            self.assertEqual(
+                (fixture["temporary"] / "host-support-inputs.foreign/keep").read_bytes(),
+                b"unrelated temporary input\n")
+
+    def test_xcode_phase_refuses_symlinked_embedded_inputs_without_effects(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            for relative in ("Contents/MacOS/muxhaven-host",
+                             "Contents/Helpers/muxhaven-hook"):
+                with self.subTest(embedded=relative):
+                    fixture = self.make_fixture(
+                        Path(temporary) / Path(relative).name,
+                        signing_allowed="YES", identity="FAKE-CODE-SIGN-IDENTITY")
+                    embedded = fixture["desktop"] / relative
+                    target = fixture["products"] / embedded.name
+                    embedded.unlink()
+                    embedded.symlink_to(target)
+                    before = (self.file_state(target), self.file_state(embedded))
+                    # Validation must precede removal of a published incremental
+                    # runtime, writing settings, staging inputs or signing.
+                    support = fixture["support"]
+                    support.mkdir()
+                    marker = support / "keep"
+                    marker.write_bytes(b"existing published runtime\n")
+                    result = self.run_fixture(fixture)
+                    self.assertNotEqual(result.returncode, 0,
+                                        "a symlinked embedded input was accepted")
+                    self.assertIn("embedded", result.stderr)
+                    self.assertEqual(marker.read_bytes(), b"existing published runtime\n")
+                    self.assertEqual((self.file_state(target), self.file_state(embedded)),
+                                     before, "refusal mutated the embedded input or target")
+                    self.assertFalse(fixture["log"].exists())
+                    self.assertEqual(
+                        [path.name for path in fixture["temporary"].iterdir()],
+                        ["host-support-inputs.foreign"])
+
+    def test_xcode_phase_fails_without_staged_observer_even_with_a_stale_copy(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            for stale in (False, True):
+                with self.subTest(stale=stale):
+                    fixture = self.make_fixture(
+                        Path(temporary) / str(stale), signing_allowed="NO", identity="")
+                    fixture["artifact"].unlink()
+                    if stale:
+                        self.write(fixture["observer"], "stale desktop observer\n", 0o755)
+                    result = self.run_fixture(fixture)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("Cloud-staged Rust observation helper is missing", result.stderr)
+                    self.assertNotIn(f"Assembled {fixture['support']}", result.stdout.splitlines())
+
+    def test_xcode_phase_signs_nested_support_in_current_xcode_context(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture, result = self.run_phase(
+                root / "signed", signing_allowed="YES",
+                identity="FAKE-CODE-SIGN-IDENTITY")
+            self.assertEqual(result.returncode, 0,
+                             result.stdout[-4000:] + result.stderr[-4000:])
+            support = fixture["support"]
+            hook = support / "Contents/Helpers/muxhaven-hook"
+            host = support / "Contents/MacOS/muxhaven-host"
+            calls = self.codesign_calls(fixture)
+            signs = [call for call in calls if "--sign" in call]
+            signed = [Path(call[-1]) for call in signs]
+            self.assertEqual(
+                [path for path in signed if path in (hook, host, support)],
+                [hook, host, support],
+                f"nested signing order is not hook -> Host -> support: {signed}")
+            self.assertTrue((hook.parent / (hook.name + ".sealed")).is_file())
+            self.assertTrue((host.parent / (host.name + ".sealed")).is_file())
+            self.assertTrue(
+                (support / "Contents/_CodeSignature/CodeResources").is_file())
+            verification = [call for call in calls if "--verify" in call]
+            self.assertTrue(
+                any(call[-1] == str(support) and "--deep" in call
+                    for call in verification),
+                "support app was not verified as a sealed artifact")
+
+            self.seal_desktop(fixture)
+            calls = self.codesign_calls(fixture)
+            outer = [index for index, call in enumerate(calls)
+                     if "--sign" in call and call[-1] == str(fixture["desktop"])]
+            self.assertEqual(len(outer), 1, f"outer desktop seal count: {outer}")
+            outer_index = outer[0]
+            for path in (hook, host, support):
+                index = next(index for index, call in enumerate(calls)
+                             if "--sign" in call and call[-1] == str(path))
+                self.assertLess(index, outer_index)
+            self.assertTrue(
+                any("--verify" in call and call[-1] == str(support)
+                    and index < outer_index
+                    for index, call in enumerate(calls)),
+                "support app verification did not precede the desktop seal")
+
+            missing, missing_result = self.run_phase(
+                root / "missing-context", signing_allowed="YES", identity="")
+            self.assertNotEqual(
+                missing_result.returncode, 0,
+                "a signed Xcode context without a resolved identity was accepted")
+            self.assertIn("Refusing", missing_result.stderr)
+            self.assertFalse(missing["log"].exists()
+                             and missing["log"].read_text())
+
+            refused, refused_result = self.run_phase(
+                root / "refused-sign", signing_allowed="YES",
+                identity="FAKE-CODE-SIGN-IDENTITY", refuse_sign=True)
+            self.assertNotEqual(refused_result.returncode, 0,
+                                "a refused codesign was reported as success")
+            # The assembler prints its own `Assembled <path> key=...` line; only
+            # the phase's exact success line proves the signing step completed.
+            self.assertNotIn("Assembled %s" % refused["support"],
+                             refused_result.stdout.splitlines(),
+                             "a refused codesign printed the phase success line")
+            self.assertTrue([call for call in self.codesign_calls(refused)
+                             if "--sign" in call])
+            self.assertFalse(
+                (refused["support"] / "Contents/_CodeSignature/CodeResources").exists(),
+                "a refused codesign still sealed the support app")
+
+            plain, plain_result = self.run_phase(
+                root / "no-hardened-runtime", signing_allowed="YES",
+                identity="FAKE-CODE-SIGN-IDENTITY", hardened_runtime="NO")
+            self.assertEqual(plain_result.returncode, 0,
+                             plain_result.stdout[-4000:] + plain_result.stderr[-4000:])
+            self.assertFalse(
+                any("--options" in call for call in self.codesign_calls(plain)),
+                "a build without hardened runtime passed --options")
+
+
+class LocalIdentityTests(unittest.TestCase):
+    def test_local_desktop_identity_matches_development_runtime_namespace(self):
+        desktop = plistlib.loads(DESKTOP_INFO.read_bytes())
+        runtime = plistlib.loads(RUNTIME_INFO.read_bytes())
+        legacy = plistlib.loads(LEGACY_TEMPLATE.read_bytes())
+        distribution = plistlib.loads(DISTRIBUTION_LEGACY_TEMPLATE.read_bytes())
+        desktop_id = desktop.get("CFBundleIdentifier")
+        runtime_namespace = runtime.get(DEPLOYMENT_KEY)
+        self.assertEqual(desktop_id, DEVELOPMENT_NAMESPACE,
+                         "local desktop must not claim the production bundle identity")
+        self.assertEqual(runtime_namespace, DEVELOPMENT_NAMESPACE)
+        self.assertEqual(desktop_id, runtime_namespace)
+        self.assertNotEqual(desktop_id, PRODUCTION_NAMESPACE)
+        self.assertNotEqual(runtime_namespace, PRODUCTION_NAMESPACE)
+        self.assertEqual(legacy.get("Label"), DEVELOPMENT_NAMESPACE + ".host")
+        self.assertEqual(legacy.get("ProgramArguments"),
+                         ["muxhaven-host", "--namespace", DEVELOPMENT_NAMESPACE])
+        self.assertEqual(distribution.get("Label"), PRODUCTION_NAMESPACE + ".host")
+        self.assertEqual(distribution.get("ProgramArguments"),
+                         ["muxhaven-host", "--namespace", PRODUCTION_NAMESPACE])
+        build_script = (ROOT / "scripts/build-app.sh").read_text()
+        namespaces = re.findall(r"--namespace\s+(\S+)", build_script)
+        self.assertEqual(namespaces, [DEVELOPMENT_NAMESPACE],
+                         "local assembly must request exactly the development namespace")
+
+
+class PackagingInventoryTests(unittest.TestCase):
+    def test_release_and_ci_package_scripts_are_byte_identical(self):
+        self.assertEqual(RELEASE_PACKAGE.read_bytes(), CI_PACKAGE.read_bytes(),
+                         "both package-dmg copies must remain equivalent")
+
+    def test_release_source_list_includes_all_new_app_swift(self):
+        project = (ROOT / "release/MuxHaven.xcodeproj/project.pbxproj").read_text()
+        for directory in ("Apps/MuxHavenMac", "Apps/MuxHavenHostService",
+                          "Apps/MuxHavenHook"):
+            for source in sorted((ROOT / directory).rglob("*.swift")):
+                name = source.name
+                with self.subTest(source=source.relative_to(ROOT).as_posix()):
+                    self.assertIn(f"/* {name} in Sources */", project,
+                                  f"{name} is missing from the native source inventory")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+MuxHaven third-party marks
+
+Claude Code and the Clawd mascot belong to Anthropic.
+Codex and its mark belong to OpenAI.
+OpenCode and its mark belong to Anomaly.
+
+These marks identify the corresponding tools in MuxHaven. Their inclusion
+does not imply endorsement, sponsorship or affiliation. MuxHaven's Apache
+License 2.0 does not grant rights in these third-party trademarks.
+
+Geometry provenance and the exact source versions are recorded in:
+docs/superpowers/specs/2026-10-26-harness-marks-design.md

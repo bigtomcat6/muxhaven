@@ -1,0 +1,7 @@
+# OpenCode surface execution ownership
+
+The verified shared-service generation owns the live execution subscription. A surface may consume presentation from that subscription or, for the TUI, report independent plugin activity. Neither presentation consumer may write a result for a turn owned by the Host observer.
+
+The observer starts before input for supported launches. It requires the authenticated subscription's exact registration frame and binds prospectively to a verified root and canonical directory on that service and Host generation. A TUI launched ordinarily after a registration timeout, or at Home without a verified root, does not acquire result ownership from a later report. Activity, idle, transcript history, and footer content do not establish a start or end. Only the observer's ordered typed start and end do that; an invalidated binding or transport epoch does not resume an old start.
+
+During replacement, the observer retains its cursor and temporarily withholds publication. The existing catalogue receipt identifies the exact replacement or keeps the original; committing changes the recipient, not the reader or the evidence. Rollback can release only to the valid original, and a positively invalid recipient receives nothing. Reconciliation reuses the same operation identity. An already-published result can accompany existing history, but history neither advances the cursor nor publishes a new completion. The in-flight observation and delivery state are Host-local and are not added to the wire or to durable operation rows.

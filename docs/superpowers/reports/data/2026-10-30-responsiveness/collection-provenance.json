@@ -1,0 +1,39 @@
+{
+  "frozen_manifest_sha256": "194dd87d5090be691209c7ae78cbdc1d4f09ca239b55b0b468754dce4f9620f0",
+  "benchmark_commit": "38ac42abd46f7e573d415c34d8dd96aa199fd319",
+  "formal_windows": 180,
+  "foreground_returns": 3,
+  "echo_observations": 21600,
+  "operator_cancelled": {
+    "label": "trial-77",
+    "primary_statistics": false,
+    "cleanup_joined": true,
+    "raw_sha256": "6a898a8d5fbec4b76521684e9998e0ee56dc4867fcd2790aee8384e6b9b9e618"
+  },
+  "historical_cohort": {
+    "qualified_windows": 60,
+    "input_failures": 2,
+    "post_measurement_exclusions": 1,
+    "never_pooled": true
+  },
+  "post_collection_verification": [
+    "157 frozen production/driver source hashes",
+    "generated sources and shared release objects",
+    "four native executable hashes",
+    "all 180 configured slots; five repeats per cell",
+    "120 echoes and 2000 history rows per matrix window",
+    "process counts exactly PTYs+2; hidden0/visible29\u201330 HEAD reads",
+    "all receipts joined; no owned fixture native executable running"
+  ],
+  "post_review": {
+    "important_findings_fixed": 2,
+    "fix_passes": 1,
+    "numeric_json_byte_identical": true,
+    "frozen_driver_snapshots_retained": true,
+    "acquisition_repeated": false,
+    "final_swift_tests": 990,
+    "final_swift_suites": 122,
+    "final_performance_tests": 23,
+    "final_release_inventory_tests": 109
+  }
+}

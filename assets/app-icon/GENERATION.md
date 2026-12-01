@@ -1,0 +1,9 @@
+# MuxHaven app icon — B: Session Layers
+
+Selected direction: three overlapping teal terminal panes on an ivory background, with one ivory prompt on the front pane.
+
+Generated using the built-in image_gen tool. This is the opaque square source artwork. The native export script applies the tile mask and generates the multi-resolution ICNS consumed by application packaging; see README.md. Transparent generation attempts had visible edge debris and were rejected.
+
+## Final generation prompt
+
+Create a final square app-icon master artwork for the CENTER concept B in this reference board. This master must be FULL BLEED and OPAQUE: use a clean very pale warm ivory background extending uniformly to all four straight square canvas edges. Do NOT draw an outer rounded-square tile boundary, border, corner, or exterior shadow: operating-system icon masking will be a separate export step. No transparency. No board, labels, thumbnails, letters, or watermark. Center one group of THREE overlapping rounded-square teal terminal panes, with ample ivory margins around the group. Rear pane light turquoise at upper left, middle pane medium teal shifted down-right, foreground pane deep dark teal shifted down-right again. Group bounding box approximately x=18% to 82%, y=18% to 82%, optically centered in canvas. All panes almost same size. Front pane has a single thick rounded ivory > terminal prompt, optically centered WITHIN THE FRONT PANE, not canvas center. Preserve B's refined softly beveled physical material, restrained shallow relief, soft contact shadows, teal palette, beautiful native Mac quality, bold small-size readability. Straight-on front view. The essential deliverable is perfectly square clean opaque ivory artwork with no cutout edge artifacts, ready for future icon masking. Do not include A's cradle or C's M.

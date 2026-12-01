@@ -1,0 +1,96 @@
+# Native release project
+
+Xcode Cloud opens `MuxHavenRelease.xcworkspace` at the repository root and
+archives its shared `MuxHavenRelease` scheme using Xcode 26.3. The root workspace
+also places the repository's `ci_scripts` beside the selected Cloud entry point.
+
+`MuxHaven.xcodeproj` is checked in and ready to open. Xcode Cloud does not need
+XcodeGen. Maintainers with XcodeGen 2.45.3 can regenerate it from the repository
+root with:
+
+```sh
+xcodegen generate --spec release/project.yml --project release
+```
+
+Regenerate and commit the project whenever app Swift files are added, moved, or
+removed. The release policy suite compares each native target's resolved source
+paths with its current `Apps/` directory before reserving a release or starting
+Cloud. Run it with `python3 -m unittest discover -s scripts/release/tests -v`.
+
+The root workspace and inner project both carry `xcshareddata/swiftpm/Package.resolved`
+with identical pins. Xcode 26.3's workspace resolution can update only the inner
+lock, so keep both locks synchronized when intentionally updating dependencies.
+Cloud uses the committed root workspace lock for strict dependency resolution.
+
+The app, Host and Hook are native targets that link the existing Swift package
+libraries. Their source files remain in `Apps/`. The native targets use the
+Package Access Identifier derived from the root checkout directory (normalized,
+last component, lowercase, then C99 identifier mangling), matching SwiftPM's
+local package identity. This preserves existing `package` API access; the
+manifest display name is not that identity. Xcode Cloud's checkout yields
+`repository`. See [Swift package access](https://docs.swift.org/swift-book/documentation/the-swift-programming-language/accesscontrol/).
+The resources-only bundle keeps
+the flat `MuxHaven_MuxHavenMac.bundle` layout used by `Strings`. Explicit Copy
+Files phases preserve the Host, Hook and launch-agent paths expected at runtime.
+The icon phase decodes the existing committed base64 icon before app signing.
+The `Assemble independent Host support app` phase then runs the reviewable
+`assemble-support-app.sh` owner. That phase invokes the same Host manifest
+generator and support-app assembler as the local build with the native target's
+effective `ARCHS`, `CONFIGURATION`, `MACOSX_DEPLOYMENT_TARGET` and
+`SWIFT_VERSION`, writing its own `Contents/Resources/host-build.json` and
+build-qualified launch agent under `Contents/Helpers/MuxHavenHostRuntime.app`.
+The Host and Hook targets skip installation, and Archive may expose their
+`BUILT_PRODUCTS_DIR` entries as symlinks. The phase instead validates the regular,
+owned executable copies already embedded by Xcode at
+`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/muxhaven-host` and
+`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/muxhaven-hook`. It stages just
+those two files in a private, uniquely named `TARGET_TEMP_DIR` directory for the
+unchanged assembler, removes only that temporary stage on exit, and writes the
+nested app beside the desktop at the archive's `TARGET_BUILD_DIR` installation
+root. It neither follows nor changes the product symlinks. Before it returns, it signs
+the nested hook, Host and support app inside-out with the current Xcode
+`EXPANDED_CODE_SIGN_IDENTITY` (hardened runtime when Xcode requests it) and
+verifies the sealed bundle, so Xcode's automatic outer desktop signature never
+wraps an unsigned support app. An explicitly unsigned build
+(`CODE_SIGNING_ALLOWED=NO`) skips that step and still requires the separate
+Developer ID packaging re-sign; a signing build without a resolved identity
+fails closed instead of publishing an unsigned nested app.
+The nested app never inherits the desktop `release-source.json` or
+`runtime-build.json`; those remain desktop provenance. The release desktop and
+legacy agent use the production namespace `org.muxhaven.local.app`, while a local
+ad-hoc build and its legacy agent use `org.muxhaven.local.app.development`.
+
+The archive-only provenance phase verifies the actual Git HEAD against
+`CI_COMMIT` and writes `release-source.json` into the app's resources. It requires
+the Cloud build ID, workflow ID and a `v0.1.x` tag. Distribution scripts validate
+this receipt before Developer ID signing and notarization. Cloud app signing is
+automatic for Team `XD63JV858G`; final Developer ID signing is a separate
+packaging step. `scripts/release/package-dmg.sh` and its byte-identical
+`ci_scripts/package-dmg.sh` copy sign the legacy hook, observation helper and Host, then the nested
+support hook, Host and support app, then the desktop app, and verify the support
+app as a standalone signed artifact. The archive validator checks the exact
+six-Mach-O inventory (desktop app, observation helper, legacy Host and Hook, nested support Host and
+Hook), the nested manifest/key, build-qualified bundle and agent identities, and
+the absence of desktop receipts inside the support app.
+
+Read-only local checks are `xcodebuild -list -workspace
+MuxHavenRelease.xcworkspace` and `xcodebuild -showBuildSettings -project
+release/MuxHaven.xcodeproj -alltargets -configuration Release`. All native builds
+and tests run in Xcode Cloud. Python receipt tests can run with
+`python3 -m unittest discover -s release -p 'test_*.py'`.
+
+## Pre-tag native preflight
+
+Both manual Cloud workflows use the existing `MuxHavenRelease` scheme. Its Run
+configuration is Release so the preflight BUILD compiles the actual native
+Release targets; Archive remains Release. No new scheme needs Cloud indexing.
+
+The preflight workflow has exactly one required manual macOS BUILD action.
+`ci_post_clone.sh` validates a create-only candidate branch, performs Debug/Release
+SwiftPM builds and the complete serial package suite; Cloud then compiles the
+native project. The distribution workflow has a required tagged Archive action
+and requires a schema-2 draft containing the preflight identity. Candidate-branch
+and formal-tag validation select the two script paths; neither accepts arbitrary
+branches. The Linux orchestrator re-reads the actual GitHub and Cloud evidence
+before tag creation, archive start and publication. See the release runbook for
+setup, legacy failed reservations and bounded recovery.
