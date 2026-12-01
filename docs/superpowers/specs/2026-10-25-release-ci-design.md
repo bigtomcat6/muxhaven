@@ -7,105 +7,138 @@ The user authorized implementation and the first real v0.1.0 release on
 approved architecture and the subsequent constraints; it does not request a
 second authorization for the same work.
 
-> **Current policy update (2026-12-01):** MuxHaven is public. GitHub Actions
-> uses GitHub-hosted runners only. `.github/workflows/ci.yml` runs pull-request,
+> **Current policy update (2026-12-01):** MuxHaven is public. GitHub Actions uses
+> GitHub-hosted runners only. `.github/workflows/ci.yml` runs pull-request,
 > `main`-push and manual Linux portable/macOS Swift checks, and
-> `.github/workflows/release.yml` runs release orchestration on `ubuntu-latest`.
-> The original tokyo-s2 self-hosted-runner requirement is superseded. Releases
-> remain manual, owner/default-branch gated and separate from public CI.
+> `.github/workflows/release.yml` is the only release entry point. It is manually
+> dispatched by the repository owner from `main`, with owner-only reruns and one
+> no-cancel concurrency group. Xcode Cloud, its workflow variables and the extra
+> release PAT are retired. A real release is gated on both successful `ci.yml`
+> jobs from the same `main` push attempt at the exact SHA, then archives on
+> `macos-26` with Xcode 26.3. Historical reports remain historical evidence.
 
 Produce a Developer ID signed, notarized DMG for macOS 26.0 and newer on arm64.
-Use GitHub-hosted Linux runners for orchestration and public portable CI,
-`macos-26` with an explicitly selected Xcode 26.x for public Swift CI, and Xcode
-Cloud for native release execution. There is no `macos-15` fallback. Never use
-a self-hosted runner for a public-repository workflow or a local build as
-release evidence.
+Use GitHub-hosted Linux runners for public portable CI, `macos-26` with an
+explicitly selected Xcode 26.x for public Swift CI and the release archive, and
+the workflow's automatic `GITHUB_TOKEN` for draft and publication. There is no
+`macos-15` fallback, no self-hosted release runner and no Xcode Cloud dependency.
 The deliverable is a conventional drag-to-Applications DMG for manual installs
-and updates. The first successful published version must be v0.1.0.
+and updates. The first successful published version was v0.1.0; the archived
+v0.1.20 release is the current version floor.
 
 ## Version and source policy
 
 - Accepted release tags match `^v0\.1\.(0|[1-9][0-9]*)$` exclusively.
-- Select the greatest numeric patch among published, non-prerelease v0.1.x
-  GitHub Releases; no matching releases means v0.1.0. Increment only the patch.
-  v0.1.99 is followed by v0.1.100. There is no major/minor override input.
+- Select the next patch above every published, non-prerelease v0.1.x GitHub
+  Release and the archived v0.1.20 floor. No matching release above the floor
+  means v0.1.21. Increment only the patch; v0.1.99 is followed by v0.1.100. There
+  is no major/minor override input.
+- The archived v0.1.20 official asset used `CFBundleVersion` 59. v0.1.21 uses
+  60, and each later patch adds one: `CFBundleVersion` is the patch number plus
+  39. A resumed release keeps the build number bound to its tag.
 - A single repository-wide concurrency group serializes releases without
   canceling a run already in progress.
-- Create a draft reservation and immutable release tag on the exact selected
-  source SHA. A failed build does not publish a release or advance the published
-  baseline. Retry may reuse a draft/tag only for the same SHA; a conflicting
-  reservation fails closed and is never overwritten or deleted automatically.
-  Explicit failed-build retry may remove only the three known assets from the
-  owned same-SHA draft after confirming the prior Cloud build is terminal and
-  unsuccessful; it never deletes a tag, draft or published release.
-- Xcode Cloud builds the reserved tag. Verify the actual built source SHA,
-  required action results, workflow identity and successful terminal build state
-  before publishing. No retry of an ambiguously completed build-start POST.
-- A complete committed application source is required; do not silently publish
-  unrelated uncommitted work. The original working directory remains intact.
+- A real release requires both `Linux portable` and `macOS Swift` jobs to have
+  succeeded in the same `.github/workflows/ci.yml` `push` run attempt on `main`
+  at the exact checked-out source SHA, before any tag or draft reservation is
+  created. Pull-request runs, manual `ci.yml` dispatches, another attempt or an
+  older SHA are not evidence. A later `main` commit does not silently become the
+  candidate.
+- Create an immutable, create-only release tag and a draft reservation on the
+  selected source SHA. Publish only from that verified draft. Drafts and
+  prereleases do not advance the published baseline, but every occupied canonical
+  tag or draft reservation is skipped. A failed version is never reassigned to
+  another SHA.
+- Refuse to publish a version older than the latest published release or to
+  reuse an occupied tag. Never move a tag, delete a published release or replace
+  published assets.
+- Resume an owned draft by its exact tag. Resume builds the original tested SHA,
+  keeps the tag's version and build number, revalidates the original CI evidence
+  and preserves partial upload progress. It never creates a replacement tag,
+  moves a tag or mutates published assets.
+- Xcode Cloud is not involved. The release archive and its provenance are built
+  by the `macos-26` release job from the exact checked-out SHA.
 
 ## Execution and credentials
 
 The only release workflow is manually dispatched from trusted repository code.
-Both release jobs use GitHub-hosted `ubuntu-latest`; there is no self-hosted
-runner. A separate public `ci.yml` handles `pull_request`, `push` to `main` and
-`workflow_dispatch` with read-only `contents` permission, no secrets and no
-self-hosted labels. Fork PR code is untrusted: use `pull_request`, never
-`pull_request_target`, and keep public CI separate from release jobs.
+Every dispatch and rerun must be triggered by the repository owner and must
+target `refs/heads/main`; another ref, actor or attempt fails closed. The build
+job runs on GitHub-hosted `macos-26` with Xcode 26.3. A separate public `ci.yml`
+handles `pull_request`, `push` to `main` and `workflow_dispatch` with read-only
+`contents` permission, no secrets and no self-hosted labels. Fork PR code is
+untrusted: use `pull_request`, never `pull_request_target`, and keep public CI
+separate from release jobs.
 
-The release job executes Python orchestration and checksum verification, not
-Swift, codesign, hdiutil or stapler. It starts the manually triggered Xcode
-Cloud workflow through App Store Connect, waits with bounded polling, validates
-the successful build and manifest/assets, and publishes the draft release only
-last.
+The release build uses one protected GitHub Actions Environment restricted to
+deployment from `main`. Only the macOS build job receives its secrets; the CI
+verification/orchestration path must not. Configure these five values as
+Environment secrets, not repository secrets:
 
-Xcode Cloud owns all native build/test/archive/sign/package/notarize operations.
-Add a persistent Xcode project and shared Archive scheme around the existing
-SwiftPM source, preserving package boundaries, resources, Hook and Host layout.
-Pin Xcode 26.3, macOS deployment target 26.0 and arm64 throughout the release.
-Automatic app signing is enabled for Cloud onboarding. Release packaging uses
-the user's personal Developer ID Application identity, Team XD63JV858G, with
-secure timestamps and hardened runtime. Do not use the separate company identity.
+- `DEVELOPER_ID_P12_BASE64` — base64 of an encrypted `.p12` containing only the
+  personal Developer ID Application certificate and private key.
+- `DEVELOPER_ID_P12_PASSWORD` — the `.p12` password.
+- `ASC_ISSUER_ID` — the Team App Store Connect API issuer ID.
+- `ASC_KEY_ID` — the Team App Store Connect API key ID.
+- `ASC_PRIVATE_KEY` — the Team API private key as raw PEM text, not base64 and
+  not the binary `.p8` file.
 
-Cloud-managed signing identities cannot be used directly by codesign for DMGs.
-Supply the ordinary Developer ID Application certificate/private key as an
-encrypted .p12 via Cloud secret environment variables. Import it into a fresh
-temporary keychain, clean up on all exits, and never print secret values or
-persist secret material in Git, artifacts or the release job workspace. Use a
-Team App Store Connect API key for notarization; it is distinct from the signing
-identity.
-Restrict Cloud workflow editing and automatic triggers. The only release
-trigger is the release job's API call, avoiding duplicate builds. Public
-`ci.yml` events never start Cloud or create a release.
+Use a Team App Store Connect API key with notarization permission; an Individual
+key is insufficient. Do not create repository-level copies of these secrets.
+`GITHUB_TOKEN` is the release credential; no extra release PAT is needed. The
+retired Cloud-only `ASC_PRIVATE_KEY_BASE64` and `RELEASE_GITHUB_TOKEN` values and
+the `XCODE_CLOUD_*` repository variables must not be recreated.
+
+`scripts/release/package-dmg.sh` consumes the archive. It validates the archive
+and environment before unlocking signing material, imports the Developer ID
+identity into a fresh temporary keychain, and removes the keychain and staged
+private material on every exit. It signs nested code before the outer app,
+notarizes the app and DMG with the Team API key, staples and verifies both, and
+checks the mounted app. It never prints or persists secret material outside the
+temporary keychain and private staging directory.
+
+A real release publishes exactly `MuxHaven-0.1.PATCH-macOS-arm64.dmg`,
+`release-manifest.json` and `SHA256SUMS`. The build uploads those assets to the
+reserved draft with `GITHUB_TOKEN`. The manifest binds the tag, semantic version,
+source SHA, GitHub Actions release run/attempt, CI gate evidence, build number,
+personal Team ID, architecture, minimum OS, notary submission IDs and final file
+size/checksum. The release job rejects missing/extra assets, inconsistent
+metadata, altered bytes or a draft/tag/source mismatch, and publishes only after
+the archive, packaging and downloaded-DMG checks all succeed.
+
+A default-off boolean `dry_run` exercises the hosted archive, Developer ID
+signing, app/DMG notarization, stapling and validation without the CI gate or any
+reservation, tag, draft, release or asset mutation. It uses preview version
+0.1.21 and build 60 regardless of the next real version and uploads only the DMG
+as an Actions artifact. It creates no release and is not release evidence. The
+signing and notary dry run has not been performed yet and must not be claimed
+from static checks or a local build.
 
 ## Package and artifact contract
 
-The signed application contains MuxHavenMac, muxhaven-host, muxhaven-hook, the
-existing launch-agent plist and localized resource bundle, where present in the
-approved source snapshot. Keep the stable bundle identity org.muxhaven.local.app
-for the first release to preserve preferences and retained-session namespaces.
-Do not silently change identifiers or add broad entitlements.
+The signed application contains MuxHavenMac, `muxhaven-host`, `muxhaven-hook`,
+the observation helper, the existing launch-agent plist and localized resource
+bundle, where present in the approved source snapshot. Keep the stable bundle
+identity `org.muxhaven.local.app` for the v0.1 series to preserve preferences and
+retained-session namespaces. Do not silently change identifiers or add broad
+entitlements.
 
-Set CFBundleShortVersionString to the selected 0.1.patch; use a positive,
-monotonically increasing build number. Validate the architectures and minimum
-OS of every bundled executable and reject non-system external dynamic libraries.
-Sign nested code before the outer app. Include an Applications link in
+Set `CFBundleShortVersionString` to the selected 0.1.patch and `CFBundleVersion`
+to the patch-plus-39 build number. Validate the architecture and minimum OS of
+every bundled executable and reject non-system external dynamic libraries. Sign
+nested code before the outer app. Include an Applications link in
 `MuxHaven-0.1.PATCH-macOS-arm64.dmg`.
 
 Notarize and staple the app before packaging, then sign, notarize and staple the
 final DMG so the installed app carries its own ticket. Require Accepted notary
-results, strict signature verification, stapler validation and Gatekeeper
-assessment before upload. Retain bounded nonsecret notarization evidence.
+results, strict signature verification, stapler validation and
+Gatekeeper assessment before upload. Retain bounded
+nonsecret notarization evidence.
 
-Custom Cloud script files are not retained as native downloadable artifacts.
-Upload the final DMG, SHA256SUMS and release-manifest.json to the reserved GitHub
-draft. Cloud uses a narrowly scoped repository release credential stored only as
-a Cloud secret. Never publish directly from the build script. The manifest
-binds tag, semantic version, source SHA, Cloud build/workflow IDs, architecture,
-minimum OS, team ID, notary submission IDs and final file size/checksum.
-The release job rejects missing/extra assets, inconsistent metadata or altered
-bytes and publishes only after the entire Cloud run succeeds on the reserved
-source SHA.
+Upload exactly the three final assets to the reserved GitHub draft. Never publish
+directly from the build script or manually modify the draft's assets. Publish the
+draft only after the entire hosted build and every byte check succeed on the
+reserved source SHA.
 
 ## Manual update behavior
 
@@ -118,25 +151,33 @@ UI is a separate product change; safe manual steps are required for v0.1.0.
 
 ## Verification and failure behavior
 
-Behavioral tests cover version selection, draft/tag collision, pagination,
-API errors, duplicate-start prevention, wrong source SHA/action results,
-timeouts, manifest/checksum mismatch and rejection of versions outside v0.1.x.
-Use local Python/shell validation for orchestration, GitHub-hosted Linux CI for
-portable checks, `macos-26` for Swift build/test, and Xcode Cloud for all native
-release build and test evidence. A local or remote macOS run is not a merge
-condition for workflow- or documentation-only changes.
+Behavioral tests cover version selection above the floor, build-number binding,
+latest-version refusal, tag/draft collision, pagination, API errors, duplicate
+dispatch, a missing/failed/wrong-SHA/wrong-attempt CI gate, immutable tag and
+draft ownership, resume of the original SHA with partial upload progress,
+manifest/checksum mismatch, extra or missing assets, and rejection of versions
+outside v0.1.x or older than the latest release. The nonpublishing `dry_run`
+must prove it performs no reservation or release mutation and uploads only the
+DMG Actions artifact.
 
-Missing credentials, unavailable onboarding, signing/keychain denial, absent
-artifacts or inaccessible accounts are explicit blockers, never successful dry
-runs. Preserve the reserved draft/tag and report exact retry requirements.
-Success requires a real v0.1.0 Cloud build, signed/stapled/notarized arm64 DMG,
-download integrity check, and a published GitHub Release. Installation/update
-runtime acceptance is reported separately from CI completion.
+Use local Python/shell validation for orchestration, GitHub-hosted Linux CI for
+portable checks, and `macos-26` for Swift build/test and the release archive. A
+local or remote macOS run is not a merge condition for workflow- or
+documentation-only changes, and a local ad-hoc build is not release evidence.
+
+Missing credentials, unavailable Environment approval, signing/keychain denial,
+failed CI evidence, absent artifacts or inaccessible accounts are explicit
+blockers, never successful dry runs. Preserve the reserved draft/tag and report
+the exact retry requirement; document only `resume_tag` until the workflow and
+tests expose any other recovery input. Success requires a real hosted release
+with a signed/stapled/notarized arm64 DMG, verified download integrity and a
+published GitHub Release. Installation/update runtime acceptance is reported
+separately from CI completion.
 
 ## References
 
-- https://developer.apple.com/documentation/xcode/writing-custom-build-scripts
-- https://developer.apple.com/documentation/xcode/environment-variable-reference
-- https://developer.apple.com/documentation/xcode/setting-up-your-project-to-use-xcode-cloud
+- https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment
+- https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#workflow_dispatch
+- https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication
+- https://docs.github.com/en/rest/actions/workflow-runs
 - https://developer.apple.com/documentation/security/customizing-the-notarization-workflow
-- https://developer.apple.com/forums/thread/799215

@@ -124,12 +124,24 @@ and runs `swift build` and `swift test`. There is no `macos-15` fallback. Fork
 pull requests run with read-only permissions and no secrets.
 
 The macOS 26+ arm64 Developer ID DMG release workflow is documented in
-[the release runbook](docs/runbooks/release.md). It is manually dispatched and
-runs orchestration on `ubuntu-latest`; Xcode Cloud performs native build, test,
-signing and notarization, and versions are restricted to v0.1.x. The manual
-entry runs portable suites and same-SHA native preflight before creating a formal
-version tag. Local agent regression checks remain required.
-Implementation checks do not establish a successful signed distribution; see
+[the release runbook](docs/runbooks/release.md). It is manually dispatched by
+the repository owner from `main` only, and reruns are also owner-only. A real
+release requires both `ci.yml` jobs, Linux portable and macOS Swift, to succeed
+in the same `main` push attempt at the exact source SHA before any tag or draft
+is created. The workflow then archives with `macos-26` and Xcode 26.3, signs in
+a temporary keychain, notarizes with a Team App Store Connect API key, staples
+and validates, and publishes only the DMG, `release-manifest.json` and
+`SHA256SUMS` from a verified draft using `GITHUB_TOKEN`. Versions are restricted
+to v0.1.x; the archived v0.1.20 release is the floor and later build numbers
+increase by one for each patch. Xcode Cloud, its workflow variables and the extra
+release PAT are retired. The five signing and notary secrets are configured on
+the protected GitHub Environment used only by the build job, not as repository
+secrets.
+
+A nonpublishing `dry_run` dispatch skips the CI gate and every tag, reservation
+and release mutation, uses preview version 0.1.21/build 60, still builds, signs,
+notarizes and validates, and uploads only the DMG as an Actions artifact. The
+signing and notary dry run has not been performed yet. Local agent regression
+checks remain required. Implementation checks do not establish a successful
+signed distribution; see
 [the validation report](docs/superpowers/reports/2026-10-25-release-ci.md).
-The runbook records the first Cloud build's team-validation failure and the
-[separate Cloud account and signing identities](docs/runbooks/release.md#cloud-account-and-signing-identity).

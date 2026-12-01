@@ -65,22 +65,31 @@ Applies throughout the repository unless a subdirectory provides more-specific r
 
 The repository is public. GitHub Actions uses GitHub-hosted runners only:
 `.github/workflows/ci.yml` for automatic pull-request, `main`-push and manual
-checks, and `.github/workflows/release.yml` for manual release orchestration.
-Never register a self-hosted runner for this repository or add self-hosted
-labels to a workflow. Fork pull requests are untrusted code: use
+checks, and `.github/workflows/release.yml` for the manual owner-dispatched
+release. Never register a self-hosted runner for this repository or add
+self-hosted labels to a workflow. Fork pull requests are untrusted code: use
 `pull_request`, never `pull_request_target`; grant only read-only `contents`
 permission; and pass no secrets or write-capable token. The macOS CI job uses
 `macos-26` with an explicitly selected Xcode 26.x; do not add a `macos-15`
 fallback. A local or remote macOS run is not a merge condition for workflow- or
-documentation-only changes. The Linux job runs the same portable Python/Node
-group as the release workflow.
+documentation-only changes. The Linux job runs the portable Python/Node group.
+
+A release is dispatched by the repository owner from `main` only; reruns are
+also owner-only. The five signing and notary secrets are GitHub Environment
+secrets consumed only by the macOS build job, never repository secrets. Do not
+add an extra release PAT: publication uses the workflow's scoped `GITHUB_TOKEN`.
+Xcode Cloud, its workflow variables and its environment secrets are retired.
+Never move a release tag, mutate a published release or its assets, or treat a
+nonpublishing `dry_run` as release evidence.
 
 ## Testing and checks
 
 Automatic CI provides pull-request and main-push checks but does not publish a
-release. A release must pass same-SHA portable and Xcode Cloud native preflight
-before its formal version tag is created; see the release runbook. CI does not
-waive the local regression checks below.
+release. A real release requires both `Linux portable` and `macOS Swift` jobs to
+succeed in the same `ci.yml` `main` push attempt at the exact SHA before its
+formal version tag is created; the release job then archives that SHA on
+`macos-26` with Xcode 26.3. See the release runbook. CI does not waive the local
+regression checks below.
 
 Run these commands from the repository root, selecting the rows that apply:
 

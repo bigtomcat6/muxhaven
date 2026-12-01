@@ -1,12 +1,12 @@
 # Native release project
 
-Xcode Cloud opens `MuxHavenRelease.xcworkspace` at the repository root and
-archives its shared `MuxHavenRelease` scheme using Xcode 26.3. The root workspace
-also places the repository's `ci_scripts` beside the selected Cloud entry point.
+The GitHub-hosted release build opens `MuxHavenRelease.xcworkspace` at the
+repository root and archives its shared `MuxHavenRelease` scheme using Xcode
+26.3 on `macos-26`.
 
-`MuxHaven.xcodeproj` is checked in and ready to open. Xcode Cloud does not need
-XcodeGen. Maintainers with XcodeGen 2.45.3 can regenerate it from the repository
-root with:
+`MuxHaven.xcodeproj` is checked in and ready to open. The release build does not
+need XcodeGen. Maintainers with XcodeGen 2.45.3 can regenerate it from the
+repository root with:
 
 ```sh
 xcodegen generate --spec release/project.yml --project release
@@ -15,20 +15,22 @@ xcodegen generate --spec release/project.yml --project release
 Regenerate and commit the project whenever app Swift files are added, moved, or
 removed. The release policy suite compares each native target's resolved source
 paths with its current `Apps/` directory before reserving a release or starting
-Cloud. Run it with `python3 -m unittest discover -s scripts/release/tests -v`.
+the hosted archive. Run it with `python3 -m unittest discover -s scripts/release/tests -v`.
 
 The root workspace and inner project both carry `xcshareddata/swiftpm/Package.resolved`
 with identical pins. Xcode 26.3's workspace resolution can update only the inner
 lock, so keep both locks synchronized when intentionally updating dependencies.
-Cloud uses the committed root workspace lock for strict dependency resolution.
+The hosted release build uses the committed root workspace lock for strict
+dependency resolution.
 
 The app, Host and Hook are native targets that link the existing Swift package
 libraries. Their source files remain in `Apps/`. The native targets use the
-Package Access Identifier derived from the root checkout directory (normalized,
+Package Access Identifier derived from the checked-out root directory (normalized,
 last component, lowercase, then C99 identifier mangling), matching SwiftPM's
 local package identity. This preserves existing `package` API access; the
-manifest display name is not that identity. Xcode Cloud's checkout yields
-`repository`. See [Swift package access](https://docs.swift.org/swift-book/documentation/the-swift-programming-language/accesscontrol/).
+manifest display name is not that identity. GitHub Actions checks the public
+repository out as `muxhaven`, so the derived identity is `muxhaven`; keep the
+workspace directory name stable. See [Swift package access](https://docs.swift.org/swift-book/documentation/the-swift-programming-language/accesscontrol/).
 The resources-only bundle keeps
 the flat `MuxHaven_MuxHavenMac.bundle` layout used by `Strings`. Explicit Copy
 Files phases preserve the Host, Hook and launch-agent paths expected at runtime.
@@ -60,37 +62,39 @@ The nested app never inherits the desktop `release-source.json` or
 legacy agent use the production namespace `org.muxhaven.local.app`, while a local
 ad-hoc build and its legacy agent use `org.muxhaven.local.app.development`.
 
-The archive-only provenance phase verifies the actual Git HEAD against
-`CI_COMMIT` and writes `release-source.json` into the app's resources. It requires
-the Cloud build ID, workflow ID and a `v0.1.x` tag. Distribution scripts validate
-this receipt before Developer ID signing and notarization. Cloud app signing is
-automatic for Team `XD63JV858G`; final Developer ID signing is a separate
-packaging step. `scripts/release/package-dmg.sh` and its byte-identical
-`ci_scripts/package-dmg.sh` copy sign the legacy hook, observation helper and Host, then the nested
-support hook, Host and support app, then the desktop app, and verify the support
-app as a standalone signed artifact. The archive validator checks the exact
-six-Mach-O inventory (desktop app, observation helper, legacy Host and Hook, nested support Host and
+The archive-only provenance phase verifies the actual Git HEAD against the
+dispatched source SHA and writes `release-source.json` into the app's resources.
+It requires the release run identity, exact source SHA and a `v0.1.x` tag.
+Distribution scripts validate this receipt before Developer ID signing and
+notarization. Final Developer ID signing is a separate packaging step; any Xcode
+archive signing is not release signing. `scripts/release/package-dmg.sh` signs the
+legacy hook, observation helper and Host, then the nested support hook, Host and
+support app, then the desktop app, and verifies the support app as a standalone
+signed artifact. The archive validator checks the exact six-Mach-O inventory
+(desktop app, observation helper, legacy Host and Hook, nested support Host and
 Hook), the nested manifest/key, build-qualified bundle and agent identities, and
 the absence of desktop receipts inside the support app.
 
 Read-only local checks are `xcodebuild -list -workspace
 MuxHavenRelease.xcworkspace` and `xcodebuild -showBuildSettings -project
-release/MuxHaven.xcodeproj -alltargets -configuration Release`. All native builds
-and tests run in Xcode Cloud. Python receipt tests can run with
+release/MuxHaven.xcodeproj -alltargets -configuration Release`. Native release
+builds run on the GitHub-hosted `macos-26` runner; Swift package tests run in
+public CI. Python receipt tests can run with
 `python3 -m unittest discover -s release -p 'test_*.py'`.
 
-## Pre-tag native preflight
+## Release gate and archive
 
-Both manual Cloud workflows use the existing `MuxHavenRelease` scheme. Its Run
-configuration is Release so the preflight BUILD compiles the actual native
-Release targets; Archive remains Release. No new scheme needs Cloud indexing.
+The release build uses the existing `MuxHavenRelease` scheme. Its Run
+configuration is Release so the hosted archive compiles the actual native
+Release targets. No separate preflight workflow or Cloud candidate branch is
+needed.
 
-The preflight workflow has exactly one required manual macOS BUILD action.
-`ci_post_clone.sh` validates a create-only candidate branch, performs Debug/Release
-SwiftPM builds and the complete serial package suite; Cloud then compiles the
-native project. The distribution workflow has a required tagged Archive action
-and requires a schema-2 draft containing the preflight identity. Candidate-branch
-and formal-tag validation select the two script paths; neither accepts arbitrary
-branches. The Linux orchestrator re-reads the actual GitHub and Cloud evidence
-before tag creation, archive start and publication. See the release runbook for
-setup, legacy failed reservations and bounded recovery.
+A real release requires both `Linux portable` and `macOS Swift` jobs to succeed
+in the same `ci.yml` `main` push attempt at the exact source SHA before the
+workflow creates any tag or draft. The `macos-26` build job then archives that
+SHA with Xcode 26.3, and `scripts/release/package-dmg.sh` signs, notarizes,
+staples and validates the app and DMG. The workflow uploads exactly the DMG,
+`release-manifest.json` and `SHA256SUMS` to the verified draft and publishes it
+last. It re-reads the CI evidence and source SHA before reservation and
+publication. See the release runbook for setup, the nonpublishing `dry_run`,
+resume by exact tag and historical failed reservations.
