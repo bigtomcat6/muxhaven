@@ -45,17 +45,23 @@ public enum HarnessLaunchArguments {
         public var claudePluginDirectory: ClaudePluginDirectory? = nil
     }
 
-    private enum LaunchError: Error { case unsafeContext, unreadableConfiguration, unsupportedHarness, tooLarge }
+    private enum LaunchError: Error { case unsafeContext, unreadableConfiguration, unsupportedHarness, tooLarge, ambiguousClaudeLaunch }
 
     /// Generates descriptors only; no configuration discovery, filesystem writes, or provider execution.
     /// `claudeResumesSession` means the caller supplies an existing conversation selector
     /// (such as `--resume <uuid>`) with the startup arguments. A fresh session ID must not
     /// then be forced onto the same process.
+    /// `claudeOrchestration` is ephemeral launch data for this exact process; it must never
+    /// be stored in a launch spec or persisted recovery record.
+    /// `claudeUserArguments` are options the caller will append after these arguments; they
+    /// are inspected only for ambiguity with the generated settings and prompt.
     public static func make(for kind: HarnessKind, terminalID: TerminalSessionID,
                             terminalDirectory: URL, hookExecutable: URL,
                             codexNotify: CodexNotifyConfiguration, openCodeBridge: Bool = false,
                             environment: [String: String] = [:], openCodeProfile: OpenCodeLaunchProfile = .v1,
                             claudeResumesSession: Bool = false,
+                            claudeOrchestration: ClaudeAgentOrchestrationLaunch? = nil,
+                            claudeUserArguments: [String] = [],
                             claudeAgentMessaging: Bool = false) throws -> Result {
         guard isLocalFileURL(terminalDirectory), isLocalFileURL(hookExecutable) else {
             throw LaunchError.unsafeContext
@@ -64,6 +70,7 @@ public enum HarnessLaunchArguments {
         guard terminalDirectory.path.utf8.count <= limit, hookExecutable.path.utf8.count <= limit else {
             throw LaunchError.tooLarge
         }
+        if claudeOrchestration != nil, kind != .claudeCode { throw LaunchError.unsupportedHarness }
         var result: Result
         switch kind {
         case .claudeCode:
@@ -107,8 +114,28 @@ public enum HarnessLaunchArguments {
             let contents = try JSONSerialization.data(withJSONObject: settingsObject, options: [.sortedKeys])
             guard contents.count <= limit else { throw LaunchError.tooLarge }
             if !claudeResumesSession { arguments += ["--session-id", UUID().uuidString.lowercased()] }
+            var agentEnvironment: [String: String] = [:]
+            if let claudeOrchestration {
+                try validateClaudeOrchestration(claudeOrchestration, userArguments: claudeUserArguments)
+                let prompt: String
+                do { prompt = try ClaudeAgentOrchestrationPrompt.load() }
+                catch { throw LaunchError.unreadableConfiguration }
+                guard !prompt.utf8.contains(0) else { throw LaunchError.unsafeContext }
+                // Verified against Claude Code 2.1.332 `claude --help`:
+                // `--append-system-prompt` is documented; an appended prompt file
+                // option is not listed, so keep the prompt in argv instead.
+                arguments += ["--append-system-prompt", prompt]
+                agentEnvironment[MuxHavenEnvironment.agentCredential] = claudeOrchestration.credential
+                // The helper receives the exact POSIX path the Host listener binds,
+                // never a file URL string.
+                agentEnvironment[MuxHavenEnvironment.agentSocket] = claudeOrchestration.socket.path
+                if let helper = claudeOrchestration.helperExecutable {
+                    agentEnvironment[MuxHavenEnvironment.agent] = helper.path
+                }
+            }
             result = Result(arguments: arguments,
                             generatedFiles: [GeneratedFile(url: settings, contents: contents)], port: nil,
+                            environment: agentEnvironment,
                             claudePluginDirectory: pluginDirectory)
         case .codexCLI:
             let command: [String]
@@ -182,6 +209,41 @@ public enum HarnessLaunchArguments {
             }
         }
         return false
+    }
+
+    /// User options that would make the generated `--settings` file or the appended
+    /// orchestration prompt ambiguous. Options after `--` are prompt text, not flags.
+    public static func claudeOrchestrationConflicts(in arguments: [String]) -> Bool {
+        for argument in arguments {
+            if argument == "--" { return false }
+            if argument == "--settings" || argument.hasPrefix("--settings=") ||
+               argument == "--append-system-prompt" || argument.hasPrefix("--append-system-prompt=") ||
+               argument == "--append-system-prompt-file" || argument.hasPrefix("--append-system-prompt-file=") ||
+               argument == "--system-prompt" || argument.hasPrefix("--system-prompt=") ||
+               argument == "--system-prompt-file" || argument.hasPrefix("--system-prompt-file=") ||
+               argument == "--bare" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func validateClaudeOrchestration(_ orchestration: ClaudeAgentOrchestrationLaunch,
+                                                    userArguments: [String]) throws {
+        // A credential is a single opaque token. Visible ASCII keeps it safe to place
+        // in the Host-built environment without newline or log injection.
+        let credential = orchestration.credential
+        guard !credential.isEmpty, credential.utf8.count <= 4_096,
+              credential.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7e }) else {
+            throw LaunchError.unsafeContext
+        }
+        let limit = StatusIngressMessage.maximumEncodedBytes
+        guard isLocalFileURL(orchestration.socket),
+              orchestration.socket.path.utf8.count <= limit else { throw LaunchError.unsafeContext }
+        if let helper = orchestration.helperExecutable {
+            guard isLocalFileURL(helper), helper.path.utf8.count <= limit else { throw LaunchError.unsafeContext }
+        }
+        guard !claudeOrchestrationConflicts(in: userArguments) else { throw LaunchError.ambiguousClaudeLaunch }
     }
 
     package static func isLocalFileURL(_ url: URL) -> Bool {

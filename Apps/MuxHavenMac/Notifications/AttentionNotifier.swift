@@ -21,6 +21,8 @@ struct NotificationSubject: Equatable {
 final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// Opens what a clicked notification is about: one session, or several.
     var open: ([AttentionTransition]) -> Void = { _ in }
+    /// Opens the durable local agent-orchestration notice a click referred to.
+    var openAgentNotice: (AgentNotice) -> Void = { _ in }
     private var policy = NotificationPolicy()
     private var subjects: [TerminalSessionID: NotificationSubject] = [:]
     private var askedForPermission = false
@@ -60,6 +62,44 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
             let batch = unposted.values
             unposted = [:]
             for pending in batch { post(pending) }
+        }
+    }
+
+    /// Posts one Host-owned orchestration notice. The completion reports only
+    /// whether the notification center accepted the request; the durable notice
+    /// remains the Host's until an explicit acknowledgement succeeds.
+    func notifyAgentNotice(_ notice: AgentNotice, title: String, subtitle: String?, body: String,
+                           accepted: @escaping @MainActor @Sendable (Bool) -> Void) {
+        guard center != nil || send != nil else {
+            Task { @MainActor in accepted(false) }
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        if let subtitle, !subtitle.isEmpty { content.subtitle = subtitle }
+        content.body = body
+        content.sound = .default
+        do {
+            content.userInfo = ["agentNotice": try JSONEncoder().encode(notice)]
+        } catch {
+            logger.error("Could not encode an agent orchestration notice")
+            Task { @MainActor in accepted(false) }
+            return
+        }
+        let request = UNNotificationRequest(
+            identifier: "agent-notice-\(notice.id.uuidString)",
+            content: content, trigger: nil)
+        if let send {
+            send(request)
+            Task { @MainActor in accepted(true) }
+        } else if let center {
+            center.add(request) { [logger] error in
+                if let error { logger.error("Could not post an agent notice: \(error.localizedDescription)") }
+                let acceptedValue = error == nil
+                Task { @MainActor in accepted(acceptedValue) }
+            }
+        } else {
+            Task { @MainActor in accepted(false) }
         }
     }
 
@@ -105,6 +145,14 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// The durable notice carried by an agent-orchestration notification.
+    /// Unknown or oversized payloads are ignored rather than routed by guess.
+    nonisolated static func decodeAgentNotice(_ info: [AnyHashable: Any]) -> AgentNotice? {
+        guard let bytes = info["agentNotice"] as? Data, bytes.count <= 65_536,
+              let notice = try? JSONDecoder().decode(AgentNotice.self, from: bytes) else { return nil }
+        return notice
+    }
+
     nonisolated static func decodeTargets(_ info: [AnyHashable: Any]) -> [AttentionTransition] {
         if let bytes = info["attentionTransitions"] as? Data, bytes.count <= 65_536,
            let transitions = try? JSONDecoder().decode([AttentionTransition].self, from: bytes), transitions.count <= 128 {
@@ -121,8 +169,12 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
-        let targets = Self.decodeTargets(response.notification.request.content.userInfo)
-        await opened(targets)
+        let info = response.notification.request.content.userInfo
+        if let notice = Self.decodeAgentNotice(info) {
+            await opened(notice)
+        } else {
+            await opened(Self.decodeTargets(info))
+        }
     }
 
     /// Posted only for sessions the user cannot see, so show them even while MuxHaven is active.
@@ -135,6 +187,11 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     private func opened(_ ids: [AttentionTransition]) {
         NSApp.activate()
         open(ids)
+    }
+
+    private func opened(_ notice: AgentNotice) {
+        NSApp.activate()
+        openAgentNotice(notice)
     }
 }
 #endif

@@ -130,6 +130,7 @@ actor OpenCodeConversationClient {
 
     private var attachments: [UUID: AttachmentState] = [:]
     private var processedSequences: [UUID: Set<UInt64>] = [:]
+    private var guiTakeoverRevision: UInt64 = 0
     private var pendingState: OpenCodeConversationState?
     private var publishSequence: UInt64 = 0
     private var backgroundHint = false
@@ -731,26 +732,256 @@ actor OpenCodeConversationClient {
     func perform(
         _ action: OpenCodeConversationAction,
         requestSequence: UInt64,
-        attachmentID: UUID
+        attachmentID: UUID,
+        admitSend: (@Sendable () throws -> Void)? = nil
     ) async throws {
-        guard !stopped else { throw OpenCodeConversationClientError.stopped }
-        guard attachments[attachmentID] != nil else {
-            throw OpenCodeConversationClientError.unknownAttachment
-        }
-        // The legacy Core string mention has no safe 2.2.5 conversion (the provider
-        // mention is structured). Reject before the sequence ledger or any Home,
-        // environment or provider mutation.
-        if case .send(_, let files, _) = action, files.contains(where: { $0.mention != nil }) {
-            throw OpenCodeConversationClientError.unsupportedLegacyMention
-        }
-        if processedSequences[attachmentID, default: []].contains(requestSequence) {
-            return
-        }
-        processedSequences[attachmentID, default: []].insert(requestSequence)
-        try await performAction(action)
+        try await performAction(action, attachment: (attachmentID, requestSequence), admitSend: admitSend)
     }
 
-    private func performAction(_ action: OpenCodeConversationAction) async throws {
+    /// A credential-scoped agent caller has no UI attachment. It still passes the same
+    /// surface selection/root checks and the shipped permission hard gate, but never
+    /// enters an attachment's sequence ledger. Sends reauthorize at each prepared
+    /// POST. Permission/form replies authorize after the live request read and
+    /// recheck the exact request when the authorizer returns.
+    func performAgentAction(
+        _ action: OpenCodeConversationAction,
+        requiredRoot: HarnessSessionID? = nil,
+        requiredPermission: OpenCodeAttentionKey? = nil,
+        authorize: @escaping @Sendable () async throws -> Void
+    ) async throws -> OpenCodeAgentActionResult {
+        let call = try beginOwnedCall()
+        defer { finishOwnedCall(call) }
+        guard started, !stopped else { throw OpenCodeAgentActionError.notRunning }
+        guard let session = displayedSession else { throw OpenCodeAgentActionError.noSelectedSession }
+        if let requiredRoot, selectedTab != requiredRoot || (requiredPermission == nil && session != requiredRoot) {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        if let requiredPermission {
+            guard case .replyPermission(let id, _, _) = action,
+                  requiredPermission == .init(bridgeID: surfaceID, kind: .permission, requestID: id, sessionID: session) else {
+                throw OpenCodeAgentActionError.foreignSession
+            }
+        }
+        guard ownsAgentActionSession(session) else { throw OpenCodeAgentActionError.foreignSession }
+        let selection = selectionGeneration
+        let subscription = subscriptionGeneration
+
+        switch action {
+        case .send:
+            let revision = guiTakeoverRevision
+            // Keep preflight authority before environment/root preparation, which
+            // can itself call the provider. The POST still needs final admission.
+            try await authorize()
+            try Task.checkCancellation()
+            guard started, !stopped, !lost, selection == selectionGeneration,
+                  subscription == subscriptionGeneration, displayedSession == session,
+                  ownsAgentActionSession(session) else { throw OpenCodeAgentActionError.foreignSession }
+            guard revision == guiTakeoverRevision else { throw AgentOrchestrationError.userInControl }
+            let mutation = try sourceAdmission.beginContextMutation()
+            defer { sourceAdmission.finishContextMutation(mutation) }
+            try Task.checkCancellation()
+            try await prepareSend(session, createdNow: false)
+            _ = try await transport.perform(action, session: session, submitSend: { submit in
+                try await self.submitAgentSend(session: session, selection: selection, subscription: subscription,
+                                               takeoverRevision: revision, authorize: authorize, submit: submit)
+            })
+            return .applied
+        case .replyPermission(let id, let decision, let message):
+            return try await performAgentPermissionAction(
+                id: id, decision: decision, message: message, session: session,
+                selection: selection, subscription: subscription, authorize: authorize
+            )
+        case .replyForm(let id, let values):
+            return try await performAgentFormAction(
+                id: id, values: values, cancel: false, session: session,
+                selection: selection, subscription: subscription, authorize: authorize
+            )
+        case .cancelForm(let id):
+            return try await performAgentFormAction(
+                id: id, values: [:], cancel: true, session: session,
+                selection: selection, subscription: subscription, authorize: authorize
+            )
+        default:
+            try await authorize()
+            try Task.checkCancellation()
+            guard started, !stopped, !lost,
+                  selection == selectionGeneration,
+                  subscription == subscriptionGeneration,
+                  displayedSession == session,
+                  ownsAgentActionSession(session) else {
+                throw OpenCodeAgentActionError.foreignSession
+            }
+            try await performAction(action)
+            return .applied
+        }
+    }
+
+    private func submitAgentSend(session: HarnessSessionID, selection: UInt64, subscription: UInt64,
+                                 takeoverRevision: UInt64, authorize: @Sendable () async throws -> Void,
+                                 submit: @Sendable () -> Void) async throws {
+        try Task.checkCancellation()
+        try await authorize()
+        try Task.checkCancellation()
+        guard started, !stopped, !lost, selection == selectionGeneration,
+              subscription == subscriptionGeneration, displayedSession == session,
+              ownsAgentActionSession(session) else { throw OpenCodeAgentActionError.foreignSession }
+        // The durable authorizer can suspend. A GUI takeover during that gap
+        // still wins; this recheck and starting the prepared POST share one actor turn.
+        guard takeoverRevision == guiTakeoverRevision else { throw AgentOrchestrationError.userInControl }
+        submit()
+    }
+
+    /// The exact live pending request, not the presentation projection, is the policy
+    /// input. The provider read is the only suspension before the final authorizer; when
+    /// it returns, the actor rechecks selection/root authority, the exact request and the
+    /// request cache without yielding again before dispatch. A concurrent answer can
+    /// still race the provider itself; in that case the typed 404 becomes
+    /// `stalePermission` rather than a fabricated success.
+    private func performAgentPermissionAction(
+        id: String,
+        decision: OpenCodePermissionDecision,
+        message: String?,
+        session: HarnessSessionID,
+        selection: UInt64,
+        subscription: UInt64,
+        authorize: @Sendable () async throws -> Void
+    ) async throws -> OpenCodeAgentActionResult {
+        let wasCached = permissionsByMember[session.rawValue]?.contains { $0.id == id } ?? false
+        let permissions = try await transport.permissions(session: session)
+        try Task.checkCancellation()
+        guard started, !stopped, !lost,
+              selection == selectionGeneration,
+              subscription == subscriptionGeneration,
+              displayedSession == session,
+              ownsAgentActionSession(session) else {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        // The transport read is a suspension. An authenticated `permission.replied`
+        // event can be applied while its response is in flight, so a request that was
+        // cached before the read and is gone afterwards is stale even if the delayed
+        // response still contains it.
+        if wasCached, !(permissionsByMember[session.rawValue]?.contains { $0.id == id } ?? false) {
+            throw OpenCodeAgentActionError.stalePermission(requestID: id)
+        }
+        guard let permission = permissions.first(where: { $0.id == id }) else {
+            throw OpenCodeAgentActionError.stalePermission(requestID: id)
+        }
+        guard permission.sessionID == session else {
+            throw OpenCodeAgentActionError.requestSessionMismatch(permission.sessionID.rawValue)
+        }
+        let permitted: OpenCodePermissionDecision
+        switch OpenCodeAgentActionGate.evaluate(.replyPermission(id: id, decision: decision, message: message),
+                                                 permission: permission) {
+        case .allow(let decision): permitted = decision
+        case .gate(let reason): throw OpenCodeAgentActionError.gated(permission: permission, reason: reason)
+        }
+        // Final user-control/takeover admission, after the authoritative live read and
+        // immediately before dispatch. It may suspend; the state/cache recheck below is
+        // the last gate before the provider request leaves.
+        try await authorize()
+        try Task.checkCancellation()
+        guard started, !stopped, !lost,
+              selection == selectionGeneration,
+              subscription == subscriptionGeneration,
+              displayedSession == session,
+              ownsAgentActionSession(session) else {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        if wasCached, !(permissionsByMember[session.rawValue]?.contains { $0.id == id } ?? false) {
+            throw OpenCodeAgentActionError.stalePermission(requestID: id)
+        }
+        do {
+            _ = try await transport.perform(
+                .replyPermission(id: id, decision: permitted, message: message),
+                session: session
+            )
+        } catch OpenCodeV2TransportError.httpStatus(404) {
+            if subscription == subscriptionGeneration { clearPermission(id: id, session: session) }
+            throw OpenCodeAgentActionError.stalePermission(requestID: id)
+        }
+        // The authenticated `permission.replied` event owns the clear. This path does
+        // not optimistically remove the request or its attention.
+        return .permissionApplied(permission)
+    }
+
+    /// Agent form replies use the same authoritative live-request and final-admission
+    /// rules as permissions. A provider 404 is a stale request, never a successful local
+    /// action; the GUI form path retains its existing behavior.
+    private func performAgentFormAction(
+        id: String,
+        values: [String: OpenCodeFormValue],
+        cancel: Bool,
+        session: HarnessSessionID,
+        selection: UInt64,
+        subscription: UInt64,
+        authorize: @Sendable () async throws -> Void
+    ) async throws -> OpenCodeAgentActionResult {
+        let wasCached = formsByMember[session.rawValue]?.contains { $0.id == id } ?? false
+        let forms = try await transport.forms(session: session)
+        try Task.checkCancellation()
+        guard started, !stopped, !lost,
+              selection == selectionGeneration,
+              subscription == subscriptionGeneration,
+              displayedSession == session,
+              ownsAgentActionSession(session) else {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        if wasCached, !(formsByMember[session.rawValue]?.contains { $0.id == id } ?? false) {
+            throw OpenCodeAgentActionError.staleForm(requestID: id)
+        }
+        guard let form = forms.first(where: { $0.id == id }), form.owner == .session(session) else {
+            throw OpenCodeAgentActionError.staleForm(requestID: id)
+        }
+        guard case .supported(let fields) = form.presentation else {
+            throw OpenCodeAgentActionError.unsupportedForm
+        }
+        if !cancel { try Self.validateFormValues(values, fields: fields) }
+
+        try await authorize()
+        try Task.checkCancellation()
+        guard started, !stopped, !lost,
+              selection == selectionGeneration,
+              subscription == subscriptionGeneration,
+              displayedSession == session,
+              ownsAgentActionSession(session) else {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        if wasCached, !(formsByMember[session.rawValue]?.contains { $0.id == id } ?? false) {
+            throw OpenCodeAgentActionError.staleForm(requestID: id)
+        }
+        do {
+            if cancel {
+                _ = try await transport.perform(.cancelForm(id: id), session: session)
+            } else {
+                _ = try await transport.perform(.replyForm(id: id, values: values), session: session)
+            }
+        } catch OpenCodeV2TransportError.httpStatus(404) {
+            clearForm(id: id, owner: .session(session))
+            throw OpenCodeAgentActionError.staleForm(requestID: id)
+        }
+        return .applied
+    }
+
+    private func ownsAgentActionSession(_ session: HarnessSessionID) -> Bool {
+        guard let selectedTab else { return false }
+        return session == selectedTab || isAuthorizedFamilyMember(session.rawValue)
+    }
+
+    private func performAction(_ action: OpenCodeConversationAction,
+                               attachment: (id: UUID, sequence: UInt64)? = nil,
+                               admitSend: (@Sendable () throws -> Void)? = nil) async throws {
+        guard !stopped else { throw OpenCodeConversationClientError.stopped }
+        if let attachment {
+            guard attachments[attachment.id] != nil else { throw OpenCodeConversationClientError.unknownAttachment }
+            // The provider uses structured mentions. Reject legacy string mentions before
+            // the sequence ledger or any mutation.
+            if case .send(_, let files, _) = action, files.contains(where: { $0.mention != nil }) {
+                throw OpenCodeConversationClientError.unsupportedLegacyMention
+            }
+            guard !processedSequences[attachment.id, default: []].contains(attachment.sequence) else { return }
+            if case .send = action, admitSend != nil { try Task.checkCancellation() }
+            processedSequences[attachment.id, default: []].insert(attachment.sequence)
+        }
         let call = try beginOwnedCall()
         defer { finishOwnedCall(call) }
         let mutation = try sourceAdmission.beginContextMutation()
@@ -761,6 +992,10 @@ actor OpenCodeConversationClient {
         case .showSession(let child):
             try await showSession(child)
         case .send:
+            if let admitSend {
+                try admitSend()
+                guiTakeoverRevision &+= 1
+            }
             try await send(action)
         case .fork:
             guard let session = displayedSession else {
@@ -793,6 +1028,23 @@ actor OpenCodeConversationClient {
 
     // MARK: - Sending and environment
 
+    /// Called only while the new surface is still private. Register a fresh,
+    /// verified execution root before the Host can dispatch its first task.
+    func initializeAgentRoot() async throws -> (HarnessSessionID, UInt64) {
+        guard started, !stopped, !lost, tabList.isEmpty, selectedTab == nil,
+              generationEvents != nil, let bindExecutionRoot else {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        guard try await createHomeSession(), let root = selectedTab else {
+            throw OpenCodeAgentActionError.noSelectedSession
+        }
+        try await bindExecutionRoot(root, true)
+        guard !stopped, !lost, displayedSession == root, tabList == [root] else {
+            throw OpenCodeAgentActionError.foreignSession
+        }
+        return (root, sourceAdmission.currentStamp)
+    }
+
     private func send(_ action: OpenCodeConversationAction) async throws {
         guard case .send = action else { return }
         let home = displayedSession == nil
@@ -812,22 +1064,24 @@ actor OpenCodeConversationClient {
             session = displayedSession
         }
 
-        try await ensureEnvironment(session)
-        if generationEvents != nil, session == selectedTab {
-            // A root this client created just now cannot have an earlier
-            // provider execution; binding before the first prompt is safe.
-            // Every other root needs a captured durable watermark.
-            try await bindExecutionRoot?(session, createdNow)
-            try Task.checkCancellation()
-            guard !stopped, session == displayedSession, session == selectedTab else {
-                throw OpenCodeConversationClientError.staleSelection
-            }
-        }
+        try await prepareSend(session, createdNow: createdNow)
         _ = try await transport.perform(action, session: session)
 
         if home {
             await prepareContextAndOptions(for: session, resetOnFailure: false)
             await prepareProjection(readInitialWindow: true)
+        }
+    }
+
+    private func prepareSend(_ session: HarnessSessionID, createdNow: Bool) async throws {
+        try await ensureEnvironment(session)
+        if generationEvents != nil, session == selectedTab {
+            // Only a newly created root can bind before its first prompt without a durable watermark.
+            try await bindExecutionRoot?(session, createdNow)
+            try Task.checkCancellation()
+            guard !stopped, session == displayedSession, session == selectedTab else {
+                throw OpenCodeConversationClientError.staleSelection
+            }
         }
     }
 
@@ -916,13 +1170,14 @@ actor OpenCodeConversationClient {
         if decision == .always, !permission.allowAlways {
             throw OpenCodeConversationClientError.invalidPermissionReply
         }
+        let subscription = subscriptionGeneration
         do {
             _ = try await transport.perform(
                 .replyPermission(id: id, decision: decision, message: message),
                 session: session
             )
         } catch OpenCodeV2TransportError.httpStatus(404) {
-            clearPermission(id: id)
+            if subscription == subscriptionGeneration { clearPermission(id: id, session: session) }
             return
         }
     }
@@ -968,15 +1223,15 @@ actor OpenCodeConversationClient {
         }
     }
 
-    private func clearPermission(id: String) {
+    private func clearPermission(id: String, session: HarnessSessionID) {
         // A 404 reply is authoritative for this request. Remove the cache entry
         // too, so dropping and re-creating the projection cannot reseed it.
-        if let session = displayedSession?.rawValue,
-           var requests = permissionsByMember[session] {
+        if var requests = permissionsByMember[session.rawValue] {
             requests.removeAll { $0.id == id }
-            permissionsByMember[session] = requests
+            permissionsByMember[session.rawValue] = requests
         }
-        guard var projection else { return }
+        if status.clearPermission(id: id, session: session) { publishReport() }
+        guard projectionSession == session, var projection else { return }
         let updates = projection.clearPermission(id: id)
         self.projection = projection
         if !updates.isEmpty { queuePresentation() }

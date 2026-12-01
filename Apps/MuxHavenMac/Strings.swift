@@ -1376,5 +1376,60 @@ enum Strings {
         case .unavailable: String(localized: "Unavailable", bundle: bundle)
         }
     }
+
+    // MARK: Local agent orchestration
+
+    static var newMainSession: String { String(localized: "New Main Session", bundle: bundle) }
+    static var agentChildren: String { String(localized: "Agent children", bundle: bundle) }
+    static var returnToMain: String { String(localized: "Return to Main", bundle: bundle) }
+    static var returnToMainHelp: String { String(localized: "Return control to the main agent", bundle: bundle) }
+    static var latestAgentUpdate: String { String(localized: "Latest update", bundle: bundle) }
+    static var agentOrchestrationUnsupported: String {
+        String(localized: "This Host does not support agent orchestration. Update the background Host before starting a main session.", bundle: bundle)
+    }
+    static var agentOrchestrationUnavailable: String {
+        String(localized: "Agent orchestration is temporarily unavailable.", bundle: bundle)
+    }
+    static var agentMainStartFailed: String {
+        String(localized: "Couldn't start the main agent.", bundle: bundle)
+    }
+    static var agentChildUnavailable: String {
+        String(localized: "The child agent terminal is no longer available.", bundle: bundle)
+    }
+    static var agentReturnControlFailed: String {
+        String(localized: "Could not return control to the main agent.", bundle: bundle)
+    }
+    static var agentMainUnavailable: String {
+        String(localized: "The main agent session is no longer available.", bundle: bundle)
+    }
+
+    static func agentStatus(_ status: AgentStatus?) -> String {
+        switch status ?? .idle {
+        case .idle: idle
+        case .working: working
+        case .retrying: retrying
+        case .waitingForInput: waitingForYou
+        case .completed: completed
+        case .failed: failed
+        case .cancelled: cancelled
+        case .disconnected: monitoringLost
+        }
+    }
+
+    static func agentNoticeTitle(_ kind: AgentNotice.Kind) -> String {
+        switch kind {
+        case .userRequested: String(localized: "Agent needs you", bundle: bundle)
+        case .approvalRequired: String(localized: "Approval required", bundle: bundle)
+        case .unhandledFailure: String(localized: "Agent task failed", bundle: bundle)
+        }
+    }
+
+    static func agentNoticeFallback(_ kind: AgentNotice.Kind) -> String {
+        switch kind {
+        case .userRequested: String(localized: "An agent main asked for your attention.", bundle: bundle)
+        case .approvalRequired: String(localized: "An agent child is waiting for approval.", bundle: bundle)
+        case .unhandledFailure: String(localized: "An agent child stopped after an unhandled failure.", bundle: bundle)
+        }
+    }
 }
 #endif

@@ -465,6 +465,12 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                     with open('wire-automation-list') as listing:
                         self.send_json({'data':json.load(listing)}); return
                 if len(parts)==3 and parts[:2]==['api','session']:
+                    if parts[2]=='ses_home' and os.environ.get('FAKE_AGENT_PROMPT')=='hold-gui-refusal':
+                        try: os.rename('wire-send-prep-arm','wire-send-prep-claimed')
+                        except FileNotFoundError: pass
+                        else:
+                            record('send-prep-held')
+                            while not os.path.exists('wire-send-prep-release'): time.sleep(.01)
                     if parts[2]==os.environ.get('FAKE_CONTEXT_FAIL_ID',''):
                         self.send_response(500); self.end_headers(); return
                     location=os.getcwd()
@@ -564,6 +570,16 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                     self.send_response(int(status)); self.send_header('Content-Length','0'); self.end_headers(); return
                 if mode=='wire' and self.path.split('?')[0]=='/api/session':
                     self.send_json({'data':{'id':'ses_home','location':{'directory':os.getcwd()}}}); return
+                agent_prompt=os.environ.get('FAKE_AGENT_PROMPT')
+                if agent_prompt and self.path.split('?')[0]=='/api/session/ses_home/prompt':
+                    payload=json.loads(request_body)
+                    record('agent-prompt:correct' if payload.get('text')=='First fixture task' else 'agent-prompt:wrong')
+                    if agent_prompt=='hold-gui-refusal' and payload.get('text')=='GUI user message':
+                        record('gui-prompt-held')
+                        while not os.path.exists('wire-gui-prompt-release'): time.sleep(.01)
+                        self.send_response(500); self.end_headers(); return
+                    if agent_prompt=='fail':
+                        self.send_response(500); self.end_headers(); return
                 if mode=='slow-interrupt-failure':
                     time.sleep(.3); self.send_response(500); self.end_headers(); diagnose('POST:response:500'); return
                 body=b'{"interrupted":true}'

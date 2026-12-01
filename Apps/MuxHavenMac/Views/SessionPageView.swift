@@ -51,6 +51,10 @@ struct SessionPageView: View {
                     }
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                AgentFamilyFloatingPanel(model: model, main: session)
+                    .padding(12)
+            }
             .onAppear {
                 claudePermission.setDispatchGuard { [model, terminalID] in
                     model.route == .session(terminalID)

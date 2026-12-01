@@ -294,8 +294,8 @@ class SupportPhaseIntegrationTests(unittest.TestCase):
         scripts.mkdir(parents=True)
         shutil.copy2(SUPPORT_PHASE, release / "assemble-support-app.sh")
         shutil.copy2(EMBED_PHASE, release / "embed-observe-helper.sh")
-        for name in ("assemble-host-runtime.sh", "HostRuntime-Info.plist",
-                     "MuxHavenHost.plist"):
+        for name in ("assemble-host-runtime.sh", "stage-ingress-bundle.sh",
+                     "HostRuntime-Info.plist", "MuxHavenHost.plist"):
             shutil.copy2(ROOT / "scripts/app" / name, scripts / name)
         shutil.copy2(CHECK_HELPER, scripts / "check-observe-helper.py")
         self.write(scripts / "write-host-settings.py", '''\
@@ -327,10 +327,14 @@ output.write_text(json.dumps({"schema": 1, "inputsSchema": 1, "key": "a" * 64}) 
         (contents / "MacOS").mkdir(parents=True)
         (contents / "Helpers").mkdir()
         for relative in ("Contents/MacOS/muxhaven-host",
-                         "Contents/Helpers/muxhaven-hook"):
+                         "Contents/Helpers/muxhaven-hook",
+                         "Contents/Helpers/muxhaven-agent"):
             path = install / "MuxHaven.app" / relative
             path.write_bytes(b"#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
+        ingress = install / "MuxHaven.app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources"
+        ingress.mkdir(parents=True)
+        (ingress / "ClaudeAgentOrchestrationPrompt.md").write_text("fixture prompt\n")
         env = {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "SRCROOT": str(release),

@@ -36,14 +36,50 @@ extension AppModel {
                 name: displayName(session),
                 body: session.attentionText ?? AttentionText.sanitize(session.title)
             )
-            let visible = windowIsKey && route == .session(session.id)
+            let muted = isMuted(group)
+            // Every ordinary transition of an agent-owned child is projected by
+            // the orchestration UI; none may fall through to a generic notice.
+            if agentChild(for: session) != nil
+                || agentKnownChildTerminals.contains(session.id) {
+                continue
+            }
+            // Until one successful family snapshot classifies this session, a
+            // transition can belong to a just-created Host-owned child. Only an
+            // unproven session waits: a terminal this window launched as an
+            // ordinary session is already known not to be a child.
+            if readsAgentFamily, !agentClassifiedSessionIDs.contains(session.id) {
+                agentDeferredAnnouncements[session.id, default: []].append(contentsOf: transitions.map {
+                    DeferredAgentAnnouncement(transition: $0, subject: subject, muted: muted)
+                })
+                scheduleAgentFamilyRefresh()
+                continue
+            }
+            // A main yields only its waiting notice while a child is active;
+            // its other outcomes keep the existing notification behavior.
+            if let main = agentMainRecordID(for: session),
+               agentHasActiveChild(forMainRecordID: main) {
+                for transition in transitions where transition.kind != .waitingForInput {
+                    announce(transition, session: session, subject: subject, muted: muted)
+                }
+                continue
+            }
             for transition in transitions {
-                let synchronizedVisible = visible && (transition.openCodeTarget == nil || openCodeTabsAttachments[session.id] != nil)
-                let body = transition.openCodeTarget.map { $0.key.kind == .permission ? Strings.openCodePendingPermission : Strings.openCodePendingForm } ?? subject.body
-                notifier.notify(transition, about: NotificationSubject(title: subject.title, name: subject.name, body: body),
-                    visible: transition.visible(in: session, terminalIsVisible: synchronizedVisible), muted: isMuted(group))
+                announce(transition, session: session, subject: subject, muted: muted)
             }
         }
+    }
+
+    private func announce(_ transition: AttentionTransition, session: TerminalSession,
+                          subject: NotificationSubject, muted: Bool) {
+        let visible = windowIsKey && route == .session(session.id)
+        let synchronizedVisible = visible && (transition.openCodeTarget == nil || openCodeTabsAttachments[session.id] != nil)
+        let body = transition.openCodeTarget.map { $0.key.kind == .permission ? Strings.openCodePendingPermission : Strings.openCodePendingForm } ?? subject.body
+        notifier.notify(transition, about: NotificationSubject(title: subject.title, name: subject.name, body: body),
+            visible: transition.visible(in: session, terminalIsVisible: synchronizedVisible), muted: muted)
+    }
+
+    func announceDeferred(_ entry: DeferredAgentAnnouncement, session: TerminalSession) {
+        announce(entry.transition, session: session, subject: entry.subject, muted: entry.muted)
     }
 
     func openFromNotification(_ transitions: [AttentionTransition]) {

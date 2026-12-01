@@ -40,7 +40,8 @@ for directory in "$install_root/${CONTENTS_FOLDER_PATH%/*}" "$contents" \
     test -d "$directory" && test ! -L "$directory" && test -O "$directory" \
         || fail "an unsafe Host support app input directory: $directory"
 done
-for executable in "$contents/MacOS/muxhaven-host" "$contents/Helpers/muxhaven-hook"; do
+for executable in "$contents/MacOS/muxhaven-host" "$contents/Helpers/muxhaven-hook" \
+                  "$contents/Helpers/muxhaven-agent"; do
     test -f "$executable" && test -x "$executable" && test ! -L "$executable" \
         && test -O "$executable" || fail "an unsafe embedded executable: $executable"
 done
@@ -49,11 +50,31 @@ case "$architecture" in
     arm64) ;;
     *) fail "an unexpected Host architecture: $architecture" ;;
 esac
+# The prompt is a SwiftPM resource for the ingress target. Xcode normally embeds
+# the package resource bundle beside the desktop resources; if this phase runs
+# before that copy, stage it here so the independently published runtime carries
+# the same prompt as the app. The shared stager validates the complete source
+# tree before copying, and removes stale signatures only from its destination.
+ingress_bundle="$contents/Resources/MuxHaven_MuxHavenIngress.bundle"
+if test ! -e "$ingress_bundle" && test ! -L "$ingress_bundle"; then
+    built_ingress="${BUILT_PRODUCTS_DIR:-}/MuxHaven_MuxHavenIngress.bundle"
+    test -d "$built_ingress" && test ! -L "$built_ingress" \
+        || fail 'a missing Ingress resource bundle'
+    /bin/bash "$repository/scripts/app/stage-ingress-bundle.sh" \
+        --source "$built_ingress" --destination "$ingress_bundle"
+else
+    /bin/bash "$repository/scripts/app/stage-ingress-bundle.sh" \
+        --source "$ingress_bundle" --check
+fi
 # Keep Task 3's strict flat-products contract without following Archive symlinks.
 products=$(mktemp -d "$TARGET_TEMP_DIR/host-support-inputs.XXXXXXXX")
 trap '/bin/rm -rf "$products"' EXIT
 /bin/cp -P "$contents/MacOS/muxhaven-host" "$products/muxhaven-host"
 /bin/cp -P "$contents/Helpers/muxhaven-hook" "$products/muxhaven-hook"
+/bin/cp -P "$contents/Helpers/muxhaven-agent" "$products/muxhaven-agent"
+/bin/bash "$repository/scripts/app/stage-ingress-bundle.sh" \
+    --source "$ingress_bundle" \
+    --destination "$products/MuxHaven_MuxHavenIngress.bundle"
 settings="$TARGET_TEMP_DIR/host-settings.json"
 /usr/bin/python3 "$repository/scripts/app/write-host-settings.py" "$settings" \
     --configuration "$CONFIGURATION" \
@@ -90,6 +111,7 @@ case "${CODE_SIGNING_ALLOWED:-}" in
             YES|true|TRUE) options=(--options runtime) ;;
         esac
         for target in "$output/Contents/Helpers/muxhaven-hook" \
+                      "$output/Contents/Helpers/muxhaven-agent" \
                       "$output/Contents/MacOS/muxhaven-host" "$output"; do
             /usr/bin/codesign --force --sign "$identity" \
                 ${options[@]+"${options[@]}"} "$target" \

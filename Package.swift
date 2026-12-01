@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "MuxHavenIngress", targets: ["MuxHavenIngress"]),
         .executable(name: "MuxHavenMac", targets: ["MuxHavenMac"]),
         .executable(name: "muxhaven-hook", targets: ["MuxHavenHook"]),
+        .executable(name: "muxhaven-agent", targets: ["MuxHavenAgent"]),
         .executable(name: "muxhaven-host", targets: ["MuxHavenHostService"])
     ],
     dependencies: [
@@ -27,7 +28,8 @@ let package = Package(
         .target(
             name: "MuxHavenIngress",
             dependencies: ["MuxHavenCore"],
-            path: "Packages/MuxHavenIngress/Sources/MuxHavenIngress"
+            path: "Packages/MuxHavenIngress/Sources/MuxHavenIngress",
+            resources: [.process("Resources")]
         ),
         .target(
             name: "MuxHavenHost",
@@ -56,6 +58,11 @@ let package = Package(
             dependencies: ["MuxHavenIngress", "MuxHavenCore"],
             path: "Apps/MuxHavenHook"
         ),
+        .executableTarget(
+            name: "MuxHavenAgent",
+            dependencies: ["MuxHavenCore", "MuxHavenHost"],
+            path: "Apps/MuxHavenAgent"
+        ),
         .testTarget(
             name: "MuxHavenCoreTests",
             dependencies: ["MuxHavenCore"],
@@ -75,6 +82,11 @@ let package = Package(
                 .product(name: "SwiftTerm", package: "SwiftTerm")
             ],
             path: "Packages/MuxHavenHost/Tests/MuxHavenHostTests"
+        ),
+        .testTarget(
+            name: "MuxHavenAgentTests",
+            dependencies: ["MuxHavenAgent", "MuxHavenCore"],
+            path: "Tests/MuxHavenAgentTests"
         )
     ],
     swiftLanguageModes: [.v6]

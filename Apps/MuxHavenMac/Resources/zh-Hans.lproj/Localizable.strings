@@ -869,3 +869,21 @@
 "Prompt intervals must be at least one minute." = "提示词的间隔必须至少一分钟。";
 "No automations in the current list" = "当前列表中没有自动化";
 "The global list omits disabled folders. Use the /automation draft in the service folder to check." = "全局列表会省略已禁用文件夹。请在该服务文件夹中使用 /automation 草稿进行检查。";
+
+"New Main Session" = "新建主会话";
+"Agent children" = "代理子会话";
+"Return to Main" = "返回主会话";
+"Return control to the main agent" = "将控制权交还主代理";
+"Latest update" = "最新动态";
+"This Host does not support agent orchestration. Update the background Host before starting a main session." = "此 Host 不支持代理编排。请先更新后台 Host，再启动主会话。";
+"Agent orchestration is temporarily unavailable." = "代理编排暂时不可用。";
+"Couldn't start the main agent." = "无法启动主代理。";
+"The child agent terminal is no longer available." = "代理子会话终端已不可用。";
+"Could not return control to the main agent." = "无法将控制权交还主代理。";
+"The main agent session is no longer available." = "主代理会话已不可用。";
+"Agent needs you" = "代理需要你";
+"Approval required" = "需要批准";
+"Agent task failed" = "代理任务失败";
+"An agent main asked for your attention." = "主代理需要你的关注。";
+"An agent child is waiting for approval." = "代理子会话正在等待批准。";
+"An agent child stopped after an unhandled failure." = "代理子会话因未处理的失败而停止。";

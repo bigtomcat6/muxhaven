@@ -27,6 +27,9 @@ final class HostedTerminal: @unchecked Sendable {
     private let sourceEndAdmission: HostSourceEndAdmission
     let changes: AsyncStream<Void>
     let initialSession: TerminalSession
+    /// True only for the Host-created ephemeral Claude orchestration main. An
+    /// ordinary managed Claude launch keeps the #114 one-shot Stop guard.
+    let isClaudeOrchestrationMain: Bool
 
     init(spec: TerminalLaunchSpec, appearance: TerminalAppearance? = nil, id: TerminalSessionID = TerminalSessionID(), runtime: HostRuntime? = nil, routes: TerminalIngressRoutes? = nil,
          resolvedStartup: URL? = nil, openCodeRuntime: OpenCodeRuntime? = nil, startupArguments: HarnessStartupArguments? = nil,
@@ -34,9 +37,11 @@ final class HostedTerminal: @unchecked Sendable {
          onOpenCodeReport: (@Sendable (TerminalSessionID, OpenCodeBridgeSnapshot) -> Void)? = nil,
          onOpenCodeMonitoringLost: (@Sendable (TerminalSessionID, UUID) -> Void)? = nil, baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
          control: OpenCodeBridgeControlServer? = nil, controlRoutes: OpenCodeControlRoutes? = nil,
+         claudeOrchestration: ClaudeAgentOrchestrationLaunch? = nil,
          agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil) throws {
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         changes = stream
+        isClaudeOrchestrationMain = claudeOrchestration != nil
         let queue = queue
         let sourceEndAdmission = HostSourceEndAdmission()
         self.sourceEndAdmission = sourceEndAdmission
@@ -45,7 +50,8 @@ final class HostedTerminal: @unchecked Sendable {
                                   resolvedStartup: resolvedStartup, openCodeRuntime: openCodeRuntime, startupArguments: startupArguments,
                                   launchHook: launchHook, monitorSession: monitorSession, onOpenCodeReport: onOpenCodeReport,
                                   onOpenCodeMonitoringLost: onOpenCodeMonitoringLost, baseEnvironment: baseEnvironment, control: control, controlRoutes: controlRoutes,
-                                  sourceEndAdmission: sourceEndAdmission, agentMessaging: agentMessaging,
+                                  sourceEndAdmission: sourceEndAdmission, claudeOrchestration: claudeOrchestration,
+                                  agentMessaging: agentMessaging,
                                   agentMessagingSkill: agentMessagingSkill)
             return (state, state.session)
         }
@@ -157,10 +163,12 @@ final class HostedTerminal: @unchecked Sendable {
     /// A resolving Stop may arrive before its status frame. When it matches the
     /// exact current launch/session/prompt wait, apply that same Stop once so
     /// the wait is retired, then drain the already-verified queue item. An
-    /// unrelated or stale Stop never retires another wait.
+    /// unrelated or stale Stop never retires another wait. The closure receives
+    /// whether this launch is the ephemeral orchestration main, whose
+    /// live-session FIFO retains every delivered Stop prompt.
     func withCurrentClaudeStopSession(_ event: ClaudeManagedEvent,
                                       binding: TerminalStatusRouter.ClaudeBinding,
-                                      dequeue: () -> Bool) -> ClaudeStopDequeueResult {
+                                      dequeue: (_ isOrchestrationMain: Bool) -> Bool) -> ClaudeStopDequeueResult {
         queue.sync {
             guard let state, state.session.process.isLive,
                   let activity = state.session.activity, activity.harness == .claudeCode,
@@ -184,7 +192,8 @@ final class HostedTerminal: @unchecked Sendable {
                   current.status.agent != .waitingForInput else {
                 return ClaudeStopDequeueResult(dequeued: false, clearedRequestID: cleared)
             }
-            return ClaudeStopDequeueResult(dequeued: dequeue(), clearedRequestID: cleared)
+            return ClaudeStopDequeueResult(
+                dequeued: dequeue(isClaudeOrchestrationMain), clearedRequestID: cleared)
         }
     }
     /// Writes the exact helper decision inside the terminal queue, then clears
@@ -473,6 +482,7 @@ final class HostedTerminal: @unchecked Sendable {
              baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
              control: OpenCodeBridgeControlServer? = nil, controlRoutes: OpenCodeControlRoutes? = nil,
              sourceEndAdmission: HostSourceEndAdmission = HostSourceEndAdmission(),
+             claudeOrchestration: ClaudeAgentOrchestrationLaunch? = nil,
              agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil,
              acquireMaster: (LocalProcess) -> Result<Int32?, LocalProcessError> = { $0.duplicatePrimaryDescriptor() }) throws {
             try Self.validateLaunch(spec)
@@ -564,6 +574,8 @@ final class HostedTerminal: @unchecked Sendable {
                     var context = HarnessLaunchContext(runtimeDirectory: directory, statusSocket: runtime.socket,
                         hookExecutable: hook, harnessExecutable: resolvedStartup.path)
                     context.environment = environment
+                    context.claudeOrchestration = claudeOrchestration
+                    context.claudeUserArguments = Array(startupArguments.argv.dropFirst())
                     context.claudeResumesSession = startup.harness == .claudeCode && startup.resumeSessionID != nil
                     // The skill and its one narrow Bash rule exist only when the
                     // Host-bound messaging listener is active for this launch.

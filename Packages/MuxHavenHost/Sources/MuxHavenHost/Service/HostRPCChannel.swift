@@ -119,6 +119,11 @@ final class HostRPCChannel: @unchecked Sendable {
                 else if case .switchSurface = request.operation { timeout = 120 }
                 else if case .openCodeAutomation(let automation, _) = request.operation,
                         automation.requiresExtendedDeadline { timeout = 120 }
+                // A wait is bounded by the command's own deadline; the transport
+                // must outlive it so a normal timeout is `.timedOut`, not a dead socket.
+                else if case .agentCommand(.wait(let milliseconds), _, _) = request.operation {
+                    timeout = max(30, milliseconds / 1_000 + 5)
+                }
                 else { timeout = 30 }
                 let timeoutWait = self.timeoutWait
                 let timer = Task { [weak self] in

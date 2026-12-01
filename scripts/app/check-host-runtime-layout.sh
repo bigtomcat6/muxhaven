@@ -1333,7 +1333,12 @@ make_bundle() { # app, bundle-id, label, plist-name, marker, version, [ui-name],
     chmod 700 "$app/Contents/MacOS/$executable_name"
     if test "$executable_name" = muxhaven-host; then
         cp "$binary" "$app/Contents/Helpers/muxhaven-hook"
-        chmod 700 "$app/Contents/Helpers/muxhaven-hook"
+        cp "$binary" "$app/Contents/Helpers/muxhaven-agent"
+        chmod 700 "$app/Contents/Helpers/muxhaven-hook" "$app/Contents/Helpers/muxhaven-agent"
+        mkdir -p "$app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources"
+        printf 'fixture orchestration prompt\n' \
+            > "$app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md"
+        chmod 600 "$app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md"
     fi
     write_plist "$app/Contents/Info.plist" "$(printf '%s\n' \
         '<key>CFBundleIdentifier</key>'"<string>$bundle_id</string>" \
@@ -1388,6 +1393,9 @@ PY
         run_bounded 120 "sign-hook-$bundle_id" "$codesign_bin" --force --sign "$identity" \
             "$app/Contents/Helpers/muxhaven-hook" 2>/dev/null \
             || fail_signing "the fixture hook was not signed: $bundle_id"
+        run_bounded 120 "sign-agent-$bundle_id" "$codesign_bin" --force --sign "$identity" \
+            "$app/Contents/Helpers/muxhaven-agent" 2>/dev/null \
+            || fail_signing "the fixture agent helper was not signed: $bundle_id"
     fi
     run_bounded 120 "sign-bundle-$bundle_id" "$codesign_bin" --force --sign "$identity" --identifier "$bundle_id" "$app" 2>/dev/null \
         || fail_signing "the fixture bundle was not signed: $bundle_id"
@@ -2180,6 +2188,10 @@ PY
         || fail 'the support app Host is not owner-executable'
     test "$(stat -f %Lp "$app/Contents/Helpers/muxhaven-hook")" = 700 \
         || fail 'the support app hook is not owner-executable'
+    test "$(stat -f %Lp "$app/Contents/Helpers/muxhaven-agent")" = 700 \
+        || fail 'the support app agent helper is not owner-executable'
+    test -f "$app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md" \
+        || fail 'the support app is missing the agent orchestration prompt'
 }
 
 # Static validation for a signed release support app. It proves only the
@@ -2222,6 +2234,8 @@ app = pathlib.Path(sys.argv[1]); namespace = sys.argv[2]; key = sys.argv[3]
 info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
 assert info["CFBundleIdentifier"] == f"{namespace}.hostruntime.{key}"
 for relative in ("Contents/MacOS/muxhaven-host", "Contents/Helpers/muxhaven-hook",
+                 "Contents/Helpers/muxhaven-agent",
+                 "Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md",
                  "Contents/Resources/host-build.json"):
     assert (app / relative).is_file(), relative
 for relative in ("Contents/Resources/release-source.json", "Contents/Resources/runtime-build.json"):

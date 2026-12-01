@@ -63,7 +63,8 @@ class NativeProjectSourceTests(unittest.TestCase):
         by_name = {scalar(body, 'name'): body for body in targets.values()}
         for target, directory in {'MuxHaven': 'Apps/MuxHavenMac',
                                   'muxhaven-host': 'Apps/MuxHavenHostService',
-                                  'muxhaven-hook': 'Apps/MuxHavenHook'}.items():
+                                  'muxhaven-hook': 'Apps/MuxHavenHook',
+                                  'muxhaven-agent': 'Apps/MuxHavenAgent'}.items():
             with self.subTest(target=target):
                 source_phases = [phases[identity] for identity in references(by_name[target], 'buildPhases')
                                  if identity in phases]
@@ -76,6 +77,19 @@ class NativeProjectSourceTests(unittest.TestCase):
                 self.assertEqual(Counter(actual), Counter(expected),
                                  f'{target}: missing={missing}, stale={stale}. '
                                  'Regenerate with xcodegen generate --spec release/project.yml --project release')
+
+
+class NativeProjectSupportPhaseTests(unittest.TestCase):
+    def test_support_phase_runs_the_checkout_script_without_inlining_it(self):
+        source = PROJECT.read_text()
+        targets = section_objects(source, 'PBXNativeTarget')
+        app, = (target for target in targets.values() if scalar(target, 'name') == 'MuxHaven')
+        phases = section_objects(source, 'PBXShellScriptBuildPhase')
+        support = [phases[identity] for identity in references(app, 'buildPhases') if identity in phases
+                   and scalar(phases[identity], 'name') == 'Assemble Host support app and pinned observation helper']
+        self.assertEqual(len(support), 1)
+        self.assertEqual(scalar(support[0], 'shellScript').strip(),
+                         'exec /bin/bash "${SRCROOT}/assemble-support-app.sh"')
 
 
 if __name__ == '__main__':

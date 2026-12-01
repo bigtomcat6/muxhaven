@@ -81,6 +81,7 @@ private final class ConversationFakeTransport: OpenCodeV2Transport, @unchecked S
         var globalFormOptions: [String: [OpenCodePendingForm]] = [:]
         var createResult = HarnessSessionID("ses_created")
         var performResults: [String: HarnessSessionID?] = [:]
+        var performedActions: [OpenCodeConversationAction] = []
         var sentFiles: [[OpenCodePromptFile]] = []
         var environmentBatches: [[String: String]] = []
 
@@ -416,13 +417,18 @@ private final class ConversationFakeTransport: OpenCodeV2Transport, @unchecked S
 
     func perform(
         _ action: OpenCodeConversationAction,
-        session: HarnessSessionID
+        session: HarnessSessionID,
+        submitSend: OpenCodeSendSubmission?
     ) async throws -> HarnessSessionID? {
         let label = Self.label(action)
-        record("perform:\(label)")
-        if case .send(_, let files, _) = action {
-            lock.withLock { state.sentFiles.append(files) }
+        let submit: @Sendable () -> Void = {
+            self.record("perform:\(label)")
+            self.lock.withLock {
+                self.state.performedActions.append(action)
+                if case .send(_, let files, _) = action { self.state.sentFiles.append(files) }
+            }
         }
+        if let submitSend { try await submitSend(submit) } else { submit() }
         let captured = try read { state -> Result<HarnessSessionID?, any Error> in
             if let error = state.errors["perform:\(label)"] { return .failure(error) }
             if case .fork = action, let result = state.performResults["fork"] {
@@ -822,6 +828,14 @@ private func permissionEvent(
         message: "allow?",
         toolID: nil
     )))
+}
+
+private func readPermission(
+    id: String = "per_read",
+    sessionID: HarnessSessionID = root,
+    body: String = "README.md"
+) -> OpenCodePendingPermission {
+    .init(id: id, sessionID: sessionID, title: "read", body: body, allowAlways: false)
 }
 
 private func permissionReplyEvent(
@@ -2566,6 +2580,289 @@ private func fixtureWait(
             return false
         } == false)
         #expect(after?.gap == false)
+        await fixture.client.stop()
+    }
+
+    // MARK: - Agent hard gate
+
+    @Test func agentPermissionReplyWorksWithoutUIAttachment() async throws {
+        let fixture = ClientFixture()
+        let permission = readPermission(id: "per_read")
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        try await fixture.client.start(tabs: [root], selected: root)
+        let authorized = ConversationRecorder<Void>()
+        let result = try await fixture.client.performAgentAction(
+            .replyPermission(id: "per_read", decision: .once, message: nil)
+        ) { authorized.append(()) }
+        #expect(result == .permissionApplied(permission))
+        #expect(authorized.count == 1)
+        #expect(fixture.transport.read { $0.performedActions.last }
+                == .replyPermission(id: "per_read", decision: .once, message: nil))
+        await fixture.client.stop()
+    }
+
+    @Test func agentAlwaysAndUnsafeRequestsAreGatedBeforeNetwork() async throws {
+        let fixture = ClientFixture()
+        let permission = OpenCodePendingPermission(
+            id: "per_bash", sessionID: root, title: "bash", body: "rm -rf build", allowAlways: true
+        )
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        try await fixture.client.start(tabs: [root], selected: root)
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyPermission(id: "per_bash", decision: .always, message: nil)
+            ) {}
+            Issue.record("An agent always decision unexpectedly applied")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .gated(permission: permission, reason: .alwaysDecision))
+        }
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyPermission(id: "per_bash", decision: .once, message: nil)
+            ) {}
+            Issue.record("An agent bash permission unexpectedly applied")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .gated(permission: permission, reason: .commandExecution))
+        }
+        #expect(fixture.transport.read { $0.performedActions.isEmpty })
+        await fixture.client.stop()
+    }
+
+    @Test func agentReplyRequiresTheExactLiveRequestAndOwnedSession() async throws {
+        let fixture = ClientFixture()
+        let otherPermission = readPermission(id: "per_other", sessionID: other)
+        fixture.transport.mutate {
+            $0.permissionsBySession[root.rawValue] = [readPermission(id: "per_current")]
+        }
+        try await fixture.client.start(tabs: [root, other], selected: root)
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyPermission(id: "per_missing", decision: .once, message: nil)
+            ) {}
+            Issue.record("A stale request unexpectedly applied")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .stalePermission(requestID: "per_missing"))
+        }
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [otherPermission] }
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyPermission(id: "per_other", decision: .once, message: nil)
+            ) {}
+            Issue.record("A request for another session unexpectedly applied")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .requestSessionMismatch(other.rawValue))
+        }
+        #expect(fixture.transport.read { $0.performedActions.isEmpty })
+        await fixture.client.stop()
+    }
+
+    @Test func agentPermissionReplyAcceptsAnOwnedChildButNotAnotherSessionsRequest() async throws {
+        let fixture = ClientFixture()
+        let childPermission = readPermission(id: "per_child", sessionID: child)
+        fixture.transport.mutate {
+            $0.familyByRoot[root.rawValue] = [
+                .init(id: root.rawValue), .init(id: child.rawValue, parentID: root.rawValue)
+            ]
+            $0.permissionsBySession[child.rawValue] = [childPermission]
+        }
+        let (probe, attachment) = try await fixture.attachProbeAndStart()
+        try await fixture.client.perform(
+            .showSession(child), requestSequence: 1, attachmentID: attachment.id
+        )
+        _ = await probe.state { $0.sessionID == child }
+        await fixture.client.detach(attachment.id)
+        let result = try await fixture.client.performAgentAction(
+            .replyPermission(id: "per_child", decision: .once, message: nil)
+        ) {}
+        #expect(result == .permissionApplied(childPermission))
+
+        fixture.transport.mutate {
+            $0.permissionsBySession[child.rawValue] = [readPermission(id: "per_root", sessionID: root)]
+        }
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyPermission(id: "per_root", decision: .once, message: nil)
+            ) {}
+            Issue.record("A root request while a child was displayed unexpectedly applied")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .requestSessionMismatch(root.rawValue))
+        }
+        await fixture.client.stop()
+    }
+
+    @Test func agentPermissionRequiresTheExactRequiredRoot() async throws {
+        let fixture = ClientFixture()
+        let permission = readPermission(id: "per_root_guard")
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        try await fixture.client.start(tabs: [root, other], selected: root)
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyPermission(id: "per_root_guard", decision: .once, message: nil),
+                requiredRoot: other
+            ) {}
+            Issue.record("A mismatched required root unexpectedly dispatched")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .foreignSession)
+        }
+        #expect(fixture.transport.read { $0.performedActions.isEmpty })
+        let result = try await fixture.client.performAgentAction(
+            .replyPermission(id: "per_root_guard", decision: .once, message: nil),
+            requiredRoot: root
+        ) {}
+        #expect(result == .permissionApplied(permission))
+        await fixture.client.stop()
+    }
+
+    @Test func agentPermissionUsesFinalAuthorizationAfterTheLiveRead() async throws {
+        let fixture = ClientFixture()
+        let gate = ConversationFakeTransport.Gate()
+        let permission = readPermission(id: "per_auth")
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        try await fixture.client.start(tabs: [root], selected: root)
+        fixture.transport.mutate { $0.permissionsGates[root.rawValue] = gate }
+        let userInControl = ConversationRecorder<Bool>()
+        let client = fixture.client
+        let transport = fixture.transport
+        let task = Task {
+            try await client.performAgentAction(
+                .replyPermission(id: "per_auth", decision: .once, message: nil)
+            ) {
+                if userInControl.last == true {
+                    throw OpenCodeAgentActionError.operationMismatch
+                }
+            }
+        }
+        let reading = await fixture.waitUntil {
+            transport.read { state in
+                state.calls.filter { $0 == "permissions:\(root.rawValue)" }.count >= 2
+            }
+        }
+        #expect(reading)
+        userInControl.append(true)
+        gate.openGate()
+        do {
+            _ = try await task.value
+            Issue.record("Takeover during the live read did not block dispatch")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .operationMismatch)
+        }
+        #expect(transport.read { $0.performedActions.isEmpty })
+        await fixture.client.stop()
+    }
+
+    @Test func agentFormReplyDoesNotTreatProvider404AsSuccess() async throws {
+        let fixture = ClientFixture()
+        let form = supportedForm(id: "frm_agent")
+        fixture.transport.mutate {
+            $0.formsBySession[root.rawValue] = [form]
+            $0.errors["perform:replyForm"] = OpenCodeV2TransportError.httpStatus(404)
+        }
+        try await fixture.client.start(tabs: [root], selected: root)
+        do {
+            _ = try await fixture.client.performAgentAction(
+                .replyForm(id: "frm_agent", values: ["name": .text("value")])
+            ) {}
+            Issue.record("A 404 form reply unexpectedly succeeded")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .staleForm(requestID: "frm_agent"))
+        }
+        #expect(fixture.transport.read { $0.performedActions.last }
+                == .replyForm(id: "frm_agent", values: ["name": .text("value")]))
+        await fixture.client.stop()
+    }
+
+    @Test func agentFormReplyUsesLiveRequestWithoutUIAttachment() async throws {
+        let fixture = ClientFixture()
+        let form = supportedForm(id: "frm_agent")
+        fixture.transport.mutate { $0.formsBySession[root.rawValue] = [form] }
+        try await fixture.client.start(tabs: [root], selected: root)
+        let result = try await fixture.client.performAgentAction(
+            .replyForm(id: "frm_agent", values: ["name": .text("value")])
+        ) {}
+        #expect(result == .applied)
+        #expect(fixture.transport.read { $0.performedActions.last }
+                == .replyForm(id: "frm_agent", values: ["name": .text("value")]))
+        await fixture.client.stop()
+    }
+
+    @Test func agentRechecksAnAnsweredRequestAfterFinalAuthorizationSuspends() async throws {
+        let fixture = ClientFixture()
+        let authorizationGate = ConversationFakeTransport.Gate()
+        let permission = readPermission(id: "per_auth_race")
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        try await fixture.client.start(tabs: [root], selected: root)
+        let authorized = ConversationRecorder<Void>()
+        let client = fixture.client
+        let task = Task {
+            try await client.performAgentAction(
+                .replyPermission(id: "per_auth_race", decision: .once, message: nil)
+            ) {
+                authorized.append(())
+                await authorizationGate.wait()
+            }
+        }
+        let began = await fixture.waitUntil { authorized.count == 1 }
+        #expect(began)
+        fixture.emit(permissionReplyEvent("evt_agent_auth_race", requestID: "per_auth_race"))
+        try? await Task.sleep(for: .milliseconds(50))
+        authorizationGate.openGate()
+        do {
+            _ = try await task.value
+            Issue.record("An answered request survived the final authorization")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .stalePermission(requestID: "per_auth_race"))
+        }
+        #expect(fixture.transport.read { $0.performedActions.isEmpty })
+        await fixture.client.stop()
+    }
+
+    @Test func agentRechecksAnAnsweredRequestAfterTheLiveReadSuspends() async throws {
+        let fixture = ClientFixture()
+        let gate = ConversationFakeTransport.Gate()
+        let permission = readPermission(id: "per_race")
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        try await fixture.client.start(tabs: [root], selected: root)
+        fixture.transport.mutate { $0.permissionsGates[root.rawValue] = gate }
+        let client = fixture.client
+        let transport = fixture.transport
+        let task = Task {
+            try await client.performAgentAction(
+                .replyPermission(id: "per_race", decision: .once, message: nil)
+            ) {}
+        }
+        let reading = await fixture.waitUntil {
+            transport.read { state in
+                state.calls.filter { $0 == "permissions:\(root.rawValue)" }.count >= 2
+            }
+        }
+        #expect(reading)
+        fixture.emit(permissionReplyEvent("evt_agent_race", requestID: "per_race"))
+        try? await Task.sleep(for: .milliseconds(50))
+        gate.openGate()
+        do {
+            _ = try await task.value
+            Issue.record("An answered request unexpectedly applied")
+        } catch let error as OpenCodeAgentActionError {
+            #expect(error == .stalePermission(requestID: "per_race"))
+        }
+        #expect(fixture.transport.read { $0.performedActions.isEmpty })
+        await fixture.client.stop()
+    }
+
+    @Test func guiPermissionReplyKeepsExistingAllowAlwaysBehavior() async throws {
+        let fixture = ClientFixture()
+        let permission = OpenCodePendingPermission(
+            id: "per_gui", sessionID: root, title: "bash", body: "ls", allowAlways: true
+        )
+        fixture.transport.mutate { $0.permissionsBySession[root.rawValue] = [permission] }
+        let (probe, attachment) = try await fixture.attachProbeAndStart()
+        _ = await probe.state { $0.bottom.permission?.id == "per_gui" }
+        try await fixture.client.perform(
+            .replyPermission(id: "per_gui", decision: .always, message: nil),
+            requestSequence: 1, attachmentID: attachment.id
+        )
+        #expect(fixture.transport.read { $0.performedActions.last }
+                == .replyPermission(id: "per_gui", decision: .always, message: nil))
         await fixture.client.stop()
     }
 
