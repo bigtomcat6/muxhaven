@@ -17,7 +17,7 @@ CHECK_HELPER = ROOT / "scripts/app/check-observe-helper.py"
 EMBED_PHASE = ROOT / "release/embed-observe-helper.sh"
 PROJECT = ROOT / "release/project.yml"
 BUILD_APP = ROOT / "scripts/build-app.sh"
-POST_CLONE = ROOT / "ci_scripts/ci_post_clone.sh"
+PREPARE_BUILD = ROOT / "scripts/release/prepare-build.sh"
 SUPPORT_PHASE = ROOT / "release/assemble-support-app.sh"
 
 
@@ -62,40 +62,40 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("build/rust-observe",
                          (ROOT / "scripts/app/host-build-manifest.py").read_text())
 
-        post_clone = POST_CLONE.read_text()
-        self.assertIn('export RUSTUP_HOME="$rust_root/rustup"', post_clone)
-        self.assertIn('export CARGO_HOME="$rust_root/cargo"', post_clone)
-        self.assertIn("static.rust-lang.org/rustup/archive/1.29.3/", post_clone)
+        prepare = PREPARE_BUILD.read_text()
+        self.assertIn('export RUSTUP_HOME="$rust_root/rustup"', prepare)
+        self.assertIn('export CARGO_HOME="$rust_root/cargo"', prepare)
+        self.assertIn("static.rust-lang.org/rustup/archive/1.29.3/", prepare)
         self.assertIn("63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f",
-                      post_clone)
-        self.assertIn("shasum -a 256", post_clone)
-        self.assertIn('build-observe-helper.sh"', post_clone)
-        self.assertIn('--output "$rust_root/muxhaven-observe"', post_clone)
+                      prepare)
+        self.assertIn("shasum -a 256", prepare)
+        self.assertIn('build-observe-helper.sh"', prepare)
+        self.assertIn('--output "$rust_root/muxhaven-observe"', prepare)
         self.assertIn('"$rustup_bin" run 1.100.1 cargo test --locked --workspace',
-                      post_clone)
-        self.assertIn('toolchain_rustc=$(pinned_tool rustc)', post_clone)
-        self.assertIn('toolchain_rustdoc=$(pinned_tool rustdoc)', post_clone)
+                      prepare)
+        self.assertIn('toolchain_rustc=$(pinned_tool rustc)', prepare)
+        self.assertIn('toolchain_rustdoc=$(pinned_tool rustdoc)', prepare)
         self.assertIn('RUSTC="$toolchain_rustc" RUSTDOC="$toolchain_rustdoc"',
-                      post_clone)
-        self.assertIn("--component rustfmt --component clippy", post_clone)
-        self.assertNotIn("source ./", post_clone)
-        self.assertNotIn("$HOME/.cargo/env", post_clone)
+                      prepare)
+        self.assertIn("--component rustfmt --component clippy", prepare)
+        self.assertNotIn("source ./", prepare)
+        self.assertNotIn("$HOME/.cargo/env", prepare)
         test_build = (ROOT / "scripts/app/test-build-app.sh").read_text()
         self.assertIn('rust_cargo_home="$scratch/cargo"', test_build)
         self.assertIn('export CARGO_HOME="$rust_cargo_home"', test_build)
         self.assertNotIn("CARGO_HOME:-$HOME/.cargo", test_build)
 
 
-class CloudRustTestTests(unittest.TestCase):
-    """Drive the Cloud Rust step shape: system-only PATH, no rustup shims.
+class HostedRustTestTests(unittest.TestCase):
+    """Drive the hosted Rust step shape: system-only PATH, no rustup shims.
 
     Cargo resolves rustc (and rustdoc for doc tests) by name unless RUSTC and
     RUSTDOC are set. The fixture tools reject a missing binary exactly like
-    Cargo, so this test is red when the Cloud step forgets the export.
+    Cargo, so this test is red when the hosted step forgets the export.
     """
 
-    def cloud_rust_test_block(self):
-        text = POST_CLONE.read_text()
+    def hosted_rust_test_block(self):
+        text = PREPARE_BUILD.read_text()
         marker = "# The pinned Rust helper and its shared-fixture tests execute natively here.\n"
         start = text.index(marker) + len(marker)
         start = text.index("\n(", start) + 1
@@ -186,10 +186,10 @@ class CloudRustTestTests(unittest.TestCase):
 
     def run_block(self, env):
         return subprocess.run(
-            ["/bin/bash", "-c", "set -euo pipefail\n" + self.cloud_rust_test_block()],
+            ["/bin/bash", "-c", "set -euo pipefail\n" + self.hosted_rust_test_block()],
             capture_output=True, text=True, timeout=60, env=env)
 
-    def test_cloud_rust_tests_need_no_shims_under_sanitized_path(self):
+    def test_hosted_rust_tests_need_no_shims_under_sanitized_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             env, bin_directory, cargo_log = self.make_environment(
                 Path(temporary).resolve())
@@ -200,7 +200,7 @@ class CloudRustTestTests(unittest.TestCase):
             self.assertEqual(lines[1], "RUSTC=%s" % (bin_directory / "rustc"))
             self.assertEqual(lines[2], "RUSTDOC=%s" % (bin_directory / "rustdoc"))
 
-    def test_cloud_rust_test_rejects_tools_outside_the_worker_toolchain(self):
+    def test_hosted_rust_test_rejects_tools_outside_the_pinned_toolchain(self):
         with tempfile.TemporaryDirectory() as temporary:
             env, _, _ = self.make_environment(Path(temporary).resolve())
             env["FAKE_BIN"] = "/usr/bin"
