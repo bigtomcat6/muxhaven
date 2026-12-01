@@ -1,7 +1,8 @@
-"""The nonpublishing Build preflight cannot share a path with release mutation."""
+"""The release workflow separates reservation, native build and publication."""
 from pathlib import Path
 import re
 import unittest
+
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / '.github' / 'workflows' / 'release.yml'
@@ -29,94 +30,133 @@ def step_names(block):
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
-    def test_preflight_only_is_an_explicit_default_off_fixed_sha_opt_in(self):
-        self.assertIn('type: boolean', input_block('preflight_only'))
-        self.assertIn('default: false', input_block('preflight_only'))
-        expected = input_block('expected_source_sha')
-        self.assertIn('type: string', expected)
-        self.assertIn("default: ''", expected)
+    def test_manual_dispatch_only_with_release_inputs(self):
+        self.assertIn('workflow_dispatch:', SOURCE)
+        self.assertNotRegex(SOURCE, r'(?m)^  (push|pull_request|pull_request_target|schedule):')
+        inputs = SOURCE.split('  workflow_dispatch:', 1)[1].split('\npermissions:', 1)[0]
+        self.assertEqual(set(re.findall(r'(?m)^      ([a-z_]+):\n', inputs)),
+                         {'resume_tag', 'retry_failed_build', 'dry_run'})
+        self.assertIn('type: boolean', input_block('dry_run'))
+        self.assertIn('default: false', input_block('dry_run'))
+        self.assertIn('type: boolean', input_block('retry_failed_build'))
+        for removed in ('preflight_only', 'expected_source_sha', 'preflight_check_id',
+                        'recover_preflight_build_id', 'recover_build_id',
+                        'XCODE_CLOUD'):
+            self.assertNotIn(removed, SOURCE)
 
-    def test_owner_and_default_branch_gates_are_mutually_exclusive(self):
-        release = job_block('release')
-        preflight = job_block('build-preflight')
-        for block in (release, preflight):
-            self.assertIn('github.actor == github.repository_owner', block)
-            self.assertIn("format('refs/heads/{0}', github.event.repository.default_branch)", block)
-        self.assertIn('inputs.preflight_only != true', release)
-        self.assertIn('inputs.preflight_only == true', preflight)
-        self.assertNotIn('inputs.preflight_only == true', release)
-
-    def test_build_preflight_admission_rejects_reruns_and_foreign_triggers(self):
-        preflight = job_block('build-preflight')
-        self.assertIn('github.triggering_actor == github.repository_owner', preflight)
-        self.assertIn("github.run_attempt == '1'", preflight)
-        self.assertNotIn('github.run_attempt ==', job_block('release'))
-
-    def test_jobs_share_the_existing_release_runner_and_serialization(self):
-        release = job_block('release')
-        preflight = job_block('build-preflight')
-        runner = re.search(r'(?m)^    runs-on: (.+)$', release).group(1)
-        self.assertEqual(runner, re.search(r'(?m)^    runs-on: (.+)$', preflight).group(1))
+    def test_all_jobs_require_canonical_owner_repository_and_main(self):
+        for name in ('reserve', 'build', 'publish'):
+            block = job_block(name)
+            for token in ("github.repository == 'bigtomcat6/muxhaven'",
+                          "github.actor == 'bigtomcat6'",
+                          "github.triggering_actor == 'bigtomcat6'",
+                          "github.ref == 'refs/heads/main'"):
+                with self.subTest(job=name, token=token):
+                    self.assertIn(token, block)
         self.assertIn('group: muxhaven-dmg-release', SOURCE)
         self.assertIn('cancel-in-progress: false', SOURCE)
-        for block in (release, preflight):
-            self.assertIn('timeout-minutes: 360', block)
 
-    def test_build_preflight_steps_are_a_closed_allowlist(self):
-        preflight = job_block('build-preflight')
-        self.assertEqual(step_names(preflight), [
-            'Check out the exact trusted source',
-            'Validate the pinned Build preflight dispatch',
-            'Prepare Node for portable bridge tests',
-            'Run portable release suites',
-            'Run the same-SHA Cloud Build preflight',
-        ])
-        self.assertIn('scripts/release/dispatch.py --mode build-preflight', preflight)
-        self.assertIn('--purpose build-preflight', preflight)
-        self.assertIn('--expected-source-sha "$EXPECTED_SOURCE_SHA"', preflight)
+    def test_jobs_are_separate_and_only_build_uses_the_release_environment(self):
+        self.assertEqual(step_names(job_block('reserve'))[0], 'Check out the exact dispatch source')
+        self.assertEqual(step_names(job_block('publish'))[-1], 'Publish the exact hosted build artifact')
+        self.assertIn('environment: release', job_block('build'))
+        self.assertEqual(SOURCE.count('environment: release'), 1)
+        self.assertIn('runs-on: macos-26', job_block('build'))
+        self.assertIn('runs-on: ubuntu-latest', job_block('reserve'))
+        self.assertIn('runs-on: ubuntu-latest', job_block('publish'))
+        self.assertIn('needs: reserve', job_block('build'))
+        self.assertIn('needs: [reserve, build]', job_block('publish'))
 
-    def test_build_preflight_cannot_reach_release_mutation(self):
-        preflight = job_block('build-preflight')
-        for token in ('release.py', 'cloud-upload', 'package-dmg', 'gh release', 'git tag',
-                      'git push', 'RELEASE_GITHUB_TOKEN', 'XCODE_CLOUD_WORKFLOW_ID',
-                      '--resume-reserved-release', '--retry-failed-build'):
+    def test_job_scoped_permissions_are_least_privilege(self):
+        self.assertIn('permissions:\n  contents: read', SOURCE)
+        reserve = job_block('reserve')
+        build = job_block('build')
+        publish = job_block('publish')
+        self.assertIn('      contents: write\n      actions: read', reserve)
+        self.assertIn('      contents: read', build)
+        self.assertNotIn('actions: write', SOURCE)
+        self.assertIn('      contents: write\n      actions: read', publish)
+        for block in (build,):
+            self.assertNotIn('contents: write', block)
+
+    def test_build_uses_exact_xcode_archive_and_signed_package(self):
+        build = job_block('build')
+        self.assertIn('/Applications/Xcode_26.3.app', build)
+        self.assertIn('xcode-select -s "$xcode_path"', build)
+        for token in ('-workspace MuxHavenRelease.xcworkspace',
+                      '-scheme MuxHavenRelease',
+                      '-configuration Release',
+                      '-destination \'generic/platform=macOS\'',
+                      '-onlyUsePackageVersionsFromResolvedFile',
+                      'CODE_SIGNING_ALLOWED=NO',
+                      'MACOSX_DEPLOYMENT_TARGET=26.0'):
+            self.assertIn(token, build)
+        self.assertIn('scripts/release/prepare-build.sh', build)
+        self.assertIn('scripts/release/package-dmg.sh', build)
+        self.assertIn('scripts/release/release.py resolve', build)
+        self.assertIn('MUXHAVEN_SOURCE_SHA: ${{ steps.identity.outputs.source_sha }}', build)
+        self.assertIn('MUXHAVEN_BUILD_NUMBER: ${{ steps.identity.outputs.build_number }}', build)
+        self.assertNotIn('needs.reserve.outputs', build)
+
+    def test_five_environment_secrets_only_enter_the_packaging_step(self):
+        build = job_block('build')
+        secret_names = ('DEVELOPER_ID_P12_BASE64', 'DEVELOPER_ID_P12_PASSWORD',
+                        'ASC_ISSUER_ID', 'ASC_KEY_ID', 'ASC_PRIVATE_KEY')
+        self.assertEqual({match for match in re.findall(r'secrets\.([A-Z0-9_]+)', build)},
+                         set(secret_names))
+        packaging = build.split('      - name: Sign, notarize and package the DMG', 1)[1]
+        packaging = packaging.split('      - name:', 1)[0]
+        for name in secret_names:
+            self.assertIn(name + ': ${{ secrets.' + name + ' }}', packaging)
+        before = build.split('      - name: Sign, notarize and package the DMG', 1)[0]
+        for name in secret_names:
+            self.assertNotIn(name, before)
+        self.assertIn('      contents: read', build)
+        self.assertNotIn('contents: write', build)
+        self.assertEqual(build.count('GITHUB_TOKEN'), 1)
+        resolve = build.split('      - name: Resolve the pinned reservation identity', 1)[1]
+        resolve = resolve.split('      - name:', 1)[0]
+        self.assertIn('GITHUB_TOKEN: ${{ github.token }}', resolve)
+        self.assertNotIn('GITHUB_TOKEN', build.split('      - name: Sign, notarize and package the DMG', 1)[1])
+        self.assertNotIn('RELEASE_GITHUB_TOKEN', SOURCE)
+        self.assertNotIn('ASC_PRIVATE_KEY_BASE64', SOURCE)
+        self.assertNotIn('set -x', build)
+
+    def test_real_and_dry_run_artifacts_have_exact_distinct_names(self):
+        build = job_block('build')
+        self.assertIn('name: muxhaven-release-${{ steps.identity.outputs.tag }}-attempt-${{ github.run_attempt }}',
+                      build)
+        self.assertIn('name: muxhaven-preview-${{ steps.identity.outputs.version }}', build)
+        self.assertEqual(build.count('actions/upload-artifact@'), 2)
+        self.assertIn('if: inputs.dry_run != true', build)
+        self.assertIn('if: inputs.dry_run == true', build)
+        self.assertIn('path: ${{ runner.temp }}/muxhaven-release-assets/', build)
+        self.assertIn('MuxHaven-${{ steps.identity.outputs.version }}-macOS-arm64.dmg', build)
+        publish = job_block('publish')
+        self.assertIn("inputs.dry_run != true", publish)
+
+    def test_reserve_and_publish_call_the_release_cli_without_cloud(self):
+        reserve = job_block('reserve')
+        publish = job_block('publish')
+        self.assertIn('scripts/release/release.py prepare', reserve)
+        self.assertIn('--github-output "$GITHUB_OUTPUT"', reserve)
+        self.assertIn('--resume-tag "$RESUME_TAG"', reserve)
+        self.assertIn('--dry-run', reserve)
+        self.assertIn('scripts/release/release.py resolve', job_block('build'))
+        self.assertIn('scripts/release/release.py publish', publish)
+        self.assertIn('--retry-failed-build', publish)
+        for token in ('cloud-upload', 'preflight.py', 'ci_post_', 'Xcode Cloud',
+                      'gh release', 'git tag', 'git push'):
             with self.subTest(token=token):
-                self.assertNotIn(token, preflight)
-        for token in ('prepare', 'reserve', 'publish', 'upload'):
-            with self.subTest(token=token):
-                self.assertIsNone(re.search(rf'(?m)^\s+.*\b{token}\b', preflight))
+                self.assertNotIn(token, SOURCE)
 
-    def test_standard_release_keeps_its_existing_orchestration_sequence(self):
-        release = job_block('release')
-        self.assertEqual(step_names(release), [
-            'Check out the exact trusted source',
-            'Validate the standard release dispatch',
-            'Prepare Node for portable bridge tests',
-            'Run portable release suites',
-            'Run native release preflight',
-            'Verify preflight and reserve the next unoccupied v0.1.x version',
-            'Start or recover the reserved Cloud build',
-            'Wait for every required Cloud action',
-            'Verify signed artifact metadata and downloaded DMG bytes, then publish',
-        ])
-        for command in ('release.py prepare', 'release.py start',
-                        'release.py wait --timeout 7200', 'release.py publish'):
-            self.assertIn(command, release)
-
-    def test_linux_orchestration_does_not_provision_rust(self):
-        for name in ('release', 'build-preflight'):
-            block = job_block(name)
-            for token in ('rustup', 'cargo ', 'Run pinned Rust observe gates', 'rust/Cargo.toml'):
-                with self.subTest(job=name, token=token):
-                    self.assertNotIn(token, block)
-
-    def test_rust_pin_matches_the_workspace_toolchain_when_present(self):
-        toolchain = ROOT / 'rust' / 'rust-toolchain.toml'
-        if not toolchain.exists():
-            self.skipTest('Rust workspace has not landed at this source')
-        source = toolchain.read_text()
-        self.assertIn('channel = "1.100.1"', source)
-        self.assertIn('targets = ["aarch64-apple-darwin"]', source)
+    def test_every_action_is_pinned_and_no_privileged_pull_request_trigger_exists(self):
+        uses = re.findall(r'uses: ([^@\s]+)@([^\s]+)', SOURCE)
+        self.assertTrue(uses)
+        for action, revision in uses:
+            with self.subTest(action=action):
+                self.assertRegex(revision, r'^[0-9a-f]{40}$')
+        self.assertNotIn('pull_request_target', SOURCE)
 
 
 if __name__ == '__main__':

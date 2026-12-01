@@ -5,9 +5,9 @@ import importlib.util
 import io
 import json
 from pathlib import Path
-import tempfile
 import sys
 import unittest
+import zipfile
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'release.py'
@@ -22,32 +22,101 @@ else:
 
 SHA = 'a' * 40
 OTHER_SHA = 'b' * 40
-WORKFLOW = '11111111-1111-4111-8111-111111111111'
-BUILD = '22222222-2222-4222-8222-222222222222'
+RUN = 12345
+ATTEMPT = 1
+TAG = 'v0.1.21'
+VERSION = '0.1.21'
+BUILD = 60
 NOTARY = '33333333-3333-4333-8333-333333333333'
 
 
+def dispatch_env(**changes):
+    values = {
+        'GITHUB_REPOSITORY': 'bigtomcat6/muxhaven',
+        'GITHUB_EVENT_NAME': 'workflow_dispatch',
+        'GITHUB_REF': 'refs/heads/main',
+        'GITHUB_ACTOR': 'bigtomcat6',
+        'GITHUB_TRIGGERING_ACTOR': 'bigtomcat6',
+        'GITHUB_SHA': SHA,
+        'GITHUB_RUN_ID': str(RUN),
+        'GITHUB_RUN_ATTEMPT': str(ATTEMPT),
+    }
+    values.update(changes)
+    return values
+
+
+def ci_run(**changes):
+    run = {
+        'id': 99,
+        'workflow_id': 7,
+        'path': '.github/workflows/ci.yml',
+        'event': 'push',
+        'head_branch': 'main',
+        'head_sha': SHA,
+        'status': 'completed',
+        'conclusion': 'success',
+        'run_attempt': 1,
+        'repository': {'id': 1478755517, 'full_name': 'bigtomcat6/muxhaven'},
+        'head_repository': {'id': 1478755517, 'full_name': 'bigtomcat6/muxhaven'},
+    }
+    run.update(changes)
+    return run
+
+
+def ci_jobs():
+    return [
+        {'name': 'Linux portable', 'status': 'completed', 'conclusion': 'success',
+         'head_sha': SHA, 'run_id': 99, 'run_attempt': 1},
+        {'name': 'macOS Swift', 'status': 'completed', 'conclusion': 'success',
+         'head_sha': SHA, 'run_id': 99, 'run_attempt': 1},
+    ]
+
+
 class FakeGitHub:
-    def __init__(self, releases=None, tag_sha=None):
+    def __init__(self, releases=None, tag_sha=None, ci=False):
         self.releases = copy.deepcopy(releases or [])
         self.tag_sha = tag_sha
+        self.tag_shas = {}
         self.calls = []
         self.assets = []
+        self.artifact_blobs = {}
+        self.artifacts = []
+        self.page_calls = []
+        self.workflow = {'id': 7, 'path': '.github/workflows/ci.yml', 'name': 'CI', 'state': 'active'}
+        self.ci_run = ci_run()
+        self.ci_jobs = ci_jobs()
+        self.jobs = {1: self.ci_jobs}
 
     def pages(self, path):
-        if path.endswith('/releases?per_page=100'):
+        self.page_calls.append(path)
+        if path == '/repos/bigtomcat6/muxhaven/releases?per_page=100':
             return iter(copy.deepcopy(self.releases))
-        if '/assets?' in path:
+        if path.endswith('/assets?per_page=100'):
             return iter(copy.deepcopy(self.assets))
+        if '/actions/runs/' in path and path.endswith('/artifacts?per_page=100'):
+            run_id = int(path.split('/actions/runs/')[1].split('/')[0])
+            return iter(copy.deepcopy([a for a in self.artifacts if a['workflow_run']['id'] == run_id]))
+        if '/actions/runs/' in path and '/attempts/' in path and path.endswith('/jobs?per_page=100'):
+            attempt = int(path.split('/attempts/')[1].split('/')[0])
+            return iter(copy.deepcopy(self.jobs.get(attempt, [])))
+        if '/actions/workflows/' in path and path.endswith('/runs?branch=main&event=push&head_sha='
+                                                          + SHA + '&per_page=100'):
+            return iter([copy.deepcopy(self.ci_run)])
         raise AssertionError(path)
 
     def send(self, method, path, body=None):
         self.calls.append((method, path, copy.deepcopy(body)))
+        if path == '/repos/bigtomcat6/muxhaven/actions/workflows/ci.yml' and method == 'GET':
+            return copy.deepcopy(self.workflow)
         if '/git/ref/tags/' in path and method == 'GET':
-            if not self.tag_sha:
+            name = path.rsplit('/', 1)[1]
+            sha = self.tag_shas.get(name, self.tag_sha)
+            if not sha:
                 raise r.APIError('GitHub', method, 404)
-            return {'object': {'type': 'commit', 'sha': self.tag_sha}}
+            return {'object': {'type': 'commit', 'sha': sha}}
         if path.endswith('/git/refs') and method == 'POST':
+            name = body['ref'].rsplit('/', 1)[1]
+            self.tag_shas[name] = body['sha']
             self.tag_sha = body['sha']
             return {'object': {'type': 'commit', 'sha': self.tag_sha}}
         if '/releases/assets/' in path and method == 'DELETE':
@@ -55,147 +124,90 @@ class FakeGitHub:
             self.assets = [asset for asset in self.assets if asset['id'] != asset_id]
             return None
         if path.endswith('/releases') and method == 'POST':
-            release = dict(body, id=7)
+            release = dict(body, id=max([item['id'] for item in self.releases] + [6]) + 1)
             self.releases.append(release)
             return copy.deepcopy(release)
         if '/releases/' in path:
             release_id = int(path.split('/releases/')[1].split('/')[0])
-            release = next(x for x in self.releases if x['id'] == release_id)
+            release = next((x for x in self.releases if x['id'] == release_id), None)
+            if release is None:
+                raise r.APIError('GitHub', method, 404)
             if method == 'PATCH':
                 release.update(body)
             return copy.deepcopy(release)
         raise AssertionError((method, path, body))
 
+    def download_artifact(self, repository, artifact, sink):
+        payload = self.artifact_blobs[artifact['id']]
+        for start in range(0, len(payload), 1024):
+            sink(payload[start:start + 1024])
 
-def workflow_payload():
-    return {'data': {'id': WORKFLOW, 'type': 'ciWorkflows',
-                     'attributes': {'isEnabled': True, 'clean': True,
-                                    'branchStartCondition': None, 'tagStartCondition': None,
-                                    'pullRequestStartCondition': None, 'scheduledStartCondition': None,
-                                    'actions': [{'name': 'archive', 'actionType': 'ARCHIVE',
-                                                 'isRequiredToPass': True, 'scheme': 'MuxHavenRelease',
-                                                 'platform': 'MACOS', 'destination': 'ANY_MAC'}]},
-                     'relationships': {'xcodeVersion': {'data': {'type': 'ciXcodeVersions', 'id': 'xcode26'}}}},
-            'included': [{'id': 'xcode26', 'type': 'ciXcodeVersions',
-                          'attributes': {'name': 'Xcode 26.3', 'version': '26.3'}}]}
+    def download_asset(self, repository, asset, limit):
+        return self.artifact_blobs[asset['id']]
 
+    def digest_asset(self, repository, asset, size):
+        payload = self.artifact_blobs[asset['id']]
+        return len(payload), hashlib.sha256(payload).hexdigest()
 
-def build_payload(status='SUCCEEDED', sha=SHA, progress='COMPLETE'):
-    return {'id': BUILD, 'type': 'ciBuildRuns',
-            'attributes': {'sourceCommit': {'commitSha': sha}, 'executionProgress': progress,
-                           'completionStatus': status, 'number': 1},
-            'relationships': {'workflow': {'data': {'type': 'ciWorkflows', 'id': WORKFLOW}},
-                              'sourceBranchOrTag': {'data': {'type': 'scmGitReferences', 'id': 'git-tag'}}}}
-
-
-def action_payload(status='SUCCEEDED', action_type='ARCHIVE'):
-    return {'id': 'action', 'type': 'ciBuildActions', 'attributes': {
-        'actionType': action_type, 'isRequiredToPass': True,
-        'executionProgress': 'COMPLETE', 'completionStatus': status}}
+    def upload_asset(self, repository, release_id, path, name, content_type):
+        self.asserted_upload = (repository, release_id, name, content_type)
+        payload = path.read_bytes()
+        asset = {'id': 100 + len(self.assets), 'name': name, 'size': len(payload),
+                 'digest': 'sha256:' + hashlib.sha256(payload).hexdigest(), 'state': 'uploaded'}
+        self.assets.append(asset)
+        self.artifact_blobs[asset['id']] = payload
+        return copy.deepcopy(asset)
 
 
-class FakeASC:
-    def __init__(self):
-        self.calls = []
-        self.build = build_payload()
-        self.actions = [action_payload()]
-        self.workflow = workflow_payload()
-        self.start_error = False
-        self.before_post = lambda: None
-        self.before_read = lambda: None
-        self.build_reads = []
-
-    def send(self, method, path, body=None):
-        self.calls.append((method, path, copy.deepcopy(body)))
-        if path.startswith('/v1/ciWorkflows/') and '?include=' in path:
-            return copy.deepcopy(self.workflow)
-        if path.endswith('/repository'):
-            return {'data': {'id': 'repository'}}
-        if path == '/v1/ciBuildRuns' and method == 'POST':
-            self.before_post()
-            if self.start_error:
-                raise r.Failure('Ambiguous network failure')
-            return {'data': copy.deepcopy(self.build)}
-        if path in ('/v1/ciBuildRuns/' + BUILD, '/v1/ciBuildRuns/' + BUILD + '?include=workflow,sourceBranchOrTag'):
-            self.before_read()
-            if self.build_reads:
-                return {'data': copy.deepcopy(self.build_reads.pop(0))}
-            return {'data': copy.deepcopy(self.build)}
-        raise AssertionError((method, path, body))
-
-    def pages(self, path):
-        if '/gitReferences?' in path:
-            return iter([{'id': 'git-tag', 'attributes': {'canonicalName': 'refs/tags/v0.1.21', 'isDeleted': False}}])
-        if path.endswith('/actions?limit=200'):
-            return iter(copy.deepcopy(self.actions))
-        raise AssertionError(path)
+def make_manifest(payload, *, attempt=1, **changes):
+    name = f'MuxHaven-{VERSION}-macOS-arm64.dmg'
+    manifest = {
+        'schema': 1, 'repository': 'bigtomcat6/muxhaven', 'version': VERSION, 'tag': TAG,
+        'commit': SHA, 'build': str(BUILD), 'run_id': RUN, 'run_attempt': attempt,
+        'ref': 'refs/heads/main', 'team_id': r.TEAM, 'min_macos': '26.0',
+        'architecture': 'arm64', 'notary_app_id': NOTARY, 'notary_dmg_id': NOTARY,
+        'dmg': {'name': name, 'size': len(payload),
+                'sha256': hashlib.sha256(payload).hexdigest()},
+    }
+    manifest.update(changes)
+    return manifest
 
 
-class FakeClock:
-    def __init__(self):
-        self.now = 0
-        self.sleeps = []
+def artifact_zip(manifest, payload):
+    name = manifest['dmg']['name']
+    sums = manifest['dmg']['sha256'] + '  ' + name + '\n'
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr(name, payload)
+        archive.writestr('release-manifest.json', json.dumps(manifest, sort_keys=True) + '\n')
+        archive.writestr('SHA256SUMS', sums)
+    return buffer.getvalue()
 
-    def clock(self):
-        return self.now
 
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-    def arguments(self):
-        return {'settle_timeout': 20, 'settle_poll': 10, 'clock': self.clock, 'sleep': self.sleep}
+def add_build_artifact(gh, attempt=1, manifest=None, payload=b'signed DMG fixture\n'):
+    manifest = manifest or make_manifest(payload, attempt=attempt)
+    payload_zip = artifact_zip(manifest, payload)
+    artifact = {'id': 50 + attempt, 'name': r.artifact_name(TAG, attempt),
+                'expired': False, 'size_in_bytes': len(payload_zip),
+                'digest': 'sha256:' + hashlib.sha256(payload_zip).hexdigest(),
+                'workflow_run': {'id': RUN, 'repository_id': r.REPOSITORY_ID,
+                                 'head_sha': SHA, 'head_branch': 'main',
+                                 'head_repository_id': r.REPOSITORY_ID}}
+    gh.artifacts.append(artifact)
+    gh.artifact_blobs[artifact['id']] = payload_zip
+    gh.jobs[attempt] = [{'name': r.RELEASE_BUILD_JOB_NAME, 'status': 'completed',
+                         'conclusion': 'success', 'head_sha': SHA,
+                         'run_id': RUN, 'run_attempt': attempt}]
+    return artifact, manifest
 
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(r, 'The release orchestrator has not been implemented')
 
-    def test_missing_cloud_tag_reports_only_bounded_reference_diagnostics(self):
-        asc = FakeASC()
-        refs = [
-            {'id': 'previous', 'attributes': {'name': 'v0.1.9', 'canonicalName': 'refs/tags/v0.1.9', 'isDeleted': False}},
-            {'id': 'private', 'attributes': {'name': 'PRIVATE_BRANCH_NAME', 'canonicalName': 'refs/heads/PRIVATE_BRANCH_NAME', 'isDeleted': False}},
-        ]
-        asc.pages = lambda path: iter(refs)
-        with self.assertRaises(r.Failure) as caught:
-            r.cloud_reference(asc, {'workflow_id': WORKFLOW, 'tag': 'v0.1.10', 'repository': 'owner/repo'})
-        message = str(caught.exception)
-        self.assertIn('references=2', message)
-        self.assertIn('named=0, canonical=0, active=0, deleted=0, unknown_status=0', message)
-        self.assertNotIn('PRIVATE_BRANCH_NAME', message)
-        self.assertLess(len(message), 512)
-        self.assertFalse(any(method != 'GET' for method, _, _ in asc.calls))
-
-    def test_cloud_tag_diagnostics_distinguish_deleted_unknown_and_duplicate_refs(self):
-        for statuses, active, deleted, unknown in [([True], 0, 1, 0), ([None], 0, 0, 1), ([False, False], 2, 0, 0)]:
-            with self.subTest(statuses=statuses):
-                asc = FakeASC()
-                refs = [{'id': 'tag', 'attributes': {'name': 'v0.1.10', 'canonicalName': 'refs/tags/v0.1.10', 'isDeleted': status}} for status in statuses]
-                asc.pages = lambda path: iter(refs)
-                with self.assertRaises(r.Failure) as caught:
-                    r.cloud_reference(asc, {'workflow_id': WORKFLOW, 'tag': 'v0.1.10', 'repository': 'owner/repo'})
-                self.assertIn(f'named={len(refs)}, canonical={len(refs)}, active={active}, deleted={deleted}, unknown_status={unknown}', str(caught.exception))
-
-    def test_cloud_reference_success_keeps_exact_active_canonical_tag_requirement(self):
-        asc = FakeASC()
-        self.assertEqual(r.cloud_reference(asc, {'workflow_id': WORKFLOW, 'tag': 'v0.1.21', 'repository': 'owner/repo'}), 'git-tag')
-
-    def test_cloud_tag_diagnostics_compare_repository_identity_without_echoing_names(self):
-        for owner, name, expected in [('OWNER', 'REPO', 'match'), ('PRIVATE_OWNER', 'PRIVATE_REPO', 'mismatch'), (None, None, 'unknown')]:
-            with self.subTest(expected=expected):
-                asc = FakeASC()
-                original_send = asc.send
-                def send(method, path, body=None):
-                    result = original_send(method, path, body)
-                    result['data']['attributes'] = {'ownerName': owner, 'repositoryName': name}
-                    return result
-                asc.send = send
-                with self.assertRaises(r.Failure) as caught:
-                    r.cloud_reference(asc, {'workflow_id': WORKFLOW, 'tag': 'v0.1.10', 'repository': 'owner/repo'})
-                self.assertIn('identity=' + expected, str(caught.exception))
-                self.assertNotIn('PRIVATE_OWNER', str(caught.exception))
-                self.assertNotIn('PRIVATE_REPO', str(caught.exception))
+    def reserve(self, gh=None, sha=SHA, run=RUN, attempt=ATTEMPT):
+        gh = gh or FakeGitHub()
+        return gh, r._reserve(gh, 'bigtomcat6/muxhaven', sha, run, attempt)
 
     def test_first_version_starts_after_the_archived_published_floor(self):
         self.assertEqual(r.next_tag([]), 'v0.1.21')
@@ -218,589 +230,442 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(r.Failure):
                 r.version_for_tag(tag)
 
+    def test_build_number_matches_the_measured_archive_mapping(self):
+        self.assertEqual(r.build_number('v0.1.20'), 59)
+        self.assertEqual(r.build_number('v0.1.21'), 60)
+        self.assertEqual(r.build_number('v0.1.30'), 69)
+        for tag in ('v0.1.19', 'v0.2.0'):
+            with self.subTest(tag=tag), self.assertRaises(r.Failure):
+                r.build_number(tag)
+
+    def test_canonical_dispatch_is_required(self):
+        r.validate_dispatch_environment(dispatch_env())
+        for key, value in (('GITHUB_REPOSITORY', 'fork/muxhaven'),
+                           ('GITHUB_EVENT_NAME', 'push'),
+                           ('GITHUB_REF', 'refs/heads/feature'),
+                           ('GITHUB_ACTOR', 'someone'),
+                           ('GITHUB_TRIGGERING_ACTOR', 'someone'),
+                           ('GITHUB_SHA', 'main'), ('GITHUB_RUN_ID', '')):
+            with self.subTest(key=key), self.assertRaises(r.Failure):
+                r.validate_dispatch_environment(dispatch_env(**{key: value}))
+
+    def test_ci_gate_requires_one_exact_unrerun_main_push_with_both_jobs(self):
+        gh = FakeGitHub(ci=True)
+        self.assertEqual(r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)['id'], 99)
+        mutations = [
+            ('run_attempt', 2), ('event', 'pull_request'), ('head_branch', 'feature'),
+            ('head_sha', OTHER_SHA), ('status', 'in_progress'), ('conclusion', 'failure'),
+            ('path', '.github/workflows/other.yml'), ('workflow_id', 8),
+            ('repository', {'id': 1, 'full_name': 'fork/muxhaven'}),
+            ('head_repository', {'id': 1, 'full_name': 'fork/muxhaven'}),
+        ]
+        for key, value in mutations:
+            with self.subTest(key=key):
+                gh = FakeGitHub(ci=True)
+                gh.ci_run[key] = value
+                with self.assertRaises(r.Failure):
+                    r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)
+        for job_mutation in ('skipped', 'failed', 'other_sha', 'wrong_attempt', 'duplicate'):
+            with self.subTest(job=job_mutation):
+                gh = FakeGitHub(ci=True)
+                if job_mutation == 'skipped':
+                    gh.ci_jobs[0]['conclusion'] = 'skipped'
+                if job_mutation == 'failed':
+                    gh.ci_jobs[1]['conclusion'] = 'failure'
+                if job_mutation == 'other_sha':
+                    gh.ci_jobs[0]['head_sha'] = OTHER_SHA
+                if job_mutation == 'wrong_attempt':
+                    gh.ci_jobs[1]['run_attempt'] = 2
+                if job_mutation == 'duplicate':
+                    gh.ci_jobs[1]['name'] = 'Linux portable'
+                with self.assertRaises(r.Failure):
+                    r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)
+
+    def test_ci_gate_requires_the_resolved_workflow_and_exactly_one_run(self):
+        for mutation in ('missing', 'duplicate', 'inactive'):
+            with self.subTest(mutation=mutation):
+                gh = FakeGitHub(ci=True)
+                if mutation == 'inactive':
+                    gh.workflow['state'] = 'disabled_manually'
+                if mutation == 'missing':
+                    gh.workflow['path'] = '.github/workflows/other.yml'
+                if mutation == 'duplicate':
+                    run = copy.deepcopy(gh.ci_run)
+                    run['id'] = 100
+                    gh.pages = lambda path, original=gh.pages: (
+                        iter([gh.ci_run, run]) if '/runs?branch=main' in path else original(path))
+                with self.assertRaises(r.Failure):
+                    r.verify_ci(gh, 'bigtomcat6/muxhaven', SHA)
+
+    def test_dry_run_uses_the_preview_version_without_any_api_write(self):
+        gh = mock.Mock()
+        state = r.prepare(gh, dispatch_env(), dry_run=True)
+        self.assertEqual((state['tag'], state['version'], state['build_number']),
+                         ('v0.1.21', '0.1.21', 60))
+        self.assertTrue(state['dry_run'])
+        self.assertFalse(gh.send.called)
+        self.assertFalse(gh.pages.called)
+
+    def test_prepare_gates_github_sha_before_any_reservation_write(self):
+        gh = FakeGitHub(ci=True)
+        gh.ci_run['conclusion'] = 'failure'
+        with self.assertRaises(r.Failure):
+            r.prepare(gh, dispatch_env())
+        self.assertFalse(any(call[0] != 'GET' for call in gh.calls))
+        self.assertFalse(gh.releases)
+        self.assertIsNone(gh.tag_sha)
+
+    def test_explicit_resume_gates_the_original_pinned_source(self):
+        gh, state = self.reserve()
+        gh.ci = True
+        gh.calls.clear()
+        resumed = r.prepare(gh, dispatch_env(GITHUB_SHA=OTHER_SHA, GITHUB_RUN_ID=str(RUN + 1),
+                                            GITHUB_RUN_ATTEMPT='2'),
+                            resume_tag=TAG)
+        self.assertEqual(resumed['source_sha'], SHA)
+        self.assertEqual((resumed['run_id'], resumed['run_attempt']), (RUN + 1, 2))
+        self.assertTrue(any('/actions/runs/99/attempts/1/jobs' in path for path in gh.page_calls))
+
+    def test_build_identity_resolution_reads_the_current_run_draft_only(self):
+        gh, state = self.reserve()
+        gh.calls.clear()
+        resolved = r.resolve_reservation(gh, dispatch_env())
+        self.assertEqual((resolved['tag'], resolved['source_sha'], resolved['build_number']),
+                         (TAG, SHA, BUILD))
+        self.assertFalse(any(call[0] != 'GET' for call in gh.calls))
+        # A resumed run dispatches from newer main but still builds the pinned source.
+        self.assertEqual(r.resolve_reservation(
+            gh, dispatch_env(GITHUB_SHA=OTHER_SHA))['source_sha'], SHA)
+
     def test_prepare_creates_draft_and_tag_at_exact_sha(self):
-        gh = FakeGitHub()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        self.assertEqual((state['tag'], state['version'], state['source_sha']), ('v0.1.21', '0.1.21', SHA))
+        gh = FakeGitHub(ci=True)
+        state = r.prepare(gh, dispatch_env())
+        self.assertEqual((state['tag'], state['version'], state['source_sha']), (TAG, VERSION, SHA))
         self.assertEqual(gh.tag_sha, SHA)
         self.assertTrue(gh.releases[0]['draft'])
         self.assertEqual(gh.releases[0]['target_commitish'], SHA)
+        self.assertEqual(state['build_number'], BUILD)
 
     def test_every_draft_patch_explicitly_preserves_release_identity(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        for method, path, body in gh.calls:
-            if method == 'PATCH':
-                with self.subTest(path=path, body=body):
-                    self.assertEqual(body.get('tag_name'), 'v0.1.21')
-                    self.assertEqual(body.get('target_commitish'), SHA)
-                    self.assertIs(body.get('draft'), True)
-                    self.assertIs(body.get('prerelease'), False)
+        gh, state = self.reserve()
+        gh.calls.clear()
+        state['run_attempt'] = 2
+        r.persist_reservation(gh, state)
+        patches = [call for call in gh.calls if call[0] == 'PATCH']
+        self.assertTrue(patches)
+        for method, path, body in patches:
+            self.assertEqual(body.get('tag_name'), TAG)
+            self.assertEqual(body.get('target_commitish'), SHA)
+            self.assertIs(body.get('draft'), True)
+            self.assertIs(body.get('prerelease'), False)
 
     def test_owned_untagged_draft_is_never_replaced_with_a_duplicate_reservation(self):
-        gh = FakeGitHub()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+        gh, state = self.reserve()
         gh.releases[0]['tag_name'] = 'untagged-5c5d937d8e13fe717611'
         writes_before = len([call for call in gh.calls if call[0] == 'POST'])
         with self.assertRaisesRegex(r.Failure, 'untagged'):
-            r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+            r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 1)
         self.assertEqual(len(gh.releases), 1)
         self.assertEqual(len([call for call in gh.calls if call[0] == 'POST']), writes_before)
         self.assertEqual(gh.tag_sha, state['source_sha'])
 
     def test_explicit_resume_repairs_owned_untagged_draft_without_moving_source(self):
-        gh = FakeGitHub()
-        original = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+        gh, original = self.reserve()
         gh.releases[0]['tag_name'] = 'untagged-5c5d937d8e13fe717611'
         writes_before = len([call for call in gh.calls if call[0] == 'POST'])
-        resumed = r._reserve(gh, 'owner/repo', OTHER_SHA, WORKFLOW, resume_reserved=True)
-        self.assertEqual(resumed, original)
-        self.assertEqual(gh.releases[0]['tag_name'], 'v0.1.21')
+        resumed = r._reserve(gh, 'bigtomcat6/muxhaven', OTHER_SHA, RUN, 2,
+                             resume_reserved=True, tag=TAG)
+        self.assertEqual(resumed['source_sha'], original['source_sha'])
+        self.assertEqual(gh.releases[0]['tag_name'], TAG)
         self.assertEqual(gh.releases[0]['target_commitish'], SHA)
         self.assertEqual(gh.tag_sha, SHA)
         self.assertEqual(len(gh.releases), 1)
         self.assertEqual(len([call for call in gh.calls if call[0] == 'POST']), writes_before)
 
     def test_source_change_requires_explicit_resume_and_never_changes_reserved_sha(self):
-        gh = FakeGitHub()
-        original = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+        gh, original = self.reserve()
         with self.assertRaises(r.Failure):
-            r._reserve(gh, 'owner/repo', OTHER_SHA, WORKFLOW)
-        resumed = r._reserve(gh, 'owner/repo', OTHER_SHA, WORKFLOW, resume_reserved=True)
+            r._reserve(gh, 'bigtomcat6/muxhaven', OTHER_SHA, RUN, 1)
+        resumed = r._reserve(gh, 'bigtomcat6/muxhaven', OTHER_SHA, RUN, 2,
+                             resume_reserved=True, tag=TAG)
         self.assertEqual(resumed['source_sha'], original['source_sha'])
         self.assertEqual(gh.tag_sha, SHA)
         self.assertEqual(gh.releases[0]['target_commitish'], SHA)
 
     def test_resume_refuses_foreign_marker_missing_marker_moved_tag_or_empty_tag(self):
-        for mutation in ('repository', 'workflow_id', 'release_id', 'target', 'ref', 'no_marker', 'empty_tag'):
+        for mutation in ('repository', 'release_id', 'target', 'ref', 'no_marker', 'empty_tag'):
             with self.subTest(mutation=mutation):
-                gh = FakeGitHub()
-                state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+                gh, state = self.reserve()
                 state_id = state['release_id']
                 gh.releases[0]['tag_name'] = 'untagged-5c5d937d8e13fe717611'
-                if mutation in ('repository', 'workflow_id', 'release_id'):
-                    state[mutation] = {'repository': 'foreign/repo', 'workflow_id': BUILD, 'release_id': 88}[mutation]
-                    gh.releases[0]['body'] = r.reservation_body(state)
-                if mutation == 'target': gh.releases[0]['target_commitish'] = OTHER_SHA
-                if mutation == 'ref': gh.tag_sha = OTHER_SHA
-                if mutation == 'no_marker': gh.releases[0]['body'] = 'An unrelated draft'
-                if mutation == 'empty_tag': gh.releases[0]['tag_name'] = ''
+                changed = copy.deepcopy(state)
+                if mutation == 'repository':
+                    changed['repository'] = 'foreign/repo'
+                    gh.releases[0]['body'] = r.reservation_body(changed)
+                if mutation == 'release_id':
+                    changed['release_id'] = 88
+                    gh.releases[0]['body'] = r.reservation_body(changed)
+                if mutation == 'target':
+                    gh.releases[0]['target_commitish'] = OTHER_SHA
+                if mutation == 'ref':
+                    gh.tag_shas[TAG] = OTHER_SHA
+                if mutation == 'no_marker':
+                    gh.releases[0]['body'] = 'An unrelated draft'
+                if mutation == 'empty_tag':
+                    gh.releases[0]['tag_name'] = ''
                 calls_before = len(gh.calls)
                 with self.assertRaises(r.Failure):
-                    r._reserve(gh, 'owner/repo', OTHER_SHA, WORKFLOW, resume_reserved=True)
+                    r._reserve(gh, 'bigtomcat6/muxhaven', OTHER_SHA, RUN, 2,
+                               resume_reserved=True, tag=TAG)
                 self.assertFalse(any(call[0] != 'GET' for call in gh.calls[calls_before:]))
                 self.assertEqual(len(gh.releases), 1)
                 self.assertEqual(gh.releases[0]['id'], state_id)
 
-    def test_resume_refuses_multiple_marked_drafts_for_the_same_next_version(self):
-        gh = FakeGitHub()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+    def test_resume_refuses_multiple_marked_drafts_for_the_same_version(self):
+        gh, state = self.reserve()
         duplicate = copy.deepcopy(gh.releases[0])
         state['release_id'] = 8
-        duplicate.update(id=8, tag_name='untagged-5c5d937d8e13fe717611', body=r.reservation_body(state))
+        duplicate.update(id=8, tag_name='untagged-5c5d937d8e13fe717611',
+                         body=r.reservation_body(state))
         gh.releases.append(duplicate)
         calls_before = len(gh.calls)
         with self.assertRaises(r.Failure):
-            r._reserve(gh, 'owner/repo', OTHER_SHA, WORKFLOW, resume_reserved=True)
+            r._reserve(gh, 'bigtomcat6/muxhaven', OTHER_SHA, RUN, 2,
+                       resume_reserved=True, tag=TAG)
         self.assertFalse(any(call[0] != 'GET' for call in gh.calls[calls_before:]))
 
     def test_explicit_resume_never_creates_a_new_reservation(self):
         gh = FakeGitHub()
         with self.assertRaises(r.Failure):
-            r._reserve(gh, 'owner/repo', SHA, WORKFLOW, resume_reserved=True)
+            r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 1,
+                       resume_reserved=True, tag=TAG)
         self.assertFalse(gh.releases)
         self.assertFalse(any(call[0] != 'GET' for call in gh.calls))
         self.assertIsNone(gh.tag_sha)
 
-    def test_missing_cloud_workflow_id_never_reserves_a_version(self):
+    def test_missing_run_identity_never_reserves_a_version(self):
         gh = FakeGitHub()
-        with self.assertRaises(r.Failure):
-            r._reserve(gh, 'owner/repo', SHA, '')
+        for run, attempt in ((0, 1), (RUN, 0), (True, 1)):
+            with self.subTest(run=run, attempt=attempt), self.assertRaises(r.Failure):
+                r._reserve(gh, 'bigtomcat6/muxhaven', SHA, run, attempt)
         self.assertFalse(gh.calls)
         self.assertFalse(gh.releases)
         self.assertIsNone(gh.tag_sha)
 
-    def test_prepare_reuses_same_sha_without_creating_or_resetting_state(self):
-        gh = FakeGitHub()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        state['build_id'] = BUILD
-        state['start_status'] = 'started'
+    def test_prepare_reuses_same_run_without_creating_or_resetting_state(self):
+        gh, state = self.reserve()
+        state['run_attempt'] = 1
         r.persist_reservation(gh, state)
         writes = len([c for c in gh.calls if c[0] == 'POST'])
-        resumed = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        self.assertEqual(resumed['build_id'], BUILD)
+        resumed = r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 2)
+        self.assertEqual(resumed['run_attempt'], 2)
         self.assertEqual(writes, len([c for c in gh.calls if c[0] == 'POST']))
 
-    def test_prepare_rejects_conflicting_tag_before_creating_release(self):
-        gh = FakeGitHub(tag_sha=OTHER_SHA)
-        with self.assertRaises(r.Failure):
-            r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        self.assertEqual(gh.releases, [])
+    def test_prepare_skips_an_occupied_conflicting_tag_without_moving_it(self):
+        gh = FakeGitHub()
+        gh.tag_shas[TAG] = OTHER_SHA
+        state = r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 1)
+        self.assertEqual(state['tag'], 'v0.1.22')
+        self.assertEqual(gh.tag_shas[TAG], OTHER_SHA)
+        self.assertEqual(gh.tag_shas['v0.1.22'], SHA)
+        self.assertEqual(len(gh.releases), 1)
 
-    def test_prepare_rejects_existing_draft_from_other_source_or_unowned_draft(self):
-        for draft in ({'id': 7, 'draft': True, 'prerelease': False, 'tag_name': 'v0.1.21',
+    def test_prepare_skips_and_preserves_existing_foreign_or_unowned_drafts(self):
+        for draft in ({'id': 7, 'draft': True, 'prerelease': False, 'tag_name': TAG,
                        'target_commitish': OTHER_SHA, 'body': ''},
-                      {'id': 7, 'draft': True, 'prerelease': False, 'tag_name': 'v0.1.21',
+                      {'id': 7, 'draft': True, 'prerelease': False, 'tag_name': TAG,
                        'target_commitish': SHA, 'body': 'An unrelated draft'}):
-            gh = FakeGitHub([draft], SHA)
-            with self.assertRaises(r.Failure):
-                r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            self.assertFalse(any(c[0] != 'GET' for c in gh.calls))
+            with self.subTest(draft=draft['body']):
+                gh = FakeGitHub([draft], SHA)
+                state = r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 1)
+                self.assertEqual(state['tag'], 'v0.1.22')
+                self.assertEqual(gh.releases[0], draft)
+                self.assertEqual(len([item for item in gh.releases if item['id'] == 7]), 1)
 
     def test_same_sha_tag_without_draft_can_recover_interrupted_reservation(self):
         gh = FakeGitHub(tag_sha=SHA)
-        self.assertEqual(r._reserve(gh, 'owner/repo', SHA, WORKFLOW)['tag'], 'v0.1.21')
+        self.assertEqual(r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 1)['tag'], TAG)
 
     def test_reservation_recovers_release_creation_before_id_binding(self):
-        gh = FakeGitHub()
-        r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
+        gh, _ = self.reserve()
         creation = next(call[2] for call in gh.calls if call[0] == 'POST' and call[1].endswith('/releases'))
         gh.releases[0]['body'] = creation['body']
-        self.assertEqual(r._reserve(gh, 'owner/repo', SHA, WORKFLOW)['release_id'], 7)
+        self.assertEqual(r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN, 1)['release_id'], 7)
 
-    def test_start_records_intent_before_post_and_uses_source_relationship(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        status_at_post = []
-        asc.before_post = lambda: status_at_post.append(r.parse_reservation(gh.releases[0])['start_status'])
-        r.start(gh, asc, state)
-        posted = next(c[2] for c in asc.calls if c[0] == 'POST')
-        self.assertEqual(posted['data']['relationships']['sourceBranchOrTag']['data']['id'], 'git-tag')
-        self.assertEqual(state['build_id'], BUILD)
-        self.assertEqual(state['start_status'], 'started')
-        self.assertEqual(status_at_post, ['starting'])
+    def test_reservation_skips_a_draft_from_another_workflow_run(self):
+        gh, original = self.reserve()
+        state = r._reserve(gh, 'bigtomcat6/muxhaven', SHA, RUN + 1, 1)
+        self.assertEqual(state['tag'], 'v0.1.22')
+        self.assertEqual(original['tag'], TAG)
+        self.assertEqual(len(gh.releases), 2)
 
-    def test_ambiguous_start_is_never_automatically_repeated(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.start_error = True
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state)
-        resumed = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, resumed)
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_existing_build_is_not_started_again(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        r.start(gh, asc, state)
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_start_settles_provisional_cached_sha_after_build_id_is_durably_bound(self):
-        gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.build = build_payload(status=None, sha=OTHER_SHA, progress='PENDING')
-        asc.build_reads = [asc.build, build_payload(status=None, progress='RUNNING')]
-        observed = []
-        asc.before_read = lambda: observed.append(r.parse_reservation(gh.releases[0])['build_id'])
-        r.start(gh, asc, state, **clock.arguments())
-        self.assertEqual(observed, [BUILD, BUILD])
-        self.assertEqual(clock.sleeps, [10])
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-        self.assertEqual((state['source_sha'], gh.tag_sha), (SHA, SHA))
-
-    def test_start_metadata_timeout_keeps_bound_build_and_never_reposts_on_resume(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.build = build_payload(status=None, sha=OTHER_SHA, progress='RUNNING')
-        for _ in range(2):
-            clock = FakeClock()
-            with self.assertRaisesRegex(r.Failure, 'metadata'):
-                r.start(gh, asc, state, **clock.arguments())
-            self.assertEqual(clock.sleeps, [10, 10])
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            self.assertEqual((state['build_id'], state['start_status']), (BUILD, 'started'))
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_terminal_metadata_mismatch_fails_immediately_without_sleep(self):
-        for status, progress in (('SUCCEEDED', 'COMPLETE'), ('FAILED', 'COMPLETE'), ('FAILED', 'RUNNING')):
-            gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            asc.build = build_payload(status=status, sha=OTHER_SHA, progress=progress)
-            with self.subTest(status=status, progress=progress), self.assertRaises(r.Failure):
-                r.start(gh, asc, state, **clock.arguments())
-            self.assertFalse(clock.sleeps)
-            self.assertEqual(len([c for c in asc.calls if c[0] == 'GET' and '/ciBuildRuns/' in c[1]]), 1)
-
-    def test_wrong_cloud_identity_during_settling_fails_without_polling(self):
-        for identity in ('workflow', 'sourceBranchOrTag', 'build_id'):
-            gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            observed = build_payload(status=None, sha=OTHER_SHA, progress='RUNNING')
-            if identity == 'build_id':
-                observed['id'] = NOTARY
-            else:
-                observed['relationships'][identity]['data']['id'] = 'wrong'
-            asc.build_reads = [observed]
-            with self.subTest(identity=identity), self.assertRaises(r.Failure):
-                r.start(gh, asc, state, **clock.arguments())
-            self.assertFalse(clock.sleeps)
-            self.assertEqual(len([c for c in asc.calls if c[0] == 'GET' and '/ciBuildRuns/' in c[1]]), 1)
-
-    def test_settling_never_accepts_a_moved_tag_or_changed_draft(self):
-        for mutation in ('tag', 'draft'):
-            gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            def changed():
-                if mutation == 'tag': gh.tag_sha = OTHER_SHA
-                else: gh.releases[0]['draft'] = False
-            asc.before_read = changed
-            with self.subTest(mutation=mutation), self.assertRaises(r.Failure):
-                r.start(gh, asc, state, **clock.arguments())
-            self.assertFalse(clock.sleeps)
-
-    def test_previously_bound_build_settles_sha_without_another_post(self):
-        gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        asc.build_reads = [build_payload(status=None, sha=OTHER_SHA, progress='RUNNING'), build_payload()]
-        resumed = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, resumed, **clock.arguments())
-        self.assertEqual(clock.sleeps, [10])
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_explicit_recovery_durably_binds_then_settles_provisional_sha(self):
-        gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.start_error = True
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state)
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.build_reads = [build_payload(status=None, sha=OTHER_SHA, progress='PENDING'), build_payload()]
-        r.start(gh, asc, state, recover_build_id=BUILD, **clock.arguments())
-        self.assertEqual(clock.sleeps, [10])
-        self.assertEqual((r.parse_reservation(gh.releases[0])['build_id'], state['start_status']), (BUILD, 'started'))
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_missing_sha_must_settle_before_start_can_succeed(self):
-        gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.build_reads = [build_payload(status=None, sha=None, progress='PENDING'), build_payload()]
-        r.start(gh, asc, state, **clock.arguments())
-        self.assertEqual(clock.sleeps, [10])
-
-    def test_empty_provisional_sha_must_become_exact_before_start_succeeds(self):
-        for progress in ('PENDING', 'RUNNING'):
-            with self.subTest(progress=progress):
-                gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-                state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-                asc.build_reads = [build_payload(status=None, sha='', progress=progress), build_payload()]
-                r.start(gh, asc, state, **clock.arguments())
-                self.assertEqual(clock.sleeps, [10])
-                self.assertEqual((state['source_sha'], gh.tag_sha), (SHA, SHA))
-                self.assertEqual(len([call for call in asc.calls if call[0] == 'POST']), 1)
-
-    def test_empty_provisional_sha_timeout_preserves_build_and_prevents_duplicate_post(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.build = build_payload(status=None, sha='', progress='RUNNING')
-        for _ in range(2):
-            clock = FakeClock()
-            with self.assertRaisesRegex(r.Failure, 'metadata did not settle'):
-                r.start(gh, asc, state, **clock.arguments())
-            self.assertEqual(clock.sleeps, [10, 10])
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            self.assertEqual((state['build_id'], state['start_status']), (BUILD, 'started'))
-        self.assertEqual(len([call for call in asc.calls if call[0] == 'POST']), 1)
-
-    def test_terminal_empty_missing_and_wrong_sha_fail_without_metadata_polling(self):
-        for sha in ('', None, OTHER_SHA):
-            for status, progress in (('SUCCEEDED', 'COMPLETE'), ('FAILED', 'COMPLETE'), ('FAILED', 'RUNNING')):
-                with self.subTest(sha=sha, status=status, progress=progress):
-                    gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-                    state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-                    asc.build = build_payload(status=status, sha=sha, progress=progress)
-                    with self.assertRaises(r.Failure):
-                        r.start(gh, asc, state, **clock.arguments())
-                    self.assertFalse(clock.sleeps)
-
-    def test_nonempty_malformed_provisional_sha_is_never_granted_settling_time(self):
-        for sha in (' ', 'not-a-sha', 'abc', 'A' * 40, 'f' * 41, 0, False, [], {}):
-            with self.subTest(sha=sha):
-                gh, asc, clock = FakeGitHub(), FakeASC(), FakeClock()
-                state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-                asc.build = build_payload(status=None, sha=sha, progress='RUNNING')
-                with self.assertRaisesRegex(r.Failure, 'metadata SHA is invalid'):
-                    r.start(gh, asc, state, **clock.arguments())
-                self.assertFalse(clock.sleeps)
-
-    def test_resumed_build_does_not_silently_replace_original_action_contract(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        added = copy.deepcopy(asc.workflow['data']['attributes']['actions'][0])
-        added['actionType'] = 'TEST'
-        asc.workflow['data']['attributes']['actions'].append(added)
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state)
-
-    def test_post_need_only_return_id_then_get_explicitly_includes_linkages(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        send = asc.send
-        def response(method, path, body=None):
-            payload = send(method, path, body)
-            if method == 'POST':
-                return {'data': {'id': BUILD}}
-            if path.startswith('/v1/ciBuildRuns/'):
-                self.assertTrue(path.endswith('?include=workflow,sourceBranchOrTag'))
-            return payload
-        asc.send = response
-        r.start(gh, asc, state)
-        r.wait(asc, state, timeout=1)
-        self.assertTrue(state['cloud_succeeded'])
-
-    def test_explicit_retry_starts_new_build_only_after_completed_failure(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state, retry_failed=True)
-        asc.build['attributes']['completionStatus'] = 'FAILED'
-        r.start(gh, asc, state, retry_failed=True)
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 2)
-
-    def test_explicit_failed_build_retry_removes_only_known_draft_assets(self):
-        for names in (['release-manifest.json'],
-                      ['release-manifest.json', 'SHA256SUMS', 'MuxHaven-0.1.21-macOS-arm64.dmg']):
-            with self.subTest(names=names):
-                gh, asc = FakeGitHub(), FakeASC()
-                state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-                r.start(gh, asc, state)
-                gh.assets = [{'id': i + 1, 'name': name} for i, name in enumerate(names)]
-                asc.build['attributes']['completionStatus'] = 'FAILED'
-                r.start(gh, asc, state, retry_failed=True)
-                self.assertEqual(gh.assets, [])
-                self.assertEqual(len([c for c in gh.calls if c[0] == 'DELETE']), len(names))
-                self.assertTrue(gh.releases[0]['draft'])
-                self.assertEqual(gh.tag_sha, SHA)
-
-    def test_failed_build_assets_are_preserved_without_explicit_retry(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        gh.assets = [{'id': 1, 'name': 'release-manifest.json'}]
-        asc.build['attributes']['completionStatus'] = 'FAILED'
-        r.start(gh, asc, state)
-        self.assertEqual(gh.assets, [{'id': 1, 'name': 'release-manifest.json'}])
-        self.assertFalse(any(c[0] == 'DELETE' for c in gh.calls))
-
-    def test_explicit_retry_requires_an_existing_build(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state, retry_failed=True)
-        self.assertFalse(any(c[0] in ('POST', 'DELETE') for c in asc.calls))
-
-    def test_retry_rejects_unknown_duplicate_or_invalid_assets_before_deleting_any(self):
-        for assets in ([{'id': 1, 'name': 'SHA256SUMS'}, {'id': 2, 'name': 'unexpected.txt'}],
-                       [{'id': 1, 'name': 'SHA256SUMS'}, {'id': 2, 'name': 'SHA256SUMS'}],
-                       [{'id': 0, 'name': 'SHA256SUMS'}]):
-            with self.subTest(assets=assets):
-                gh, asc = FakeGitHub(), FakeASC()
-                state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-                r.start(gh, asc, state)
-                gh.assets = assets
-                asc.build['attributes']['completionStatus'] = 'FAILED'
-                with self.assertRaises(r.Failure):
-                    r.start(gh, asc, state, retry_failed=True)
-                self.assertFalse(any(c[0] == 'DELETE' for c in gh.calls))
-                self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_retry_cleanup_interruption_can_resume_before_a_new_post(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        gh.assets = [{'id': 1, 'name': 'release-manifest.json'}, {'id': 2, 'name': 'SHA256SUMS'}]
-        asc.build['attributes']['completionStatus'] = 'FAILED'
-        send = gh.send
-        interrupted = [False]
-        def interrupt_after_one_delete(method, path, body=None):
-            if method == 'DELETE' and path.endswith('/2') and not interrupted[0]:
-                interrupted[0] = True
-                raise r.Failure('Connection interrupted before DELETE')
-            return send(method, path, body)
-        gh.send = interrupt_after_one_delete
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state, retry_failed=True)
-        self.assertEqual(gh.assets, [{'id': 2, 'name': 'SHA256SUMS'}])
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-        resumed = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        self.assertEqual((resumed['build_id'], resumed['start_status']), (BUILD, 'started'))
-        r.start(gh, asc, resumed, retry_failed=True)
-        self.assertEqual(gh.assets, [])
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 2)
-
-    def test_retry_rechecks_draft_and_exact_failed_source_before_cleanup(self):
-        for mutation in ('published', 'sha', 'pending'):
-            gh, asc = FakeGitHub(), FakeASC()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            r.start(gh, asc, state)
-            gh.assets = [{'id': 1, 'name': 'SHA256SUMS'}]
-            asc.build['attributes']['completionStatus'] = 'FAILED'
-            if mutation == 'sha':
-                asc.build['attributes']['sourceCommit'] = None
-            if mutation == 'pending':
-                asc.build['attributes']['executionProgress'] = 'RUNNING'
-            if mutation == 'published':
-                pages = gh.pages
-                def publish_during_listing(path):
-                    items = list(pages(path))
-                    gh.releases[0]['draft'] = False
-                    return iter(items)
-                gh.pages = publish_during_listing
-            with self.subTest(mutation=mutation), self.assertRaises(r.Failure):
-                r.start(gh, asc, state, retry_failed=True)
-            self.assertFalse(any(c[0] == 'DELETE' for c in gh.calls))
-
-    def test_ambiguous_start_can_recover_same_source_cloud_build(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        asc.start_error = True
-        with self.assertRaises(r.Failure):
-            r.start(gh, asc, state)
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state, recover_build_id=BUILD)
-        self.assertEqual((state['build_id'], state['start_status']), (BUILD, 'started'))
-        self.assertEqual(len([c for c in asc.calls if c[0] == 'POST']), 1)
-
-    def test_recovery_requires_matching_sha_workflow_and_source_reference(self):
-        for mutation in ('sha', 'workflow', 'reference'):
-            gh, asc = FakeGitHub(), FakeASC()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            state['start_status'] = 'starting'
-            if mutation == 'sha':
-                asc.build['attributes']['sourceCommit']['commitSha'] = OTHER_SHA
-            else:
-                key = {'workflow': 'workflow', 'reference': 'sourceBranchOrTag'}[mutation]
-                asc.build['relationships'][key]['data']['id'] = 'wrong'
-            with self.assertRaises(r.Failure):
-                r.start(gh, asc, state, recover_build_id=BUILD)
-            self.assertFalse(any(c[0] == 'POST' for c in asc.calls))
-
-    def test_workflow_preflight_rejects_automatic_triggers_or_nonrequired_archive(self):
-        for mutation in ('automatic', 'archive', 'xcode', 'scheme', 'disabled'):
-            payload = workflow_payload()
-            attrs = payload['data']['attributes']
-            if mutation == 'automatic': attrs['tagStartCondition'] = {}
-            if mutation == 'archive': attrs['actions'][0]['isRequiredToPass'] = False
-            if mutation == 'xcode': payload['included'][0]['attributes']['version'] = 'latest'
-            if mutation == 'scheme': attrs['actions'][0]['scheme'] = 'Unrelated'
-            if mutation == 'disabled': attrs['isEnabled'] = False
-            with self.subTest(mutation=mutation), self.assertRaises(r.Failure):
-                r.validate_workflow(payload, WORKFLOW)
-
-    def test_wait_requires_all_required_actions_to_succeed_and_correct_sha(self):
-        for mutation in ('sha', 'workflow', 'failed', 'skipped', 'missing', 'not_required'):
-            gh, asc = FakeGitHub(), FakeASC()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            r.start(gh, asc, state)
-            if mutation == 'sha': asc.build['attributes']['sourceCommit']['commitSha'] = OTHER_SHA
-            if mutation == 'workflow': asc.build['relationships']['workflow']['data']['id'] = 'wrong'
-            if mutation == 'failed': asc.build['attributes']['completionStatus'] = 'FAILED'
-            if mutation == 'skipped': asc.actions[0]['attributes']['completionStatus'] = 'SKIPPED'
-            if mutation == 'missing': asc.actions = []
-            if mutation == 'not_required': asc.actions[0]['attributes']['isRequiredToPass'] = False
-            with self.subTest(mutation=mutation), self.assertRaises(r.Failure):
-                r.wait(asc, state, timeout=1)
-
-    def test_wait_succeeds_only_for_complete_archive(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        r.wait(asc, state, timeout=1)
-        self.assertTrue(state['cloud_succeeded'])
-
-    def test_wait_has_bounded_polling(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        asc.build['attributes']['executionProgress'] = 'RUNNING'
-        ticks = iter([0, 0, 0, 2])
-        with self.assertRaises(r.Failure):
-            r.wait(asc, state, timeout=1, poll=0, clock=lambda: next(ticks), sleep=lambda _: None)
-
-    def test_manifest_binds_cloud_source_team_platform_notary_and_bytes(self):
-        state, manifest, sums, _ = self.artifacts()
-        r.validate_manifest(manifest, sums, state)
-        for field, value in (('version', '0.2.0'), ('commit', OTHER_SHA), ('build_id', NOTARY),
-                             ('workflow_id', NOTARY), ('team_id', 'WRONG'), ('min_macos', '14.0'),
-                             ('architecture', 'x86_64'), ('notary_app_id', ''), ('schema', True)):
+    def test_manifest_binds_hosted_source_run_ref_versions_and_bytes(self):
+        state = {'repository': 'bigtomcat6/muxhaven', 'version': VERSION, 'tag': TAG,
+                 'source_sha': SHA, 'build_number': BUILD}
+        payload = b'signed DMG fixture'
+        manifest = make_manifest(payload)
+        sums = manifest['dmg']['sha256'] + '  ' + manifest['dmg']['name'] + '\n'
+        r.validate_manifest(manifest, sums, state, run_id=RUN, current_attempt=1)
+        for field, value in (('version', '0.2.0'), ('commit', OTHER_SHA),
+                             ('build', '59'), ('run_id', RUN + 1), ('run_attempt', 2),
+                             ('ref', 'refs/heads/feature'), ('team_id', 'WRONG'),
+                             ('repository', 'fork/muxhaven'), ('min_macos', '14.0'),
+                             ('architecture', 'x86_64'), ('notary_app_id', ''),
+                             ('schema', True)):
             changed = copy.deepcopy(manifest)
             changed[field] = value
             with self.subTest(field=field), self.assertRaises(r.Failure):
-                r.validate_manifest(changed, sums, state)
+                r.validate_manifest(changed, sums, state, run_id=RUN, current_attempt=1)
 
     def test_manifest_rejects_bad_checksum_wrong_name_and_unbounded_size(self):
-        state, manifest, sums, _ = self.artifacts()
+        state = {'repository': 'bigtomcat6/muxhaven', 'version': VERSION, 'tag': TAG,
+                 'source_sha': SHA, 'build_number': BUILD}
+        manifest = make_manifest(b'payload')
+        sums = manifest['dmg']['sha256'] + '  ' + manifest['dmg']['name'] + '\n'
         for field, value in (('sha256', 'z' * 64), ('name', '../evil.dmg'), ('size', 0),
                              ('size', True), ('size', 3 * 1024 ** 3)):
             changed = copy.deepcopy(manifest)
             changed['dmg'][field] = value
             with self.subTest(field=field, value=value), self.assertRaises(r.Failure):
-                r.validate_manifest(changed, sums, state)
+                r.validate_manifest(changed, sums, state, run_id=RUN, current_attempt=1)
         with self.assertRaises(r.Failure):
-            r.validate_manifest(manifest, sums + 'extra\n', state)
+            r.validate_manifest(manifest, sums + 'extra\n', state, run_id=RUN, current_attempt=1)
 
-    def artifacts(self):
-        gh = FakeGitHub()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        state.update(build_id=BUILD, cloud_succeeded=True)
-        payload = b'signed DMG fixture'
-        digest = hashlib.sha256(payload).hexdigest()
-        name = f"MuxHaven-{state['version']}-macOS-arm64.dmg"
-        manifest = dict(schema=1, version=state['version'], tag=state['tag'], commit=SHA, build_id=BUILD,
-                        workflow_id=WORKFLOW, team_id='XD63JV858G', min_macos='26.0', architecture='arm64',
-                        notary_app_id=NOTARY, notary_dmg_id=NOTARY,
-                        dmg={'name': name, 'size': len(payload), 'sha256': digest})
-        return state, manifest, digest + '  ' + name + '\n', payload
-
-    def test_publish_rechecks_cloud_and_asset_bytes_before_mutation(self):
-        state, manifest, sums, payload = self.artifacts()
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        gh.assets = [{'id': 1, 'name': manifest['dmg']['name'], 'size': len(payload)},
-                     {'id': 2, 'name': 'release-manifest.json', 'size': 400},
-                     {'id': 3, 'name': 'SHA256SUMS', 'size': len(sums)}]
-        blobs = {1: payload, 2: json.dumps(manifest).encode(), 3: sums.encode()}
-        r.publish(gh, asc, state, download=lambda asset, limit: blobs[asset['id']],
-                  digest_download=lambda asset, size: (len(payload), hashlib.sha256(payload).hexdigest()))
+    def test_publish_downloads_by_id_uploads_exact_assets_and_verifies_bytes(self):
+        gh, state = self.reserve()
+        add_build_artifact(gh)
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
         self.assertFalse(gh.releases[0]['draft'])
         published = next(call[2] for call in reversed(gh.calls) if call[0] == 'PATCH')
-        self.assertEqual(published.get('tag_name'), state['tag'])
+        self.assertEqual(published.get('tag_name'), TAG)
         self.assertEqual(published.get('target_commitish'), SHA)
+        self.assertEqual({asset['name'] for asset in gh.assets},
+                         {f'MuxHaven-{VERSION}-macOS-arm64.dmg', 'SHA256SUMS', 'release-manifest.json'})
+        self.assertEqual(gh.asserted_upload[0], 'bigtomcat6/muxhaven')
 
-    def test_publish_refuses_altered_dmg_or_extra_assets(self):
-        state, manifest, sums, payload = self.artifacts()
-        for mutation in ('altered', 'extra'):
-            gh, asc = FakeGitHub(), FakeASC()
-            state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-            r.start(gh, asc, state)
-            gh.assets = [{'id': 1, 'name': manifest['dmg']['name'], 'size': len(payload)},
-                         {'id': 2, 'name': 'release-manifest.json', 'size': 400},
-                         {'id': 3, 'name': 'SHA256SUMS', 'size': len(sums)}]
-            if mutation == 'extra': gh.assets.append({'id': 4, 'name': 'surprise.zip'})
-            blobs = {2: json.dumps(manifest).encode(), 3: sums.encode()}
-            with self.assertRaises(r.Failure):
-                r.publish(gh, asc, state, download=lambda asset, limit: blobs[asset['id']],
-                          digest_download=lambda asset, size: (len(payload), '0' * 64))
-            self.assertTrue(gh.releases[0]['draft'])
+    def test_publish_accepts_matching_partial_uploads_without_overwrite(self):
+        gh, state = self.reserve()
+        manifest = make_manifest(b'signed DMG fixture\n')
+        add_build_artifact(gh, manifest=manifest)
+        sums = manifest['dmg']['sha256'] + '  ' + manifest['dmg']['name'] + '\n'
+        gh.assets = [{'id': 44, 'name': 'SHA256SUMS', 'size': len(sums),
+                      'digest': 'sha256:' + hashlib.sha256(sums.encode()).hexdigest(),
+                      'state': 'uploaded'}]
+        gh.artifact_blobs[44] = sums.encode()
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
+        self.assertEqual(len(gh.assets), 3)
 
-    def test_publish_does_not_trust_a_locally_weakened_action_contract(self):
-        gh, asc = FakeGitHub(), FakeASC()
-        state = r._reserve(gh, 'owner/repo', SHA, WORKFLOW)
-        r.start(gh, asc, state)
-        state['expected_actions'] = ['ARCHIVE', 'TEST']
-        r.persist_reservation(gh, state)
-        state['expected_actions'] = ['ARCHIVE']
-        gh.assets = []
-        with self.assertRaisesRegex(r.Failure, 'contract'):
-            r.publish(gh, asc, state)
+    def test_publish_refuses_altered_dmg_extra_assets_and_missing_evidence(self):
+        for mutation in ('altered_dmg', 'extra', 'missing', 'duplicate', 'expired', 'wrong_attempt'):
+            with self.subTest(mutation=mutation):
+                gh, state = self.reserve()
+                artifact, _ = add_build_artifact(gh)
+                if mutation == 'altered_dmg':
+                    gh.artifacts.clear()
+                    manifest = make_manifest(b'different signed DMG fixture\n')
+                    add_build_artifact(gh, manifest=manifest, payload=b'signed DMG fixture\n')
+                if mutation == 'extra':
+                    gh.assets = [{'id': 4, 'name': 'surprise.zip', 'size': 1,
+                                  'digest': 'sha256:' + '0' * 64, 'state': 'uploaded'}]
+                if mutation == 'missing':
+                    gh.artifacts.clear()
+                if mutation == 'duplicate':
+                    gh.artifacts.append(copy.deepcopy(artifact))
+                if mutation == 'expired':
+                    artifact['expired'] = True
+                if mutation == 'wrong_attempt':
+                    artifact['workflow_run']['head_sha'] = OTHER_SHA
+                with self.assertRaises(r.Failure):
+                    r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
+                self.assertTrue(gh.releases[0]['draft'])
+
+    def test_publish_fails_before_upload_when_a_higher_patch_is_published(self):
+        gh, state = self.reserve()
+        add_build_artifact(gh)
+        gh.releases.append({'id': 20, 'draft': False, 'prerelease': False,
+                            'tag_name': 'v0.1.22', 'target_commitish': SHA})
+        with self.assertRaisesRegex(r.Failure, 'higher'):
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1)
         self.assertTrue(gh.releases[0]['draft'])
+        self.assertFalse(gh.assets)
+
+    def test_publisher_only_rerun_uses_the_original_producing_attempt(self):
+        for rerun_jobs in ([], [{'name': r.RELEASE_BUILD_JOB_NAME, 'status': 'completed',
+                                 'conclusion': 'skipped', 'head_sha': SHA,
+                                 'run_id': RUN, 'run_attempt': 2}],
+                           [{'name': r.RELEASE_BUILD_JOB_NAME, 'status': 'completed',
+                             'conclusion': 'success', 'head_sha': SHA,
+                             'run_id': RUN, 'run_attempt': 1}]):
+            with self.subTest(rerun_jobs=rerun_jobs):
+                gh, state = self.reserve()
+                add_build_artifact(gh, attempt=1)
+                gh.jobs[2] = rerun_jobs
+                r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+                self.assertFalse(gh.releases[0]['draft'])
+
+    def test_build_retry_uses_the_latest_successful_attempt_and_same_build_number(self):
+        gh, state = self.reserve()
+        add_build_artifact(gh, attempt=1)
+        add_build_artifact(gh, attempt=2)
+        r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+        self.assertFalse(gh.releases[0]['draft'])
+
+    def test_later_failed_build_attempt_blocks_publishing_the_older_artifact(self):
+        gh, state = self.reserve()
+        add_build_artifact(gh, attempt=1)
+        gh.jobs[2] = [{'name': r.RELEASE_BUILD_JOB_NAME, 'status': 'completed',
+                       'conclusion': 'failure', 'head_sha': SHA,
+                       'run_id': RUN, 'run_attempt': 2}]
+        with self.assertRaises(r.Failure):
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+        self.assertTrue(gh.releases[0]['draft'])
+        self.assertFalse(gh.assets)
+
+    def test_publish_rejects_manifest_attempt_from_another_build(self):
+        gh, state = self.reserve()
+        artifact, _ = add_build_artifact(gh, attempt=1)
+        artifact2, _ = add_build_artifact(gh, attempt=2)
+        manifest = make_manifest(b'signed DMG fixture\n', attempt=1)
+        payload_zip = artifact_zip(manifest, b'signed DMG fixture\n')
+        artifact2.update(size_in_bytes=len(payload_zip),
+                         digest='sha256:' + hashlib.sha256(payload_zip).hexdigest())
+        gh.artifact_blobs[artifact2['id']] = payload_zip
+        with self.assertRaises(r.Failure):
+            r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 2)
+        self.assertTrue(gh.releases[0]['draft'])
+
+    def test_retry_cleanup_deletes_only_known_assets_on_a_verified_draft(self):
+        for names in (['release-manifest.json'],
+                      ['release-manifest.json', 'SHA256SUMS', f'MuxHaven-{VERSION}-macOS-arm64.dmg']):
+            with self.subTest(names=names):
+                gh, state = self.reserve()
+                add_build_artifact(gh)
+                gh.assets = [{'id': i + 1, 'name': name, 'size': 1,
+                              'digest': 'sha256:' + '0' * 64, 'state': 'uploaded'}
+                             for i, name in enumerate(names)]
+                for asset in gh.assets:
+                    gh.artifact_blobs[asset['id']] = b'x'
+                r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, retry_failed=True)
+                self.assertEqual(len(gh.assets), 3)
+
+    def test_retry_cleanup_refuses_unknown_or_duplicate_assets_before_deleting(self):
+        for assets in ([{'id': 1, 'name': 'SHA256SUMS'}, {'id': 2, 'name': 'unexpected.txt'}],
+                       [{'id': 1, 'name': 'SHA256SUMS'}, {'id': 2, 'name': 'SHA256SUMS'}],
+                       [{'id': 0, 'name': 'SHA256SUMS'}]):
+            with self.subTest(assets=assets):
+                gh, state = self.reserve()
+                add_build_artifact(gh)
+                gh.assets = assets
+                with self.assertRaises(r.Failure):
+                    r.publish(gh, state, 'bigtomcat6/muxhaven', RUN, 1, retry_failed=True)
+                self.assertFalse(any(call[0] == 'DELETE' for call in gh.calls))
+                self.assertTrue(gh.releases[0]['draft'])
+
+    def test_reservation_body_never_contains_a_secret(self):
+        gh, state = self.reserve()
+        body = gh.releases[0]['body']
+        for token in ('PRIVATE KEY', 'BEGIN', 'PASSWORD', 'GITHUB_TOKEN'):
+            self.assertNotIn(token, body)
 
 
 class HTTPTests(unittest.TestCase):
@@ -813,13 +678,6 @@ class HTTPTests(unittest.TestCase):
             ([{'id': 1}], '<https://api.github.com/repos/o/r/releases?page=2>; rel="next"'),
             ([{'id': 2}], '')]):
             self.assertEqual(list(api.pages('/repos/o/r/releases?per_page=100')), [{'id': 1}, {'id': 2}])
-
-    def test_apple_json_pagination_consumes_all_pages(self):
-        api = r.JsonAPI('https://api.appstoreconnect.apple.com', lambda: 'credential', 'App Store Connect')
-        with mock.patch.object(api, 'page', side_effect=[
-            ({'data': [{'id': 1}], 'links': {'next': 'https://api.appstoreconnect.apple.com/v1/items?cursor=2'}}, ''),
-            ({'data': [{'id': 2}], 'links': {'next': None}}, '')]):
-            self.assertEqual(list(api.pages('/v1/items')), [{'id': 1}, {'id': 2}])
 
     def test_pagination_rejects_foreign_url_and_cycles(self):
         for link in ('<https://evil.invalid/page>; rel="next"',
@@ -837,9 +695,10 @@ class HTTPTests(unittest.TestCase):
         self.assertNotIn('server detail', str(raised.exception))
 
     def test_post_network_failure_is_not_retried(self):
-        api = r.JsonAPI('https://api.appstoreconnect.apple.com', lambda: 'credential', 'App Store Connect')
+        api = r.JsonAPI('https://api.github.com', lambda: 'credential', 'GitHub')
         with mock.patch.object(api, '_exchange', side_effect=r.Failure('Network unavailable')) as exchange:
-            with self.assertRaises(r.Failure): api.send('POST', '/v1/ciBuildRuns', {})
+            with self.assertRaises(r.Failure):
+                api.send('POST', '/repos/o/r/releases', {})
         self.assertEqual(exchange.call_count, 1)
 
     def test_successful_delete_accepts_empty_http_204_without_retry(self):
@@ -860,15 +719,31 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(api.download_asset('owner/repo', {'id': 1}, 10), b'DMG')
         self.assertIn('Authorization', calls[0][1])
         self.assertNotIn('Authorization', calls[1][1])
-        with mock.patch.object(api, '_exchange', return_value=(302, {'Location': 'https://evil.invalid/file'}, b'')):
-            with self.assertRaises(r.Failure): api.download_asset('owner/repo', {'id': 1}, 10)
+        with mock.patch.object(api, '_exchange',
+                               return_value=(302, {'Location': 'https://evil.invalid/file'}, b'')):
+            with self.assertRaises(r.Failure):
+                api.download_asset('owner/repo', {'id': 1}, 10)
 
-    def test_state_write_is_atomic_and_restricts_permissions(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'state.json'
-            r.save_state(path, {'tag': 'v0.1.0'})
-            self.assertEqual(json.loads(path.read_text()), {'tag': 'v0.1.0'})
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+    def test_artifact_download_rejects_non_github_hosts_and_requires_auth_only_first(self):
+        api = r.JsonAPI('https://api.github.com', lambda: 'TOP_SECRET', 'GitHub')
+        calls = []
+        def exchange(url, method, headers, body, limit, sink=None):
+            calls.append((url, headers))
+            if len(calls) == 1:
+                return 302, {'Location': 'https://pipelines.actions.githubusercontent.com/file'}, b''
+            if sink is not None:
+                sink(b'ZIP')
+            return 200, {}, b'ZIP'
+        chunks = []
+        with mock.patch.object(api, '_exchange', side_effect=exchange):
+            api.download_artifact('owner/repo', {'id': 9}, chunks.append)
+        self.assertEqual(b''.join(chunks), b'ZIP')
+        self.assertIn('Authorization', calls[0][1])
+        self.assertNotIn('Authorization', calls[1][1])
+        with mock.patch.object(api, '_exchange',
+                               return_value=(302, {'Location': 'https://evil.invalid/file'}, b'')):
+            with self.assertRaises(r.Failure):
+                api.download_artifact('owner/repo', {'id': 9}, lambda chunk: None)
 
 
 if __name__ == '__main__':

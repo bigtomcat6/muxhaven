@@ -22,9 +22,8 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
-CLOUD_UPLOAD = ROOT / "scripts/release/cloud-upload.py"
+ARTIFACT_HELPER = ROOT / "scripts/release/artifact.py"
 RELEASE_PACKAGE = ROOT / "scripts/release/package-dmg.sh"
-CI_PACKAGE = ROOT / "ci_scripts/package-dmg.sh"
 ASSEMBLER = ROOT / "scripts/app/assemble-host-runtime.sh"
 RELEASE_PROJECT = ROOT / "release/project.yml"
 DESKTOP_INFO = ROOT / "scripts/app/Info.plist"
@@ -49,24 +48,20 @@ def deployment_key():
 DEPLOYMENT_KEY = deployment_key()
 
 
-def load_cloud_upload():
-    spec = importlib.util.spec_from_file_location("release_cloud_upload", CLOUD_UPLOAD)
+def load_artifact_helper():
+    spec = importlib.util.spec_from_file_location("release_artifact", ARTIFACT_HELPER)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def cloud_env(commit):
+def build_env(commit):
     return {
-        "CI_XCODE_CLOUD": "TRUE", "CI": "TRUE",
-        "CI_TEAM_ID": "1295ac53-300c-466c-9a88-829422a421c6",
-        "CI_PRODUCT_PLATFORM": "macOS", "CI_XCODE_SCHEME": "MuxHavenRelease",
-        "CI_START_CONDITION": "manual", "CI_TAG": "v0.1.0",
-        "CI_GIT_REF": "refs/tags/v0.1.0", "CI_COMMIT": commit,
-        "CI_BUILD_ID": "11111111-1111-4111-8111-111111111111",
-        "CI_WORKFLOW_ID": "22222222-2222-4222-8222-222222222222",
-        "CI_BUILD_NUMBER": "1", "CI_XCODEBUILD_ACTION": "archive",
-        "CI_XCODEBUILD_EXIT_CODE": "0",
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "bigtomcat6/muxhaven",
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_RUN_ID": "12345", "GITHUB_RUN_ATTEMPT": "1",
+        "MUXHAVEN_SOURCE_SHA": commit, "MUXHAVEN_RELEASE_TAG": "v0.1.21",
+        "MUXHAVEN_RELEASE_VERSION": "0.1.21", "MUXHAVEN_BUILD_NUMBER": "60",
     }
 
 
@@ -125,17 +120,17 @@ class ArchiveSupportAppTests(unittest.TestCase):
         resources.mkdir(parents=True)
         (resources / "AppIcon.icns").write_bytes(b"icns fixture")
         (resources / "MuxHaven_MuxHavenMac.bundle").mkdir()
-        (resources / "release-source.json").write_text(json.dumps({
-            "schema": 1, "commit": "a" * 40, "tag": "v0.1.0",
-            "build_id": cloud_env("a" * 40)["CI_BUILD_ID"],
-            "workflow_id": cloud_env("a" * 40)["CI_WORKFLOW_ID"],
-        }))
+        receipt = {"schema": 2, "repository": "bigtomcat6/muxhaven",
+                   "commit": "a" * 40, "tag": "v0.1.21", "version": "0.1.21",
+                   "build": "60", "run_id": 12345, "run_attempt": 1,
+                   "ref": "refs/heads/main"}
+        (resources / "release-source.json").write_text(json.dumps(receipt))
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": PRODUCTION_NAMESPACE,
             "CFBundleExecutable": "MuxHavenMac",
             "LSMinimumSystemVersion": "26.0",
-            "CFBundleShortVersionString": "0.1.0",
-            "CFBundleVersion": "1",
+            "CFBundleShortVersionString": "0.1.21",
+            "CFBundleVersion": "60",
         }))
         agent = app / "Contents/Library/LaunchAgents/MuxHavenHost.plist"
         agent.parent.mkdir(parents=True)
@@ -187,11 +182,11 @@ class ArchiveSupportAppTests(unittest.TestCase):
             raise AssertionError("Unexpected Apple inspection request: " + repr(arguments))
 
         with mock.patch.object(module, "run_tool", side_effect=apple_tool):
-            module.inspect_app(app, cloud_env("a" * 40), "a" * 40,
+            module.inspect_app(app, build_env("a" * 40), "a" * 40,
                                distribution=True)
 
     def test_archive_contains_independent_host_app(self):
-        module = load_cloud_upload()
+        module = load_artifact_helper()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             # A desktop-only archive must not be accepted: the desktop's four
@@ -220,7 +215,7 @@ class ArchiveSupportAppTests(unittest.TestCase):
                 (runtime / "Contents/Resources/host-build.json").read_text())["key"], KEY)
 
     def test_archive_requires_observation_helper(self):
-        module = load_cloud_upload()
+        module = load_artifact_helper()
         with tempfile.TemporaryDirectory() as temporary:
             app = self.make_archive_app(Path(temporary), include_runtime=True)
             (app / "Contents/Helpers/muxhaven-observe").unlink()
@@ -388,9 +383,10 @@ exit 0
 """)
         for name in ("plutil", "spctl"):
             self.write_executable(fakebin / name, "#!/bin/bash\nexit 0\n")
-        # The uploader boundary is doubled only for Cloud-environment, secrets,
-        # Apple-inspection, notary-result, manifest and upload subcommands. The
-        # packaging script's own control flow, paths and codesign order are real.
+        # The helper boundary is doubled only for environment, secrets,
+        # Apple-inspection, notary-result, manifest and asset validation
+        # subcommands. The packaging script's own control flow, paths and
+        # codesign order are real.
         self.write_executable(fakebin / "python3", """#!/bin/bash
 if [ "${1:-}" = "-" ]; then
     case "${2:-}" in
@@ -400,21 +396,21 @@ if [ "${1:-}" = "-" ]; then
     exit 0
 fi
 case "${2:-}" in
-    validate-env) printf '0.1.0\\n';;
+    validate-env) printf '0.1.21\\n';;
     validate-toolchain) ;;
     prepare-secrets)
         mkdir -p "$3"
         printf 'p12 fixture\\n' > "$3/signing.p12"
-        printf -- '-----BEGIN PRIVATE KEY-----\\n' > "$3/AuthKey.p8"
+        printf 'key fixture\\n' > "$3/AuthKey.p8"
         chmod 600 "$3/signing.p12" "$3/AuthKey.p8"
         ;;
     inspect-app) ;;
     notary-result) printf '33333333-3333-4333-8333-333333333333\\n';;
     write-manifest)
         printf '{"fixture":true}\\n' > "$3/release-manifest.json"
-        printf '%s  %s\\n' 0 "MuxHaven-0.1.0-macOS-arm64.dmg" > "$3/SHA256SUMS"
+        printf '%s  %s\\n' 0 "MuxHaven-0.1.21-macOS-arm64.dmg" > "$3/SHA256SUMS"
         ;;
-    upload) ;;
+    validate-assets) ;;
 esac
 exit 0
 """)
@@ -423,16 +419,16 @@ exit 0
             "BASH_ENV": str(bash_env),
             "HOME": os.environ["HOME"],
             "TMPDIR": str(temporary),
+            "RUNNER_TEMP": str(temporary),
             "FAKE_CODESIGN_LOG": str(log),
             "FAKE_HDIUTIL_SOURCE": str(source_state),
             "FAKE_TEAM": team_literal,
             "FAKE_AUTHORITY": authority_literal,
-            "CI_ARCHIVE_PATH": str(temporary / "archive"),
             **{name: "fixture-secret" for name in (
                 "DEVELOPER_ID_P12_BASE64",
                 "DEVELOPER_ID_P12_PASSWORD", "ASC_KEY_ID", "ASC_ISSUER_ID",
-                "ASC_PRIVATE_KEY_BASE64", "RELEASE_GITHUB_TOKEN")},
-            **cloud_env("a" * 40),
+                "ASC_PRIVATE_KEY")},
+            **build_env("a" * 40),
         }
         archive_products = temporary / "archive/Products/Applications"
         archive_products.mkdir(parents=True)
@@ -460,8 +456,8 @@ exit 0
             "CFBundleIdentifier": PRODUCTION_NAMESPACE,
             "CFBundleExecutable": "MuxHavenMac",
             "LSMinimumSystemVersion": "26.0",
-            "CFBundleShortVersionString": "0.1.0",
-            "CFBundleVersion": "1",
+            "CFBundleShortVersionString": "0.1.21",
+            "CFBundleVersion": "60",
         }))
         return app
 
@@ -472,7 +468,8 @@ exit 0
             archive_app = self.make_distribution_archive(temporary)
             env, log = self.fake_environment(temporary, archive_app)
             result = subprocess.run(
-                ["/bin/bash", str(RELEASE_PACKAGE)],
+                ["/bin/bash", str(RELEASE_PACKAGE), str(Path(temporary) / "archive"),
+                 str(Path(temporary) / "release-assets")],
                 capture_output=True, text=True, timeout=120, env=env)
             self.assertEqual(result.returncode, 0,
                              result.stdout[-4000:] + result.stderr[-4000:])
@@ -987,10 +984,43 @@ class LocalIdentityTests(unittest.TestCase):
                          "local assembly must request exactly the development namespace")
 
 
+class HostedBuildPrepTests(unittest.TestCase):
+    def test_reviewed_toolchain_plugin_and_rust_are_prepared_in_the_build_job(self):
+        script = (ROOT / "scripts/release/prepare-build.sh").read_text()
+        for token in ("artifact.py\" validate-toolchain",
+                      "artifact.py\" trust-pinned-plugin",
+                      "static.rust-lang.org/rustup/archive/1.29.3/",
+                      "63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f",
+                      "shasum -a 256",
+                      "build-observe-helper.sh",
+                      '--output "$rust_root/muxhaven-observe"',
+                      '"$rustup_bin" run 1.100.1 cargo test --locked --workspace',
+                      "MACOSX_DEPLOYMENT_TARGET=26.0"):
+            self.assertIn(token, script)
+        self.assertFalse((ROOT / "ci_scripts").exists(),
+                         "Cloud ci_scripts must not remain in the hosted release tree")
+
+
 class PackagingInventoryTests(unittest.TestCase):
-    def test_release_and_ci_package_scripts_are_byte_identical(self):
-        self.assertEqual(RELEASE_PACKAGE.read_bytes(), CI_PACKAGE.read_bytes(),
-                         "both package-dmg copies must remain equivalent")
+    def test_package_script_consumes_the_hosted_archive_and_known_output(self):
+        text = RELEASE_PACKAGE.read_text()
+        self.assertIn('archive_root=${1:-}', text)
+        self.assertIn('output_dir=${2:-}', text)
+        self.assertIn('Products/Applications/MuxHaven.app', text)
+        self.assertIn('MUXHAVEN_BUILD_NUMBER', text)
+        self.assertIn('prepare-secrets', text)
+        self.assertIn('write-manifest', text)
+        self.assertIn('validate-assets', text)
+        for token in ('CI_ARCHIVE_PATH', 'CI_XCODE_CLOUD', 'RELEASE_GITHUB_TOKEN',
+                      'ASC_PRIVATE_KEY_BASE64', 'cloud-upload.py'):
+            self.assertNotIn(token, text)
+
+    def test_package_script_refuses_missing_paths_before_native_work(self):
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ["HOME"]}
+        result = subprocess.run(["/bin/bash", str(RELEASE_PACKAGE)], env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("archive", result.stderr.lower())
 
     def test_release_source_list_includes_all_new_app_swift(self):
         project = (ROOT / "release/MuxHaven.xcodeproj/project.pbxproj").read_text()
