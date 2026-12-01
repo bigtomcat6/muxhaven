@@ -169,6 +169,9 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
     public let openCodeNativeTabsRevision: Int?
     public let openCodeLaunchRevision: Int?
     public let openCodeSharedServiceRevision: Int?
+    /// Optional so older Hosts decode unchanged. Absent means device access is unsupported.
+    public let deviceAccessRevision: Int?
+    public var supportsDeviceAccess: Bool { (deviceAccessRevision ?? 0) >= 1 }
     public var supportsReliableStatus: Bool {
         (buildIdentity?.statusRevision ?? 0) >= RuntimeBuildIdentity.currentStatusRevision
     }
@@ -183,7 +186,8 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
                 claudePermissionRevision: Int? = nil,
                 agentMessagingRevision: Int? = nil,
                 openCodeAutomationsRevision: Int? = nil,
-                pinnedAutomationDraftRevision: Int? = nil) {
+                pinnedAutomationDraftRevision: Int? = nil,
+                deviceAccessRevision: Int? = nil) {
         self.openCodeTabAttentionRevision = openCodeTabAttentionRevision; self.openCodeNativeTabsRevision = openCodeNativeTabsRevision
         self.worktreeRevision = worktreeRevision; self.repositoryRevision = repositoryRevision
         self.openCodeConversationRevision = openCodeConversationRevision
@@ -199,5 +203,6 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
         self.agentMessagingRevision = agentMessagingRevision
         self.openCodeAutomationsRevision = openCodeAutomationsRevision
         self.pinnedAutomationDraftRevision = pinnedAutomationDraftRevision
+        self.deviceAccessRevision = deviceAccessRevision
     }
 }
