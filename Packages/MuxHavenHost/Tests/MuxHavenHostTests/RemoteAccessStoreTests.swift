@@ -35,7 +35,8 @@ struct RemoteAccessStoreTests {
     @Test func crashBeforeCommitDoesNotCreateTrust() throws {
         let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let peer = try DeviceID(spkiSHA256: Data(repeating: 8, count: 32))
-        var store: RemoteAccessStore? = try RemoteAccessStore(directory: root)
+        let host = UUID()
+        var store: RemoteAccessStore? = try RemoteAccessStore(directory: root, expectedHostID: host)
         var database: OpaquePointer?
         #expect(sqlite3_open(root.appendingPathComponent("remote-access.sqlite").path, &database) == SQLITE_OK)
         defer { sqlite3_close(database) }
@@ -47,7 +48,7 @@ struct RemoteAccessStoreTests {
         store = nil
         let recovered = try RemoteAccessStore(directory: root)
         #expect(recovered.requiresRecovery)
-        try recovered.recoverAfterUncleanShutdown(hostID: UUID())
+        try recovered.recoverAfterUncleanShutdown(hostID: host)
         try recovered.commitPairing(attemptID: attempt, peer: peer, label: "Peer")
         #expect(try recovered.isTrustedInbound(peer))
         #expect(throws: RemoteAccessStoreError.consumedAttempt) { try recovered.commitPairing(attemptID: attempt, peer: peer, label: "Peer") }
@@ -112,20 +113,15 @@ struct RemoteAccessStoreTests {
         }
     }
 
-    @Test func concurrentRevocationKeepsBarrierUntilEveryWriterCompletes() async throws {
+    @Test func revocationDeniesBeforeCommitAndHoldsTenureThroughPersistence() async throws {
         let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let peer = try DeviceID(spkiSHA256: Data(repeating: 21, count: 32))
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
-        let calls = Mutex(0)
         let store = try RemoteAccessStore(directory: root, onChange: { change in
             guard case .revokedInbound = change else { return }
-            let index = calls.withLock { $0 += 1; return $0 }
-            if index == 1 {
-                // Suspend a real revocation just after its immediate deny barrier. A
-                // later revocation can finish first without clearing the earlier one.
-                entered.signal(); release.wait()
-            }
+            entered.signal()
+            #expect(release.wait(timeout: .now() + 10) == .success)
         })
         try store.commitPairing(attemptID: UUID(), peer: peer, label: "Peer")
         let earlier = Task.detached { try store.revokeInbound(peer) }
@@ -134,11 +130,18 @@ struct RemoteAccessStoreTests {
         }
         defer { release.signal() }
         try #require(arrived == .success)
-        try store.revokeInbound(peer)
-        #expect(throws: RemoteAccessStoreError.accessDisabled) { try store.commitPairing(attemptID: UUID(), peer: peer, label: "Peer") }
         #expect(try !store.isCurrentlyTrusted(peer))
+        let marker = open(root.appendingPathComponent("remote-access.enrolled").path, O_RDONLY | O_CLOEXEC)
+        try #require(marker >= 0)
+        defer { close(marker) }
+        // An independent handle cannot recover or checkpoint while revocation is in flight.
+        let result = flock(marker, LOCK_EX | LOCK_NB)
+        let lockError = errno
+        if result == 0 { _ = flock(marker, LOCK_UN) }
+        #expect(result == -1 && lockError == EWOULDBLOCK)
         release.signal()
         try await earlier.value
+        #expect(try store.inboundDevices().first?.trusted == false)
         try store.commitPairing(attemptID: UUID(), peer: peer, label: "Fresh local approval")
         #expect(try store.isCurrentlyTrusted(peer))
     }
@@ -287,11 +290,11 @@ struct RemoteAccessStoreTests {
 
         try reopened.recoverAfterUncleanShutdown(hostID: host)
         #expect(!reopened.requiresRecovery)
-        #expect(try reopened.isCurrentlyTrusted(peer))
+        #expect(try !reopened.isCurrentlyTrusted(peer))
         try reopened.cleanShutdown(hostID: host)
         let clean = try RemoteAccessStore(directory: root, expectedHostID: host)
         #expect(!clean.requiresRecovery)
-        #expect(try clean.isCurrentlyTrusted(peer))
+        #expect(try !clean.isCurrentlyTrusted(peer))
     }
 
     @Test(arguments: [false, true]) func missingOrMalformedCheckpointOnEnrolledStoreRequiresRecovery(malformed: Bool) throws {
@@ -314,8 +317,12 @@ struct RemoteAccessStoreTests {
         #expect(reopened.requiresRecovery)
         #expect(try !reopened.isCurrentlyTrusted(peer))
         #expect(try reopened.inboundDevices().contains { $0.deviceID == peer && $0.trusted })
+        #expect(throws: RemoteAccessStoreError.hostChanged) { try reopened.recoverAfterUncleanShutdown(hostID: UUID()) }
+        #expect(throws: RemoteAccessStoreError.hostChanged) {
+            try RemoteAccessStore(directory: root).recoverAfterUncleanShutdown(hostID: host)
+        }
         try reopened.recoverAfterUncleanShutdown(hostID: host)
-        #expect(try reopened.isCurrentlyTrusted(peer))
+        #expect(try !reopened.isCurrentlyTrusted(peer))
     }
 
     @Test func failedRevocationPersistsFailureIntentAndNeverLooksClean() throws {
@@ -343,40 +350,97 @@ struct RemoteAccessStoreTests {
         #expect(try !reopened.isCurrentlyTrusted(peer))
     }
 
-    @Test func failedRowAndFailureMarkerWriteBothFailLeavesDirtyTenure() throws {
+    @Test(arguments: [false, true]) func recoveryAfterTwoFailedRevokesDeniesAllAndPreservesReplay(markerWriteFails: Bool) throws {
         let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
-        let peer = try DeviceID(spkiSHA256: Data(repeating: 35, count: 32))
+        let peers = try [capacityPeer(35), capacityPeer(36)]
+        let attempts = [UUID(), UUID()]
         let host = UUID()
-        var store: RemoteAccessStore? = try RemoteAccessStore(directory: root, expectedHostID: host)
-        try store?.commitPairing(attemptID: UUID(), peer: peer, label: "Peer")
-        #expect(chmod(root.path, 0o500) == 0)
-        defer { _ = chmod(root.path, 0o700) }
-        #expect(throws: (any Error).self) { try store?.revokeInbound(peer) }
-        #expect(store?.isAccessDisabled == true)
-        #expect(chmod(root.path, 0o700) == 0)
-        store = nil
+        let invitation = try capacityInvitation(35)
+        do {
+            let store = try RemoteAccessStore(directory: root, expectedHostID: host, onChange: { change in
+                // Fail both writes only after the first revocation was accepted.
+                if markerWriteFails, case .revokedInbound = change { #expect(chmod(root.path, 0o500) == 0) }
+            })
+            _ = try store.savePending(invitation)
+            try store.confirmPeer(invitation.deviceID, hostID: host)
+            for (peer, attempt) in zip(peers, attempts) { try store.commitPairing(attemptID: attempt, peer: peer, label: "Peer") }
+            let file = root.appendingPathComponent("remote-access.sqlite")
+            let marker = root.appendingPathComponent("remote-access.lifecycle")
+            let dirty = try Data(contentsOf: marker)
+            if !markerWriteFails { try #require(chmod(file.path, 0o644) == 0) }
+            defer { _ = chmod(root.path, 0o700); _ = chmod(file.path, 0o600) }
+            for peer in peers { #expect(throws: (any Error).self) { try store.revokeInbound(peer) } }
+            #expect(store.isAccessDisabled)
+            #expect(throws: RemoteAccessStoreError.recoveryRequired) { try store.cleanShutdown(hostID: host) }
+            #expect((try Data(contentsOf: marker) == dirty) == markerWriteFails)
+        }
 
-        // Neither the denial row nor a failure record survived, but the dirty
-        // tenure record from startup must still prevent a clean restart.
         let reopened = try RemoteAccessStore(directory: root, expectedHostID: host)
         #expect(reopened.requiresRecovery)
-        #expect(try !reopened.isCurrentlyTrusted(peer))
-        #expect(try reopened.inboundDevices().contains { $0.deviceID == peer && $0.trusted })
+        #expect(try reopened.inboundDevices().filter(\.trusted).count == 2)
+        try reopened.recoverAfterUncleanShutdown(hostID: host)
+        let roster = try reopened.inboundDevices()
+        #expect(Set(roster.map(\.deviceID)) == Set(peers))
+        #expect(roster.allSatisfy { !$0.trusted && $0.label == "Peer" })
+        #expect(try reopened.savedDevices().first?.state == .paired)
+        for (peer, attempt) in zip(peers, attempts) {
+            #expect(try !reopened.isCurrentlyTrusted(peer))
+            #expect(throws: RemoteAccessStoreError.consumedAttempt) {
+                try reopened.commitPairing(attemptID: attempt, peer: peer, label: "Replay")
+            }
+        }
+        try reopened.commitPairing(attemptID: UUID(), peer: peers[0], label: "Fresh local approval")
+        try reopened.cleanShutdown(hostID: host)
+        let clean = try RemoteAccessStore(directory: root, expectedHostID: host)
+        #expect(try clean.isCurrentlyTrusted(peers[0]))
+        #expect(try !clean.isCurrentlyTrusted(peers[1]))
     }
 
-    @Test func staleOwnerCannotMarkSuccessorClean() throws {
+    @Test func recoveryDoesNotActivateUnlessTrustWasCleared() throws {
+        let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let host = UUID()
+        let peer = try capacityPeer(38)
+        let first = try RemoteAccessStore(directory: root, expectedHostID: host)
+        try first.commitPairing(attemptID: UUID(), peer: peer, label: "Peer")
+        var database: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("remote-access.sqlite").path, &database) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "CREATE TRIGGER skip_reset BEFORE UPDATE OF trusted ON inbound BEGIN SELECT RAISE(IGNORE); END", nil, nil, nil) == SQLITE_OK)
+
+        let reopened = try RemoteAccessStore(directory: root, expectedHostID: host)
+        #expect(throws: (any Error).self) { try reopened.recoverAfterUncleanShutdown(hostID: host) }
+        #expect(reopened.requiresRecovery)
+        #expect(reopened.isAccessDisabled)
+        #expect(try !reopened.isCurrentlyTrusted(peer))
+        #expect(throws: RemoteAccessStoreError.recoveryRequired) { try reopened.cleanShutdown(hostID: host) }
+    }
+
+    @Test func staleAndNonOwnerHandlesCannotRevokeOrMarkSuccessorClean() async throws {
         let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let peer = try DeviceID(spkiSHA256: Data(repeating: 36, count: 32))
         let host = UUID()
-        let first = try RemoteAccessStore(directory: root, expectedHostID: host)
+        let firstChanges = Mutex<[RemoteAccessChange]>([])
+        let first = try RemoteAccessStore(directory: root, expectedHostID: host, onChange: { change in firstChanges.withLock { $0.append(change) } })
         try first.commitPairing(attemptID: UUID(), peer: peer, label: "Peer")
 
-        let successor = try RemoteAccessStore(directory: root, expectedHostID: host)
+        let successorChanges = Mutex<[RemoteAccessChange]>([])
+        let successor = try RemoteAccessStore(directory: root, expectedHostID: host, onChange: { change in successorChanges.withLock { $0.append(change) } })
         #expect(successor.requiresRecovery)
+        await #expect(throws: RemoteAccessStoreError.recoveryRequired) {
+            try await successor.revokeInboundAndClose(peer) { _ in Issue.record("Non-owner ran revocation cleanup") }
+        }
+        #expect(successorChanges.withLock { $0.isEmpty })
+        #expect(try first.isCurrentlyTrusted(peer))
         try successor.recoverAfterUncleanShutdown(hostID: host)
+        try successor.commitPairing(attemptID: UUID(), peer: peer, label: "Fresh local approval")
+
+        await #expect(throws: RemoteAccessStoreError.staleTenure) {
+            try await first.revokeInboundAndClose(peer) { _ in Issue.record("Stale owner ran revocation cleanup") }
+        }
+        #expect(firstChanges.withLock { $0.isEmpty })
         #expect(try successor.isCurrentlyTrusted(peer))
 
-        #expect(throws: (any Error).self) { try first.cleanShutdown(hostID: host) }
+        #expect(throws: RemoteAccessStoreError.staleTenure) { try first.cleanShutdown(hostID: host) }
         #expect(first.isAccessDisabled)
         let verification = try RemoteAccessStore(directory: root, expectedHostID: host)
         #expect(verification.requiresRecovery)
