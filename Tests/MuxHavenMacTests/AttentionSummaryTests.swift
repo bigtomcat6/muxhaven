@@ -89,7 +89,7 @@ struct AttentionSummaryTests {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appending(path: "Apps/MuxHavenMac/Resources")
         let baseKey = "The running Host does not support the latest monitoring details."
-        let guideKey = "Existing terminals keep running; new terminals use the updated Host. Per terminal, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings."
+        let guideKey = "Existing terminals keep running on the Host that owns them; new terminals use the available background service. Old Hosts retire after their own safe-idle check; no terminal needs to end."
         let english = try #require(NSDictionary(contentsOf: app.appending(path: "en.lproj/Localizable.strings")) as? [String: String])
         let chinese = try #require(NSDictionary(contentsOf: app.appending(path: "zh-Hans.lproj/Localizable.strings")) as? [String: String])
         let enBase = try #require(english[baseKey], "missing en problem: \(baseKey)")
@@ -99,8 +99,12 @@ struct AttentionSummaryTests {
         #expect(enBase.contains("latest monitoring details"))
         #expect(!enBase.contains("Upgrade terminal") && !enBase.contains("Review End All Terminals and Update"))
         #expect(!zhBase.contains("终端"))
-        #expect(enGuide.contains("Upgrade terminal…") && enGuide.contains("Review End All Terminals and Update…"))
-        #expect(zhGuide.contains("升级终端…") && zhGuide.contains("结束所有终端并更新"))
+        #expect(enGuide.contains("Existing terminals keep running on the Host that owns them")
+                && enGuide.contains("new terminals use the available background service")
+                && !enGuide.contains("Review End All Terminals and Update"))
+        #expect(zhGuide.contains("现有终端会在拥有它们的 Host 上继续运行")
+                && zhGuide.contains("新终端使用可用的后台服务")
+                && !zhGuide.contains("结束所有终端并更新"))
         #expect([enBase + " " + enGuide, zhBase + " " + zhGuide].contains(limitation))
     }
 

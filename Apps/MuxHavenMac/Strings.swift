@@ -407,11 +407,13 @@ enum Strings {
         String(localized: "Start a new Claude Code conversation; the confirmed conversation stays available to restore until you end this session.", bundle: bundle)
     }
     static var startFreshSession: String { String(localized: "Start a fresh session", bundle: bundle) }
-    /// The one operations sentence for an outdated Host. Its key is the actual
-    /// English guidance, so every outdated-Host message names the same reachable
-    /// per-terminal and reviewed all-terminal actions without inventing a button.
+    /// The one operations sentence for an older Host. Its key is the actual
+    /// English guidance. It names only behavior that still exists: existing
+    /// terminals stay on their owner, new terminals use the available service,
+    /// and old Hosts retire at their own safe-idle boundary. It never points at
+    /// a removed End All action or asks the user to end a terminal.
     static var outdatedHostActionGuidance: String {
-        String(localized: "Existing terminals keep running; new terminals use the updated Host. Per terminal, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings.", bundle: bundle)
+        String(localized: "Existing terminals keep running on the Host that owns them; new terminals use the available background service. Old Hosts retire after their own safe-idle check; no terminal needs to end.", bundle: bundle)
     }
     static var recoveryRequiresHostUpdate: String { String(localized: "An older background Host is still running. Existing terminals are preserved. After finishing your tasks, choose Update Background Host in Settings before starting or restoring a harness.", bundle: bundle) + " " + outdatedHostActionGuidance }
     static var recoveryStillRunning: String { String(localized: "This session is running or already being restored. Review its current state before retrying.", bundle: bundle) }
@@ -464,7 +466,7 @@ enum Strings {
     static var backgroundSettings: String { String(localized: "Background service settings", bundle: bundle) }
     static var hostUpgradeTerminal: String { String(localized: "Upgrade terminal…", bundle: bundle) }
     static var hostUpgradeTerminalHelp: String {
-        String(localized: "This terminal keeps running; new terminals will use the available background service.", bundle: bundle)
+        String(localized: "Explains that this terminal keeps running and which service new terminals use. It does not end, recreate or move the terminal.", bundle: bundle)
     }
     static var hostUpgradeContinuesRunning: String {
         String(localized: "This terminal keeps running; new terminals will use the available background service.", bundle: bundle)
@@ -472,8 +474,25 @@ enum Strings {
     static var hostUpgradeLegacyContinuesRunning: String {
         String(localized: "This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle.", bundle: bundle)
     }
-    static var hostUpgradeUseReopen: String {
-        String(localized: "This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it.", bundle: bundle)
+    static var hostUpgradeEnded: String {
+        String(localized: "This terminal has ended. Its record is preserved; Upgrade does not recreate it.", bundle: bundle)
+    }
+    static var hostUpgradeUseRecovery: String {
+        String(localized: "This terminal has ended. Recover it from its session page; Upgrade does not recreate it.", bundle: bundle)
+    }
+    static var hostUpgradeOwnershipUnknown: String {
+        String(localized: "This terminal's ownership is unknown. Upgrade will not recreate it; use the session's own recovery action if it is available.", bundle: bundle)
+    }
+    static var hostRetainedUpgrades: String { String(localized: "Retained terminal operations", bundle: bundle) }
+    static var hostRetainedUpgradesHelp: String {
+        String(localized: "A retained operation can block ordinary recovery for its record. Only a reservation that never ended the terminal or started a replacement can be released; every later or uncertain phase stays fenced for reconciliation.", bundle: bundle)
+    }
+    static var hostRetainedUpgradeRelease: String { String(localized: "Release unused reservation", bundle: bundle) }
+    static var hostRetainedUpgradeReleaseHelp: String {
+        String(localized: "This reservation is before any source stop or replacement. Releasing it does not end, start or move a terminal, and allows ordinary recovery to continue.", bundle: bundle)
+    }
+    static var hostRetainedUpgradeNotPreEffect: String {
+        String(localized: "This operation is no longer a pre-effect reservation. It was left unchanged for reconciliation.", bundle: bundle)
     }
     static var hostDiagnostics: String { String(localized: "Host diagnostics", bundle: bundle) }
     static var hostRuntimes: String { String(localized: "Host runtimes", bundle: bundle) }
@@ -530,11 +549,6 @@ enum Strings {
     static var hostMaintenanceUnresolved: String { String(localized: "Unresolved owners or terminals", bundle: bundle) }
     static var hostMaintenanceReviewedRecords: String { String(localized: "Reviewed records", bundle: bundle) }
     static var hostMaintenanceDeferred: String { String(localized: "Deferred cleanup", bundle: bundle) }
-    static var reviewEndAllAndUpdate: String { String(localized: "Review End All Terminals and Update…", bundle: bundle) }
-    static var reviewEndAllAndUpdateHelp: String {
-        String(localized: "Review every known Host, detached terminal and window before ending anything. Records are kept; this does not restore them automatically.", bundle: bundle)
-    }
-    static var confirmHostUpdate: String { String(localized: "End reviewed terminals and update", bundle: bundle) }
     static var dismiss: String { String(localized: "Dismiss", bundle: bundle) }
     static var upgradeTerminalTitle: String { String(localized: "Upgrade terminal", bundle: bundle) }
     static var upgradeSource: String { String(localized: "Source", bundle: bundle) }

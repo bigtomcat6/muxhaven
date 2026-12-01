@@ -122,7 +122,7 @@ Run these commands from the repository root, selecting the rows that apply:
 ## Live app and background Host
 
 - Check which App and Host builds are actually running before interpreting a reproduction. Settings exposes their identities and status compatibility; use that evidence instead of assuming the newest checkout is executing.
-- Preserve active user terminals. When an update is authorized, use the explicit **Upgrade terminal…** action for one terminal, or the reviewed **Review End All Terminals and Update…** action for all terminals; do not kill or silently replace a busy Host to make a test pass.
+- Preserve active user terminals. The **Upgrade terminal…** action is informational: it explains that a live terminal keeps running and never ends, recreates or moves it. Do not kill or silently replace a busy Host to make a test pass.
 - `bash scripts/build-app.sh` assembles `build/MuxHaven.app` without installing it. It refuses to replace a running app or Host executable. Do not bypass that guard: a loaded executable differing from its bundle can break AppKit file panels.
 - Before rebuilding that bundle, quit its app and, when authorized, use `build/MuxHaven.app/Contents/MacOS/muxhaven-host --stop-if-idle`. Respect any refusal and report the reason; do not force termination. The packaging test also rebuilds this output.
 - `--install` is a separate action and refuses to overwrite an existing installation. Follow the [release runbook](docs/runbooks/release.md) for distribution; local ad-hoc signing does not prove Developer ID signing, notarization or release acceptance.

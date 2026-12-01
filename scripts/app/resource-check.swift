@@ -14,7 +14,7 @@ enum ResourceCheck {
         precondition(Strings.home == expected.0, "Home localization: \(Strings.home)")
         precondition(Strings.newShell == expected.1, "New shell localization: \(Strings.newShell)")
         let launch = Strings.openCodeLaunchIssue(.olderHost)
-        precondition(language == "zh-Hans" ? launch.contains("升级终端") && launch.contains("结束所有终端并更新") : launch.contains("Upgrade terminal") && launch.contains("Review End All Terminals and Update"))
+        precondition(language == "zh-Hans" ? launch.contains("现有终端会在拥有它们的 Host 上继续运行") && !launch.contains("结束所有终端并更新") : launch.contains("Existing terminals keep running on the Host that owns them") && launch.contains("new terminals use the available background service") && !launch.contains("Review End All"))
         precondition(language == "zh-Hans" ? Strings.restoreV2Conversation.contains("恢复") : Strings.restoreV2Conversation.contains("OpenCode v2"))
         let missing = Strings.openCodeRecoveryIssue(.conversationMissing)
         let mismatch = Strings.openCodeRecoveryIssue(.directoryMismatch)
@@ -26,14 +26,14 @@ enum ResourceCheck {
             precondition(child.contains("子对话"))
             precondition(parent.contains("上级记录缺失") && parent.contains("无法确认"))
             precondition(Strings.restoreMainConversation == "恢复主对话？")
-            precondition(Strings.recoveryRequiresHostUpdate == "运行中的后台 Host 版本较旧。 现有终端保持运行，新终端使用更新后的 Host。请逐个选择“升级终端…”；完成所有工作后，在“设置”中使用“查看“结束所有终端并更新”…”。")
+            precondition(Strings.recoveryRequiresHostUpdate == "运行中的后台 Host 版本较旧。 现有终端会在拥有它们的 Host 上继续运行；新终端使用可用的后台服务。旧 Host 只会在自身安全检查空闲后退役；无需结束任何终端。")
         } else {
             precondition(missing.contains("does not exist"))
             precondition(mismatch.contains("different directory"))
             precondition(child.contains("child conversation"))
             precondition(parent.contains("ancestor") && parent.contains("cannot be verified"))
             precondition(Strings.restoreMainConversation == "Restore the main conversation?")
-            precondition(Strings.recoveryRequiresHostUpdate.contains("Upgrade terminal") && Strings.recoveryRequiresHostUpdate.contains("Review End All Terminals and Update"))
+            precondition(Strings.recoveryRequiresHostUpdate.contains("Existing terminals keep running on the Host that owns them") && Strings.recoveryRequiresHostUpdate.contains("new terminals use the available background service") && !Strings.recoveryRequiresHostUpdate.contains("Review End All"))
         }
         print("PASS: owner Strings resolver, \(language), \(Strings.home), \(Strings.newShell)")
     }

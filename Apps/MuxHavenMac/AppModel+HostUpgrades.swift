@@ -140,6 +140,34 @@ struct HostUpgradeProgress: Equatable, Sendable {
     var canResume: Bool { canContinue || canCheck }
 }
 
+/// One informational result for a terminal. The lifetime identifies the view
+/// that may show it; feedback for terminal A is never drawn over terminal B.
+struct HostUpgradeNotice: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let terminalID: TerminalSessionID
+    let text: String
+
+    init(id: UUID = UUID(), terminalID: TerminalSessionID, text: String) {
+        self.id = id
+        self.terminalID = terminalID
+        self.text = text
+    }
+}
+
+/// Read-only diagnostics for one retained upgrade reservation. Only a
+/// `.prepared` row is provably before any source end or replacement; every
+/// later or uncertain phase stays fenced for reconciliation.
+struct HostRetainedUpgrade: Identifiable, Equatable, Sendable {
+    let operationID: UUID
+    let recordID: SessionRecordID
+    let terminalID: TerminalSessionID
+    let phase: HostUpgradePhase
+    let issue: HostLifecycleIssue?
+
+    var id: UUID { operationID }
+    var canRelease: Bool { phase == .prepared }
+}
+
 enum HostAdoptionPresentation: Equatable, Sendable {
     case unavailable
     case legacyWaiting(namespace: String, socket: URL, catalogue: URL)
@@ -204,14 +232,36 @@ extension AppModel {
         return unsupported.alternatives
     }
 
+    /// The informational action is offered only for a live terminal whose
+    /// owner is positively known to differ from the selected receiver, or for
+    /// a live terminal positively identified as waiting on the legacy Host.
+    /// A missing summary or unknown owner is not old-Host evidence.
     func canOfferHostUpgrade(_ session: TerminalSession) -> Bool {
         guard !isDemo, hostUpgrades != nil, session.recordID != nil else { return false }
-        guard self.session(session.id)?.recordID == session.recordID else { return false }
-        guard let hostID = terminalRuntimeInfo[session.id]?.hostID else { return true }
-        guard let summary = hostRuntimes.first(where: { $0.runtime.hostID == hostID }) else {
-            return true
+        guard let current = self.session(session.id),
+              current.recordID == session.recordID, current.process.isLive else {
+            return false
         }
-        return summary.runtime.phase == .draining
+        if case .legacyWaiting = hostAdoptionPresentation { return true }
+        guard let owner = terminalRuntimeInfo[session.id],
+              let receiver = hostRuntimeInfo,
+              let ownerHost = owner.hostID,
+              let receiverHost = receiver.hostID else {
+            return false
+        }
+        return ownerHost != receiverHost
+    }
+
+    /// Read-only owner and selection refresh for the informational action. It
+    /// does not activate, start, stop or write any Host; Settings still owns
+    /// the first candidate-activation attempt in `refreshHostRuntimes`.
+    func refreshHostSelectionView() async {
+        if let provider = host as? any HostRuntimeSummariesProviding {
+            hostRuntimes = await provider.runtimeSummaries()
+        }
+        if let hostLifecycle {
+            hostAdoptionPresentation = Self.adoption(await hostLifecycle.hostSelection())
+        }
     }
 
     func refreshHostRuntimes() async {
@@ -219,16 +269,14 @@ extension AppModel {
             hostCandidateActivationAttempted = true
             await recordCandidateActivation(await hostLifecycle.activateBundledCandidate())
         }
+        await refreshHostSelectionView()
         if let provider = host as? any HostRuntimeSummariesProviding {
-            hostRuntimes = await provider.runtimeSummaries()
             hostNewWorkProblem = await provider.newWorkProblem()
         } else {
             hostRuntimes = []
             hostNewWorkProblem = nil
         }
         if let hostLifecycle {
-            let selection = await hostLifecycle.hostSelection()
-            hostAdoptionPresentation = Self.adoption(selection)
             hostReconciliationReport = await hostLifecycle.lastReconciliation()
         } else {
             hostAdoptionPresentation = .unavailable
@@ -342,15 +390,110 @@ extension AppModel {
     /// reserve an operation, end the source, allocate a replacement or queue a
     /// restart. Ended or ambiguous rows are directed to the ordinary recovery
     /// action instead of being recreated here.
-    func explainHostUpgrade(_ terminal: TerminalSession) {
+    /// The informational action is intentionally row-status first: an ended or
+    /// vanished terminal never inherits "keeps running" merely because the
+    /// selection still looks legacy. Only a positively eligible interrupted/quit
+    /// row points at Recover; every other ended or unknown row is told that
+    /// Upgrade will not recreate it.
+    func explainHostUpgrade(_ terminal: TerminalSession) async {
+        guard let current = session(terminal.id),
+              current.recordID == terminal.recordID else {
+            hostUpgradeNotice = HostUpgradeNotice(
+                terminalID: terminal.id,
+                text: Strings.hostUpgradeOwnershipUnknown)
+            return
+        }
         if isDemo {
-            hostUpgradeNotice = Strings.hostUpgradeDemoUnavailable
-        } else if case .legacyWaiting = hostAdoptionPresentation {
-            hostUpgradeNotice = Strings.hostUpgradeLegacyContinuesRunning
-        } else if terminal.process.isLive {
-            hostUpgradeNotice = Strings.hostUpgradeContinuesRunning
+            hostUpgradeNotice = HostUpgradeNotice(
+                terminalID: current.id,
+                text: Strings.hostUpgradeDemoUnavailable)
+            return
+        }
+        guard current.process.isLive else {
+            let eligible = recoveryCandidates.contains {
+                $0.id == current.id && $0.recordID == current.recordID
+            }
+            hostUpgradeNotice = HostUpgradeNotice(
+                terminalID: current.id,
+                text: eligible ? Strings.hostUpgradeUseRecovery
+                    : Strings.hostUpgradeEnded)
+            return
+        }
+        // Refresh the same read-only selection Settings reads, so this result
+        // never depends on the user having opened Settings first.
+        await refreshHostSelectionView()
+        if case .legacyWaiting = hostAdoptionPresentation {
+            hostUpgradeNotice = HostUpgradeNotice(
+                terminalID: current.id,
+                text: Strings.hostUpgradeLegacyContinuesRunning)
         } else {
-            hostUpgradeNotice = Strings.hostUpgradeUseReopen
+            hostUpgradeNotice = HostUpgradeNotice(
+                terminalID: current.id,
+                text: Strings.hostUpgradeContinuesRunning)
+        }
+    }
+
+    /// Read every retained upgrade row for the loaded records without mutating
+    /// the directory. A reservation that has no terminal session left is still
+    /// shown by its durable record and terminal identity.
+    func refreshHostUpgradeDiagnostics() async {
+        let request = UUID()
+        hostRetainedUpgradeRefresh = request
+        hostRetainedUpgradeProblem = nil
+        guard let hostUpgrades else {
+            hostRetainedUpgrades = []
+            return
+        }
+        var rows: [HostRetainedUpgrade] = []
+        var seen: Set<UUID> = []
+        for recordID in Set(sessions.compactMap(\.recordID)) {
+            guard hostRetainedUpgradeRefresh == request else { return }
+            do {
+                guard let retained = try await hostUpgrades.retainedUpgrade(
+                    recordID: recordID) else { continue }
+                let status = retained.status
+                // Committed and cancelled rows are finished outcomes already
+                // represented by the catalogue; only retained work is listed.
+                guard status.phase != .committed, status.phase != .cancelled,
+                      seen.insert(status.id).inserted else { continue }
+                rows.append(HostRetainedUpgrade(
+                    operationID: status.id,
+                    recordID: recordID,
+                    terminalID: status.source.terminalID,
+                    phase: status.phase,
+                    issue: status.issue))
+            } catch {
+                guard hostRetainedUpgradeRefresh == request else { return }
+                hostRetainedUpgradeProblem = Self.issue(from: error)
+                    .map(Strings.hostLifecycleIssue) ?? Strings.hostUpgradeFailed
+            }
+        }
+        guard hostRetainedUpgradeRefresh == request else { return }
+        hostRetainedUpgrades = rows.sorted { $0.operationID.uuidString < $1.operationID.uuidString }
+    }
+
+    /// Release one retained reservation only through the existing pre-effect
+    /// cancellation transaction. The caller cannot select a later phase, and a
+    /// row that changed after the check is fenced by the same CAS in the
+    /// directory. Nothing here ends, starts or reallocates a terminal.
+    func releaseRetainedHostUpgrade(_ operationID: UUID) async {
+        guard let hostUpgrades, !hostRetainedUpgradeReleaseInProgress,
+              hostRetainedUpgrades.first(where: {
+                  $0.operationID == operationID && $0.canRelease
+              }) != nil else { return }
+        hostRetainedUpgradeReleaseInProgress = true
+        defer { hostRetainedUpgradeReleaseInProgress = false }
+        hostRetainedUpgradeProblem = nil
+        do {
+            let status = try await hostUpgrades.cancel(operationID)
+            await refreshHostUpgradeDiagnostics()
+            if status.phase != .cancelled {
+                hostRetainedUpgradeProblem = Strings.hostRetainedUpgradeNotPreEffect
+            }
+        } catch {
+            await refreshHostUpgradeDiagnostics()
+            hostRetainedUpgradeProblem = Self.issue(from: error)
+                .map(Strings.hostLifecycleIssue) ?? Strings.hostUpgradeFailed
         }
     }
 

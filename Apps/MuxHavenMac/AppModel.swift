@@ -49,9 +49,16 @@ final class AppModel {
     var hostUpgradeProblem: String?
     var hostUpgradeProgress: HostUpgradeProgress?
     /// The only user-facing result of the terminal upgrade action. It explains
-    /// current ownership and never authorizes an end or replacement.
-    var hostUpgradeNotice: String?
+    /// current ownership and never authorizes an end or replacement. The
+    /// terminal lifetime keeps feedback scoped to the terminal it describes.
+    var hostUpgradeNotice: HostUpgradeNotice?
     var hostUpgradeInProgress = false
+    /// Retained per-terminal upgrade rows read from the durable directory for
+    /// diagnostics. They are not a second operation authority.
+    var hostRetainedUpgrades: [HostRetainedUpgrade] = []
+    var hostRetainedUpgradeProblem: String?
+    var hostRetainedUpgradeReleaseInProgress = false
+    @ObservationIgnored var hostRetainedUpgradeRefresh = UUID()
     /// Retained maintenance outcome for the diagnostics read path. New work
     /// never starts a batch review from the App model.
     var hostUpdateResult: HostUpdateResult?
@@ -429,6 +436,11 @@ final class AppModel {
                 }
                 if case .session(let id) = self?.route {
                     await self?.refreshTerminalRuntimeInfo(for: id)
+                }
+                // Populate the read-only selection once so the informational
+                // terminal action does not depend on Settings having loaded it.
+                if self?.hostLifecycle != nil, self?.hostAdoptionPresentation == .unavailable {
+                    await self?.refreshHostSelectionView()
                 }
                 self?.offerRecoveryIfNeeded()
                 do { try await healthSleep() } catch { return }

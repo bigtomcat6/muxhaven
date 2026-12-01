@@ -170,9 +170,55 @@ struct HostRuntimeSettings: View {
                                 .textSelection(.enabled)
                         }
                     }
+                    if !model.hostRetainedUpgrades.isEmpty {
+                        Divider()
+                        Text(Strings.hostRetainedUpgrades)
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(Strings.hostRetainedUpgradesHelp)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ForEach(model.hostRetainedUpgrades) { retained in
+                            retainedUpgradeRow(retained)
+                        }
+                    }
+                    if let problem = model.hostRetainedUpgradeProblem {
+                        Text(problem).font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } label: {
                 Text(Strings.hostDiagnostics)
+            }
+            .task { await model.refreshHostUpgradeDiagnostics() }
+        }
+    }
+
+    /// One durable retained reservation. Only a `.prepared` row exposes the
+    /// existing pre-effect release; later or uncertain phases remain visible and
+    /// fenced, with no replay or broader cancellation control.
+    private func retainedUpgradeRow(_ retained: HostRetainedUpgrade) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(model.sessions.first { $0.recordID == retained.recordID }
+                .map { model.displayName($0) }
+                ?? retained.terminalID.rawValue.uuidString)
+                .font(.callout)
+            Text(Strings.hostUpgradePhase(retained.phase))
+                .font(.caption).foregroundStyle(.secondary)
+            if let issue = retained.issue {
+                Text(Strings.hostLifecycleIssue(issue))
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Text(retained.operationID.uuidString)
+                .font(.caption2.monospaced())
+                .textSelection(.enabled)
+            if retained.canRelease {
+                Button(Strings.hostRetainedUpgradeRelease) {
+                    Task { await model.releaseRetainedHostUpgrade(retained.operationID) }
+                }
+                .disabled(model.hostRetainedUpgradeReleaseInProgress)
+                Text(Strings.hostRetainedUpgradeReleaseHelp)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

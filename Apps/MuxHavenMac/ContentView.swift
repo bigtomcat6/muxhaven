@@ -36,18 +36,20 @@ struct ContentView: View {
                 if let notice = model.openCodeSurfaceNotice {
                     NoticeBar(.info, symbol: "info.circle", text: notice)
                 }
-                if let notice = model.hostUpgradeNotice {
-                    NoticeBar(.info, symbol: "info.circle", text: notice,
-                              actionTitle: Strings.dismiss) { model.hostUpgradeNotice = nil }
+                Group {
+                    switch model.route {
+                    case .home:
+                        HomeView(model: model)
+                    case .settings:
+                        SettingsView(model: model)
+                    case .session(let id):
+                        SessionPageView(model: model, terminalID: id).id(id)
+                    }
                 }
-                switch model.route {
-                case .home:
-                    HomeView(model: model)
-                case .settings:
-                    SettingsView(model: model)
-                case .session(let id):
-                    SessionPageView(model: model, terminalID: id).id(id)
-                }
+                // The informational upgrade result floats over the current
+                // page. It is not a layout row, so showing it never changes a
+                // live terminal's viewport or resizes its PTY.
+                .overlay(alignment: .top) { HostUpgradeNoticeOverlay(model: model) }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { model.openCodeTabsDetailWidth = $0 }
             .modifier(DetailCard(model: model, color: model.detailCardColor(for: model.route)))

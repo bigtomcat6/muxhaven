@@ -430,9 +430,17 @@
 "The private Host directory or storage is unavailable. Existing records are unchanged." = "The private Host directory or storage is unavailable. Existing records are unchanged.";
 "Some Host cleanup is still incomplete. The affected files and records are retained." = "Some Host cleanup is still incomplete. The affected files and records are retained.";
 "Upgrade terminal…" = "Upgrade terminal…";
+"Explains that this terminal keeps running and which service new terminals use. It does not end, recreate or move the terminal." = "Explains that this terminal keeps running and which service new terminals use. It does not end, recreate or move the terminal.";
 "This terminal keeps running; new terminals will use the available background service." = "This terminal keeps running; new terminals will use the available background service.";
 "This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle." = "This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle.";
-"This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it." = "This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it.";
+"This terminal has ended. Its record is preserved; Upgrade does not recreate it." = "This terminal has ended. Its record is preserved; Upgrade does not recreate it.";
+"This terminal has ended. Recover it from its session page; Upgrade does not recreate it." = "This terminal has ended. Recover it from its session page; Upgrade does not recreate it.";
+"This terminal's ownership is unknown. Upgrade will not recreate it; use the session's own recovery action if it is available." = "This terminal's ownership is unknown. Upgrade will not recreate it; use the session's own recovery action if it is available.";
+"Retained terminal operations" = "Retained terminal operations";
+"A retained operation can block ordinary recovery for its record. Only a reservation that never ended the terminal or started a replacement can be released; every later or uncertain phase stays fenced for reconciliation." = "A retained operation can block ordinary recovery for its record. Only a reservation that never ended the terminal or started a replacement can be released; every later or uncertain phase stays fenced for reconciliation.";
+"Release unused reservation" = "Release unused reservation";
+"This reservation is before any source stop or replacement. Releasing it does not end, start or move a terminal, and allows ordinary recovery to continue." = "This reservation is before any source stop or replacement. Releasing it does not end, start or move a terminal, and allows ordinary recovery to continue.";
+"This operation is no longer a pre-effect reservation. It was left unchanged for reconciliation." = "This operation is no longer a pre-effect reservation. It was left unchanged for reconciliation.";
 "Host diagnostics" = "Host diagnostics";
 "Host runtimes" = "Host runtimes";
 "Clear Old Host Sessions" = "Clear Old Host Sessions";
@@ -463,9 +471,6 @@
 "Update target activated" = "Update target activated";
 "Unresolved owners or terminals" = "Unresolved owners or terminals";
 "Deferred cleanup" = "Deferred cleanup";
-"Review End All Terminals and Update…" = "Review End All Terminals and Update…";
-"Review every known Host, detached terminal and window before ending anything. Records are kept; this does not restore them automatically." = "Review every known Host, detached terminal and window before ending anything. Records are kept; this does not restore them automatically.";
-"End reviewed terminals and update" = "End reviewed terminals and update";
 "Dismiss" = "Dismiss";
 "Upgrade terminal" = "Upgrade terminal";
 "Source" = "Source";
@@ -505,7 +510,7 @@
 "Continues importing the saved sessions once the target Host can stop safely." = "Continues importing the saved sessions once the target Host can stop safely.";
 "The target Host still has work or open terminal attachments. Finish the work or close the attachments, then try again." = "The target Host still has work or open terminal attachments. Finish the work or close the attachments, then try again.";
 "Only available when no terminals are running." = "Only available when no terminals are running.";
-"Existing terminals keep running; new terminals use the updated Host. Per terminal, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings." = "Existing terminals keep running; new terminals use the updated Host. Per terminal, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings.";
+"Existing terminals keep running on the Host that owns them; new terminals use the available background service. Old Hosts retire after their own safe-idle check; no terminal needs to end." = "Existing terminals keep running on the Host that owns them; new terminals use the available background service. Old Hosts retire after their own safe-idle check; no terminal needs to end.";
 "Native OpenCode conversation tabs" = "Native OpenCode conversation tabs";
 "Surface lifecycle" = "Surface lifecycle";
 "Saved conversation tabs" = "Saved conversation tabs";
