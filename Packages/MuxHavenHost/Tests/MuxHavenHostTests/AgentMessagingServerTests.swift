@@ -33,6 +33,8 @@ struct AgentMessagingServerTests {
                 return .listed([session])
             case .send:
                 return .receipt(.init(outcome: .queued, explanation: "Queued — not delivered."))
+            case .answer:
+                return .receipt(.init(outcome: .submitted, explanation: "Submitted."))
             }
         }
         try server.start()

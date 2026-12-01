@@ -156,6 +156,7 @@ actor OpenCodeGenerationEvents {
 
     private struct Binding {
         let root: Root
+        var peerLifetime = OpenCodePeerRootLifetime()
         var epoch: UUID
         var floor: OpenCodeExecutionFloor
         var cursor: UInt64?
@@ -296,6 +297,7 @@ actor OpenCodeGenerationEvents {
                     publications.protect(ticket.launch, start: claim)
                 }
             }
+            bindings[ticket]?.peerLifetime.revoke()
             bindings[ticket] = binding
         }
         publications.bind(ticket.launch, root: root.session.rawValue)
@@ -315,6 +317,7 @@ actor OpenCodeGenerationEvents {
     func currentRegistration() -> UUID? { registered }
 
     func unbind(_ ticket: OpenCodeServiceTicket) {
+        bindings[ticket]?.peerLifetime.revoke()
         if bindings[ticket]?.stage == nil {
             if let claim = bindings[ticket]?.claim { publications.release(ticket.launch, start: claim) }
             bindings[ticket] = nil
@@ -332,6 +335,12 @@ actor OpenCodeGenerationEvents {
             if let root = bindings[ticket]?.root { roots[ticket] = root }
         }
         return roots
+    }
+
+    func peerTarget(_ ticket: OpenCodeServiceTicket) -> OpenCodeAgentMessageTarget? {
+        guard let binding = bindings[ticket], binding.peerLifetime.whileLive({ true }) == true else { return nil }
+        return .init(ticket: ticket, root: binding.root.session, directory: binding.root.directory,
+                     lifetime: binding.peerLifetime)
     }
     /// An exact rebind for the same root on the live reader already owns a
     /// captured floor; it must not replay the log again. An unproven floor is
@@ -375,6 +384,7 @@ actor OpenCodeGenerationEvents {
         guard let target else {
             // A positively invalid recipient receives nothing.
             releaseClaim(binding, on: source)
+            binding.peerLifetime.revoke()
             bindings[source] = nil
             detached[operation] = nil
             publications.finish(operation, target: nil)
@@ -390,6 +400,7 @@ actor OpenCodeGenerationEvents {
                 target.hostGeneration == source.hostGeneration &&
                 bindings[target]?.root == binding.root) else {
             releaseClaim(binding, on: source)
+            binding.peerLifetime.revoke()
             bindings[source] = nil
             publications.finish(operation, target: nil)
             return
@@ -405,7 +416,12 @@ actor OpenCodeGenerationEvents {
                 merged.claim = current.claim
             }
         }
-        if target != source { releaseClaim(binding, on: source) }
+        if target != source {
+            releaseClaim(binding, on: source)
+            binding.peerLifetime.revoke()
+            // Settlement transfers turn history, not the source's peer identity.
+            if let current = bindings[target] { merged.peerLifetime = current.peerLifetime }
+        }
         bindings[source] = nil
         bindings[target] = merged
         if let claim = merged.claim { publications.protect(target.launch, start: claim) }
@@ -520,12 +536,14 @@ actor OpenCodeGenerationEvents {
             switch event.data {
             case .selection(.location), .session(.deleted):
                 releaseClaim(binding, on: ticket)
+                binding.peerLifetime.revoke()
                 bindings[ticket] = nil
                 continue
             case .execution(let execution):
                 guard ticket == ownerTicket else { continue }
                 guard publications.validates(ticket.launch, root: owner) else {
                     releaseClaim(binding, on: ticket)
+                    binding.peerLifetime.revoke()
                     bindings[ticket] = nil
                     continue
                 }
@@ -533,6 +551,7 @@ actor OpenCodeGenerationEvents {
                       durable.aggregateID == owner, durable.version == 1,
                       event.location.map({ $0.directory == binding.root.directory }) ?? true else {
                     releaseClaim(binding, on: ticket)
+                    binding.peerLifetime.revoke()
                     bindings[ticket] = nil
                     continue
                 }
@@ -602,6 +621,7 @@ actor OpenCodeGenerationEvents {
         registered = nil
         lastBodyAt = nil
         for (ticket, binding) in bindings {
+            binding.peerLifetime.revoke()
             // Any gap invalidates an unmatched start claim; an already-paired
             // result is complete evidence and may still settle exactly.
             releaseClaim(binding, on: ticket)

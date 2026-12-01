@@ -23,7 +23,8 @@ public enum OpenCodeRecovery {
             throw TerminalHostError.launchFailed(OpenCodeRecoveryIssue.invalidTarget.rawValue)
         }
         if let configuration { try OpenCodeConfigurationFile.validate(path: configuration.path) }
-        var environment = ProcessInfo.processInfo.environment
+        var environment = AgentMessagingOperatorPolicy.removingPeerAnswers(
+            from: ProcessInfo.processInfo.environment)
         for key in ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "OPENCODE_DB", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CLI_CONFIG_CONTENT", "OPENCODE_TUI_CONFIG"] { environment.removeValue(forKey: key) }
         environment.merge(target.launch.environment) { _, new in new }
         environment["OPENCODE_CONFIG"] = configuration?.path
@@ -88,7 +89,9 @@ public enum OpenCodeRecovery {
     /// Legacy v1 identity-only API. Version-aware callers use proposal with the actual executable.
     public static func resolve(_ target: OpenCodeResumeContext,
                                configuration: OpenCodeConfigurationReference?) async throws -> OpenCodeResumeContext {
-        try await resolve(target, configuration: configuration, environment: ProcessInfo.processInfo.environment)
+        try await resolve(target, configuration: configuration,
+                          environment: AgentMessagingOperatorPolicy.removingPeerAnswers(
+                            from: ProcessInfo.processInfo.environment))
     }
 
     static func resolve(_ target: OpenCodeResumeContext, configuration: OpenCodeConfigurationReference?,

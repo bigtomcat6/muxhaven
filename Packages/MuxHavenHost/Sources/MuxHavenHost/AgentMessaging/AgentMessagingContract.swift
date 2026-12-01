@@ -25,6 +25,8 @@ final class AgentMessagingHostBridge: @unchecked Sendable {
                 return .listed([])
             case .send:
                 return .receipt(.refused("Not sent — the Host is starting or unavailable."))
+            case .answer:
+                return .receipt(.refused("Not answered — the Host is starting or unavailable."))
             }
         }
         return await owner.agentMessagingRespond(to: request)
@@ -117,7 +119,9 @@ enum AgentMessagingCatalogue {
     /// by the Host because it depends on leases, permissions and GUI ownership.
     static func build(sessions: [TerminalSession], excluding sender: TerminalSessionID?,
                       branches: [TerminalSessionID: String],
-                      availability: (TerminalSession) -> AgentMessagingAvailability) -> [AgentMessagingCatalogueEntry] {
+                      availability: (TerminalSession) -> AgentMessagingAvailability,
+                      pending: (TerminalSession) -> AgentMessagingPending? = { _ in nil })
+        -> [AgentMessagingCatalogueEntry] {
         sessions
             .filter { $0.id != sender && $0.process.isLive }
             .sorted { $0.createdAt < $1.createdAt }
@@ -135,7 +139,8 @@ enum AgentMessagingCatalogue {
                         directory: session.workingDirectory,
                         branch: branches[session.id],
                         status: status(for: session),
-                        availability: availability
+                        availability: availability,
+                        pending: pending(session)
                     )
                 )
             }

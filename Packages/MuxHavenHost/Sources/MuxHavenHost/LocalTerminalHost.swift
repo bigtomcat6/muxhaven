@@ -98,11 +98,15 @@ public actor LocalTerminalHost: TerminalHost {
             return .receipt(.refused("Not sent — the Host rejected an invalid request."))
         }
         let sender: TerminalSessionID
+        let peer: AgentMessagingPeer?
         switch request.identity {
         case .terminal(let id, let credential):
             switch agentMessagingAuthorizeTerminal(id: id, credential: credential) {
             case .success(let terminalID):
                 sender = terminalID
+                peer = terminals[terminalID]?.claudePeerState().map {
+                    .init(terminal: terminalID, binding: .claude($0.binding))
+                }
             case .failure(let issue):
                 return .receipt(.refused("Not sent — \(AgentMessagingSenderIssueText.text(issue))."))
             }
@@ -119,6 +123,7 @@ public actor LocalTerminalHost: TerminalHost {
                 return .receipt(.refused("Not sent — the sender terminal is no longer live."))
             }
             sender = resolved.terminalID
+            peer = .init(terminal: sender, binding: .openCode(resolved.target))
             #else
             return .receipt(.refused("Not sent — agent messaging requires macOS."))
             #endif
@@ -128,11 +133,14 @@ public actor LocalTerminalHost: TerminalHost {
             let entries = await agentMessagingEntries(excluding: sender)
             return .listed(entries.map(\.peer))
         case .send(let target, let message):
-            return await agentMessagingSendResponse(sender: sender, target: target, message: message)
+            return await agentMessagingSendResponse(sender: sender, peer: peer, target: target, message: message)
+        case .answer(let target, let requestID, let answer):
+            return await agentMessagingAnswerResponse(
+                sender: sender, peer: peer, target: target, requestID: requestID, answer: answer)
         }
     }
 
-    private func agentMessagingSendResponse(sender: TerminalSessionID, target: String,
+    private func agentMessagingSendResponse(sender: TerminalSessionID, peer: AgentMessagingPeer?, target: String,
                                             message: String) async -> AgentMessagingResponse {
         guard records[sender]?.process.isLive == true,
               agentMessagingSession(sender)?.process.isLive == true else {
@@ -145,7 +153,7 @@ public actor LocalTerminalHost: TerminalHost {
         guard message.utf8.count <= AgentMessagingProtocol.maximumMessageBytes else {
             return agentMessagingRefused(.messageTooLarge)
         }
-        let entries = await agentMessagingEntries(excluding: nil)
+        let entries = await agentMessagingEntries(excluding: nil, includePending: false)
         guard let senderEntry = entries.first(where: { $0.terminalID == sender }) else {
             return agentMessagingRefused(.invalidSender)
         }
@@ -160,7 +168,7 @@ public actor LocalTerminalHost: TerminalHost {
         case .found(let found):
             entry = found
         }
-        guard let state = await agentMessagingTargetState(for: entry.terminalID) else {
+        guard let state = await agentMessagingTargetState(for: entry.terminalID, includePending: false) else {
             return agentMessagingRefused(.targetNotFound)
         }
         switch AgentMessagingPlanner.plan(state) {
@@ -180,12 +188,20 @@ public actor LocalTerminalHost: TerminalHost {
             guard peerMessage.utf8.count <= ClaudeAgentMessageQueue.maximumMessageBytes else {
                 return agentMessagingRefused(.claudeMessageTooLarge)
             }
-            var queue = claudeMessageQueues[terminalID] ?? ClaudeAgentMessageQueue(terminal: terminalID)
+            guard let claude = terminals[terminalID]?.claudePeerState(), claude.binding.session == session,
+                  Self.acceptsPeerNotice(claude.agent) else { return agentMessagingRefused(.claudeNotBusy) }
+            var queue = claudePeerQueue(for: terminalID, binding: claude.binding)
             guard queue.append(peerMessage, session: session) else {
                 return agentMessagingRefused(.claudeQueueFull)
             }
-            claudeMessageQueues[terminalID] = queue
-            return .receipt(.init(outcome: .queued, explanation: AgentMessagingReceiptText.queuedClaude))
+            claudeMessageQueues[terminalID] = (claude.binding, queue)
+            recordPeerSender(peer, to: .init(terminal: terminalID, binding: .claude(claude.binding)))
+            return .receipt(.init(
+                outcome: .queued,
+                explanation: fresh.pendingRequest != nil
+                    || fresh.session.activity?.status.agent == .waitingForInput
+                    ? AgentMessagingReceiptText.queuedClaudePending
+                    : AgentMessagingReceiptText.queuedClaude))
         case .openCode(let terminalID, let root):
             // This singleton gate is shared with native conversation acquisition
             // and switching, so no view can appear between the final check and
@@ -196,7 +212,8 @@ public actor LocalTerminalHost: TerminalHost {
             defer { agentMessagingGate.endDelivery(root.gateKey) }
             guard records[sender]?.process.isLive == true,
                   agentMessagingSession(sender)?.process.isLive == true,
-                  let fresh = await agentMessagingTargetState(for: terminalID, delivery: root.gateKey),
+                  let fresh = await agentMessagingTargetState(for: terminalID, delivery: root.gateKey,
+                                                              includePending: false),
                   case .openCode(let currentID, let currentRoot) = AgentMessagingPlanner.plan(fresh),
                   currentID == terminalID, currentRoot == root else {
                 return agentMessagingRefused(.openCodeNotReady)
@@ -228,6 +245,7 @@ public actor LocalTerminalHost: TerminalHost {
             } catch {
                 return agentMessagingRefused(.deliveryFailed)
             }
+            recordPeerSender(peer, to: .init(terminal: terminalID, binding: .openCode(target)))
             return .receipt(.init(outcome: .submitted,
                                   explanation: AgentMessagingReceiptText.submittedOpenCode))
             #else
@@ -236,31 +254,464 @@ public actor LocalTerminalHost: TerminalHost {
         }
     }
 
+    /// Answers one exact pending request. The peer never receives provider
+    /// fields: the request ID selects a Host-owned binding, and the original
+    /// provider input is replayed only by the helper's existing one-shot socket.
+    private func agentMessagingAnswerResponse(sender: TerminalSessionID, peer: AgentMessagingPeer?, target: String,
+                                              requestID: String,
+                                              answer: AgentMessagingAnswer) async -> AgentMessagingResponse {
+        guard agentMessagingPeerAnswers else { return agentMessagingRefused(.answerDisabled) }
+        guard records[sender]?.process.isLive == true,
+              agentMessagingSession(sender)?.process.isLive == true else {
+            return agentMessagingRefused(.senderNotLive)
+        }
+        let all = await agentMessagingEntries(excluding: nil, includePending: false)
+        if case .found(let own) = AgentMessagingCatalogue.resolve(target, in: all),
+           own.terminalID == sender {
+            return agentMessagingRefused(.selfTarget)
+        }
+        let resolution = AgentMessagingCatalogue.resolve(target, in: all.filter { $0.terminalID != sender })
+        let entry: AgentMessagingCatalogueEntry
+        switch resolution {
+        case .notFound:
+            return agentMessagingRefused(.targetNotFound)
+        case .ambiguous(let candidates):
+            return agentMessagingRefused(.ambiguousTarget, candidates: candidates.map(\.peer))
+        case .found(let found):
+            entry = found
+        }
+        guard entry.terminalID != sender else { return agentMessagingRefused(.selfTarget) }
+        guard let state = await agentMessagingTargetState(for: entry.terminalID,
+                                                          includePending: false) else {
+            return agentMessagingRefused(.targetNotFound)
+        }
+        switch AgentMessagingPlanner.plan(state) {
+        case .unsupported:
+            return agentMessagingRefused(.answerUnsupported)
+        case .refused(let refusal):
+            switch refusal {
+            case .nativeViewActive, .openCodeNotReady, .openCodeRootUnavailable,
+                 .openCodeMonitoringUnavailable:
+                return agentMessagingRefused(.answerUnavailable)
+            default:
+                return agentMessagingRefused(.answerNotPending)
+            }
+        case .claudeQueue:
+            return answerClaude(sender: sender, peer: peer, terminalID: entry.terminalID, requestID: requestID,
+                                answer: answer)
+        case .openCode(let terminalID, let root):
+            return await answerOpenCode(sender: sender, peer: peer, terminalID: terminalID, root: root,
+                                        requestID: requestID, answer: answer)
+        }
+    }
+
+    private func answerClaude(sender: TerminalSessionID, peer: AgentMessagingPeer?, terminalID: TerminalSessionID,
+                              requestID: String, answer: AgentMessagingAnswer) -> AgentMessagingResponse {
+        #if canImport(Darwin)
+        guard let owner = terminals[terminalID],
+              let pending = peerClaudePending[terminalID],
+              let target = owner.claudePeerState(), target.wait == pending.requestID,
+              pending.requestID.uuidString.caseInsensitiveCompare(requestID) == .orderedSame,
+              let live = agentMessagingSession(terminalID), live.process.isLive,
+              let activity = live.activity, activity.harness == .claudeCode, !activity.ended,
+              activity.status.monitoring != .lost,
+              activity.status.boundSession == pending.session,
+              records[sender]?.process.isLive == true,
+              agentMessagingSession(sender)?.process.isLive == true else {
+            if expiredClaudeRequests.contains(requestID.lowercased()) {
+                return agentMessagingRefused(.answerExpired)
+            }
+            // A #111 permission that was admitted for the Mac viewer remains
+            // human-only. Its opaque ID is not in the catalogue, so this can
+            // only be reached by a caller that already guessed it.
+            if let owner = terminals[terminalID],
+               owner.currentClaudePermission()?.id.uuidString
+                .caseInsensitiveCompare(requestID) == .orderedSame {
+                return agentMessagingRefused(.answerHumanOnly)
+            }
+            return agentMessagingRefused(.answerNotPending)
+        }
+        guard let ingress = permissionIngress else {
+            return agentMessagingRefused(.answerExpired)
+        }
+        switch (pending.answer, answer) {
+        case (.question, .question(let fields)):
+            // Convert against the router's immutable current question set, not
+            // the ledger's earlier snapshot, and commit the exact validated
+            // QuestionAnswers the router passes back. That keeps the one-shot
+            // closure aligned with the live prompt even if the ledger is stale.
+            guard let current = owner.currentClaudeQuestion(),
+                  current.requestID == pending.requestID,
+                  current.session == pending.session else {
+                return agentMessagingRefused(.answerNotPending)
+            }
+            let currentDetail = ClaudeQuestionDetail(
+                questions: current.questions, session: current.session,
+                promptID: current.promptID)
+            guard let converted = currentDetail.questionAnswers(from: fields.fields) else {
+                return agentMessagingRefused(.answerMismatch)
+            }
+            let committed = owner.answerClaudeQuestion(requestID: pending.requestID,
+                                                       answers: converted.answers) { currentAnswers in
+                ingress.commitQuestionAnswers(pending.requestID, currentAnswers,
+                                              attempt: pending.attempt)
+            }
+            guard committed else { return agentMessagingClaudeAnswerFailure(
+                owner: owner, terminalID: terminalID, requestID: pending.requestID) }
+            peerClaudePending.removeValue(forKey: terminalID)
+            queueTargetAnswerNotice(responder: peer, target: .init(terminal: terminalID, binding: .claude(target.binding)))
+            return .receipt(.init(outcome: .submitted,
+                                  explanation: AgentMessagingReceiptText.submittedClaudeAnswer))
+        case (.permission(_, _), .allowOnce), (.permission(_, _), .deny):
+            guard let current = owner.currentClaudePermission(),
+                  current.id == pending.requestID else {
+                return agentMessagingRefused(.answerNotPending)
+            }
+            let decision: ClaudePermissionDecision = answer == .allowOnce ? .allow : .deny
+            let committed = owner.answerClaudePermission(requestID: pending.requestID,
+                                                         decision: decision) {
+                ingress.commitDecision(pending.requestID, decision, attempt: pending.attempt)
+            }
+            guard committed else { return agentMessagingClaudeAnswerFailure(
+                owner: owner, terminalID: terminalID, requestID: pending.requestID) }
+            peerClaudePending.removeValue(forKey: terminalID)
+            queueTargetAnswerNotice(responder: peer, target: .init(terminal: terminalID, binding: .claude(target.binding)))
+            return .receipt(.init(outcome: .submitted,
+                                  explanation: AgentMessagingReceiptText.submittedClaudeAnswer))
+        case (.question, _), (.permission, _):
+            return agentMessagingRefused(.answerMismatch)
+        }
+        #else
+        return agentMessagingRefused(.answerUnsupported)
+        #endif
+    }
+
+    /// A false commit after the router still owned the request has no bounded
+    /// proof that the helper got nothing. Keep that ambiguity separate from a
+    /// request that was already redeemed or expired, and never retry it here.
+    private func agentMessagingClaudeAnswerFailure(owner: HostedTerminal,
+                                                   terminalID: TerminalSessionID,
+                                                   requestID: UUID) -> AgentMessagingResponse {
+        let stillPending = owner.currentClaudePermission()?.id == requestID
+            || owner.currentClaudeQuestion()?.requestID == requestID
+        guard stillPending else {
+            if expiredClaudeRequests.contains(requestID.uuidString.lowercased()) {
+                return agentMessagingRefused(.answerExpired)
+            }
+            return agentMessagingRefused(.answerNotPending)
+        }
+        // The one write may already be on the wire. Drop the peer binding so a
+        // second answer cannot replay it; the router/GUI still owns the live
+        // request and the human path is unchanged.
+        if peerClaudePending[terminalID]?.requestID == requestID {
+            peerClaudePending.removeValue(forKey: terminalID)
+        }
+        expiredClaudeRequests.insert(requestID.uuidString.lowercased())
+        if expiredClaudeRequests.count > 256 { expiredClaudeRequests.removeFirst() }
+        return .receipt(.init(outcome: .unknown,
+                              explanation: AgentMessagingReceiptText.refusal(.answerUnknown)))
+    }
+
+    /// Best-effort, content-free target attribution. The terminal whose wait
+    /// was answered learns which peer submitted an answer; the responder is
+    /// never sent its own notice. The wording never claims provider acceptance
+    /// and never contains request, question, permission or answer data.
+    private func queueTargetAnswerNotice(responder: AgentMessagingPeer?, target: AgentMessagingPeer) {
+        guard let responder else { return }
+        Task { await self.deliverPeerNotice(from: responder, to: target, wait: nil) }
+    }
+
+    private func recordPeerSender(_ sender: AgentMessagingPeer?, to target: AgentMessagingPeer) {
+        guard agentMessagingPeerAnswers else { return }
+        // A successful send from an unsupported or no-longer-verifiable sender
+        // must not leave an older sender eligible to receive the next notice.
+        agentMessagingLastSenders.removeValue(forKey: target.terminal)?.permit.revoke()
+        if let sender {
+            agentMessagingLastSenders[target.terminal] = .init(sender: sender, target: target)
+        }
+    }
+
+    private func forgetPeerNoticeState(_ id: TerminalSessionID) {
+        for (target, last) in agentMessagingLastSenders where target == id || last.sender.terminal == id {
+            last.permit.revoke()
+            agentMessagingLastSenders.removeValue(forKey: target)
+        }
+        agentMessagingNotifiedWaits = agentMessagingNotifiedWaits.filter { $0.target.terminal != id }
+    }
+
+    private func notifyClaudeWaitStarted(for id: TerminalSessionID, request: UUID) {
+        guard let last = agentMessagingLastSenders[id],
+              let current = terminals[id]?.claudePeerState(), current.wait == request,
+              last.target.binding == .claude(current.binding) else { return }
+        let wait = AgentMessagingWaitNotice(last: last, request: request.uuidString)
+        Task { await self.deliverPeerNotice(from: last.target, to: last.sender, wait: wait) }
+    }
+
+    private func openCodeWaitStarted(_ last: AgentMessagingLastSender) async {
+        #if canImport(Darwin)
+        guard case .openCode(let target) = last.target.binding,
+              let services = openCodeServices,
+              let request = await services.agentMessagePending(for: target, until: .now + .milliseconds(200))?.noticeID else { return }
+        let wait = AgentMessagingWaitNotice(last: last, request: request)
+        await deliverPeerNotice(from: last.target, to: last.sender, wait: wait)
+        #endif
+    }
+
+    private func liveNoticePeer(_ peer: AgentMessagingPeer, receiving: Bool = false) -> Bool {
+        guard !stopped, records[peer.terminal]?.process.isLive == true else { return false }
+        switch peer.binding {
+        case .claude(let binding):
+            guard let live = terminals[peer.terminal]?.claudePeerState(), live.binding == binding else { return false }
+            return !receiving || Self.acceptsPeerNotice(live.agent)
+        #if canImport(Darwin)
+        case .openCode(let binding):
+            guard let session = agentMessagingSession(peer.terminal), session.process.isLive,
+                  let activity = session.activity, activity.harness == .opencode, !activity.ended,
+                  activity.status.monitoring == .live, activity.status.boundSession == binding.root else { return false }
+            return !receiving || Self.acceptsPeerNotice(activity.status.agent)
+        #endif
+        }
+    }
+
+    /// Local checks run after the last provider suspension. Provider facts are
+    /// observations, not a reservation against a user answering at the TUI.
+    private func admitPeerNotice(from origin: AgentMessagingPeer, to recipient: AgentMessagingPeer,
+                                 wait: AgentMessagingWaitNotice?, until deadline: ContinuousClock.Instant,
+                                 admit: () -> Bool) async -> Bool {
+        #if canImport(Darwin)
+        for peer in [origin, recipient] {
+            if case .openCode(let binding) = peer.binding {
+                guard let services = openCodeServices,
+                      await services.agentMessageTarget(for: peer.terminal,
+                          generation: binding.ticket.serviceGeneration) == binding else { return false }
+            }
+        }
+        if let wait, case .openCode(let target) = origin.binding {
+            guard let services = openCodeServices,
+                  await services.agentMessagePending(for: target, until: min(deadline, .now + .milliseconds(200)))?.noticeID
+                    == wait.request,
+                  agentMessagingSession(origin.terminal)?.activity?.status.agent == .waitingForInput else { return false }
+        }
+        #endif
+        guard ContinuousClock.now < deadline, !Task.isCancelled,
+              liveNoticePeer(origin), liveNoticePeer(recipient, receiving: true) else { return false }
+        guard let wait else { return admit() }
+        guard agentMessagingLastSenders[origin.terminal]?.permit === wait.last.permit else { return false }
+        if case .claude = origin.binding {
+            guard let current = terminals[origin.terminal]?.claudePeerState(),
+                  current.agent == .waitingForInput, current.wait?.uuidString == wait.request else { return false }
+        }
+        let key = AgentMessagingWaitNoticeKey(target: origin, request: wait.request)
+        guard agentMessagingNotifiedWaits.count < 256, agentMessagingNotifiedWaits.insert(key).inserted else { return false }
+        return admit()
+    }
+
+    /// Notices are best effort: no retry, no fan-out and never a new manual sender.
+    private func deliverPeerNotice(from origin: AgentMessagingPeer, to recipient: AgentMessagingPeer,
+                                   wait: AgentMessagingWaitNotice?) async {
+        guard agentMessagingPeerAnswers, origin.terminal != recipient.terminal else { return }
+        let message: String
+        if wait != nil {
+            message = "A terminal you messaged is waiting for a response. This notice contains no request details."
+        } else {
+            guard let entry = agentMessagingEntry(for: origin.terminal),
+                  let text = try? AgentMessagingCatalogue.peerMessage(sender: entry,
+                    message: "A peer terminal submitted an answer to a pending request in this terminal. The provider may not have accepted it; the TUI may already have answered. This notice contains no request details.") else { return }
+            message = text
+        }
+        let deadline = ContinuousClock.now + .milliseconds(1_500)
+        switch recipient.binding {
+        case .claude(let binding):
+            _ = await admitPeerNotice(from: origin, to: recipient, wait: wait, until: deadline) {
+                let append = {
+                    var queue = self.claudePeerQueue(for: recipient.terminal, binding: binding)
+                    guard queue.append(message, session: binding.session) else { return false }
+                    self.claudeMessageQueues[recipient.terminal] = (binding, queue)
+                    return true
+                }
+                #if canImport(Darwin)
+                if case .openCode(let source) = origin.binding {
+                    return source.lifetime.whileLive(append) == true
+                }
+                #endif
+                return append()
+            }
+        #if canImport(Darwin)
+        case .openCode(let target):
+            let gate = AgentMessagingDeliveryGate.Root(generation: target.ticket.serviceGeneration, session: target.root)
+            guard let services = openCodeServices, agentMessagingGate.beginDelivery(gate) else { return }
+            defer { agentMessagingGate.endDelivery(gate) }
+            let source: OpenCodeAgentMessageTarget?
+            let claudeOrigin: (HostedTerminal, TerminalStatusRouter.ClaudeBinding)?
+            switch origin.binding {
+            case .openCode(let binding):
+                source = binding
+                claudeOrigin = nil
+            case .claude(let binding):
+                guard let owner = terminals[origin.terminal] else { return }
+                source = nil
+                claudeOrigin = (owner, binding)
+            }
+            _ = try? await services.submitAgentMessage(message, to: target, attributedTo: source, admission: {
+                await self.admitPeerNotice(from: origin, to: recipient, wait: wait, until: deadline) { true }
+                    ? .open : .closed
+            }, commit: { prepared in
+                let submit = {
+                    if let wait { try wait.last.permit.submit { prepared.submit() } }
+                    else { prepared.submit() }
+                }
+                if let (owner, binding) = claudeOrigin {
+                    guard try owner.withClaudeNoticeOrigin(binding, wait: wait.flatMap { UUID(uuidString: $0.request) },
+                                                           submit: submit) else { throw OpenCodeServiceError.unavailable }
+                } else { try submit() }
+            }, until: deadline)
+        #endif
+        }
+    }
+
+    private static func acceptsPeerNotice(_ agent: AgentStatus) -> Bool {
+        agent == .working || agent == .retrying || agent == .waitingForInput
+    }
+
+    private func claudePeerQueue(for id: TerminalSessionID, binding: TerminalStatusRouter.ClaudeBinding)
+        -> ClaudeAgentMessageQueue {
+        if let queued = claudeMessageQueues[id], queued.binding == binding { return queued.queue }
+        return ClaudeAgentMessageQueue(terminal: id)
+    }
+
+    private func agentMessagingEntry(for id: TerminalSessionID) -> AgentMessagingCatalogueEntry? {
+        guard let session = agentMessagingSession(id) else { return nil }
+        let name = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let harness = session.recoveryHarness ?? session.activity?.harness ?? session.harness
+        return .init(terminalID: id,
+                     peer: .init(terminalID: id.rawValue.uuidString,
+                                 shortID: AgentMessagingCatalogue.shortID(id),
+                                 name: name.isEmpty ? harness.rawValue : name,
+                                 harness: harness, directory: session.workingDirectory,
+                                 status: .working, availability: .queues))
+    }
+
+    private func answerOpenCode(sender: TerminalSessionID, peer: AgentMessagingPeer?, terminalID: TerminalSessionID,
+                                root: AgentMessagingOpenCodeRoot, requestID: String,
+                                answer: AgentMessagingAnswer) async -> AgentMessagingResponse {
+        #if canImport(Darwin)
+        guard agentMessagingPeerAnswers else { return agentMessagingRefused(.answerDisabled) }
+        guard records[sender]?.process.isLive == true,
+              agentMessagingSession(sender)?.process.isLive == true else {
+            return agentMessagingRefused(.senderNotLive)
+        }
+        // The singleton gate is shared with native acquisition and switching.
+        // No peer answer may race an owned/acquiring view or a new generation.
+        guard agentMessagingGate.beginDelivery(root.gateKey) else {
+            return agentMessagingRefused(.nativeViewActive)
+        }
+        defer { agentMessagingGate.endDelivery(root.gateKey) }
+        guard let services = openCodeServices,
+              let fresh = await agentMessagingTargetState(for: terminalID, delivery: root.gateKey,
+                                                          includePending: false),
+              case .openCode(let currentID, let currentRoot) = AgentMessagingPlanner.plan(fresh),
+              currentID == terminalID, currentRoot == root,
+              let target = await services.agentMessageTarget(
+                for: terminalID, generation: root.serviceGeneration),
+              target.root == root.session, target.directory == root.directory else {
+            return agentMessagingRefused(.answerNotPending)
+        }
+        guard let pending = await services.agentMessagePending(
+            for: target, until: .now + .milliseconds(500)) else {
+            return agentMessagingRefused(.answerNotPending)
+        }
+        guard let pendingID = pending.requestID,
+              pendingID.caseInsensitiveCompare(requestID) == .orderedSame else {
+            return agentMessagingRefused(projectionIsHumanOnly(pending)
+                ? .answerHumanOnly : .answerNotPending)
+        }
+        guard let projection = pending.pending else {
+            return agentMessagingRefused(.answerNotPending)
+        }
+        let typed: OpenCodeAgentMessageAnswer
+        switch (projection.kind, answer) {
+        case (.question, .question(let fields)):
+            typed = .question(requestID: pendingID, fields: fields)
+        case (.permission, .allowOnce):
+            typed = .permission(requestID: pendingID, decision: .once)
+        case (.permission, .deny):
+            typed = .permission(requestID: pendingID, decision: .reject)
+        default:
+            return agentMessagingRefused(.answerMismatch)
+        }
+        guard records[sender]?.process.isLive == true,
+              agentMessagingSession(sender)?.process.isLive == true else {
+            return agentMessagingRefused(.senderNotLive)
+        }
+        do {
+            _ = try await services.answerAgentMessage(
+                typed, to: target, admission: { .open },
+                until: .now + .milliseconds(1_500))
+        } catch OpenCodeAgentAnswerError.notPending {
+            return agentMessagingRefused(.answerNotPending)
+        } catch OpenCodeAgentAnswerError.invalidAnswer {
+            return agentMessagingRefused(.answerMismatch)
+        } catch OpenCodeAgentAnswerError.alreadySubmitted {
+            return .receipt(.refused(
+                AgentMessagingReceiptText.alreadySubmittedOpenCodeAnswer))
+        } catch OpenCodeAgentAnswerError.outcomeUnknown {
+            return .receipt(.init(outcome: .unknown,
+                                  explanation: AgentMessagingReceiptText.unknownOpenCode))
+        } catch let error as OpenCodeServiceError {
+            switch error {
+            case .unavailable, .wrongGeneration, .cancelled, .startupTimedOut:
+                return agentMessagingRefused(.answerExpired)
+            default:
+                return agentMessagingRefused(.deliveryFailed)
+            }
+        } catch {
+            return agentMessagingRefused(.deliveryFailed)
+        }
+        queueTargetAnswerNotice(
+            responder: peer, target: .init(terminal: terminalID, binding: .openCode(target)))
+        return .receipt(.init(outcome: .submitted,
+                              explanation: AgentMessagingReceiptText.submittedOpenCodeAnswer))
+        #else
+        _ = sender; _ = terminalID; _ = root; _ = requestID; _ = answer
+        return agentMessagingRefused(.answerUnsupported)
+        #endif
+    }
+
+    private func projectionIsHumanOnly(_ pending: OpenCodeAgentMessagePending) -> Bool {
+        if case .humanOnlyPermission = pending { return true }
+        return false
+    }
+
     private func agentMessagingRefused(_ refusal: AgentMessagingRefusal,
                                        candidates: [AgentMessagingSession] = []) -> AgentMessagingResponse {
         .receipt(.refused(AgentMessagingReceiptText.refusal(refusal, candidates: candidates),
                           candidates: candidates))
     }
 
-    private func agentMessagingEntries(excluding sender: TerminalSessionID?) async -> [AgentMessagingCatalogueEntry] {
+    private func agentMessagingEntries(excluding sender: TerminalSessionID?,
+                                       includePending: Bool = true) async -> [AgentMessagingCatalogueEntry] {
         let sessions = sessions()
         let branches = await agentMessagingBranches(for: sessions)
         var availability: [TerminalSessionID: AgentMessagingAvailability] = [:]
+        var pending: [TerminalSessionID: AgentMessagingPending] = [:]
         for session in sessions where session.id != sender {
-            if let state = await agentMessagingTargetState(for: session.id) {
+            if let state = await agentMessagingTargetState(for: session.id, includePending: includePending) {
                 availability[session.id] = AgentMessagingPlanner.availability(state)
+                pending[session.id] = state.pendingRequest
             } else {
                 availability[session.id] = .unreceptive
             }
         }
         return AgentMessagingCatalogue.build(
             sessions: sessions, excluding: sender, branches: branches,
-            availability: { availability[$0.id] ?? .unreceptive }
+            availability: { availability[$0.id] ?? .unreceptive },
+            pending: { pending[$0.id] }
         )
     }
 
     private func agentMessagingTargetState(for id: TerminalSessionID,
-                                         delivery: AgentMessagingDeliveryGate.Root? = nil) async -> AgentMessagingTargetState? {
+                                           delivery: AgentMessagingDeliveryGate.Root? = nil,
+                                           includePending: Bool = true) async -> AgentMessagingTargetState? {
         guard let session = agentMessagingSession(id), session.process.isLive else { return nil }
         var root: AgentMessagingOpenCodeRoot?
         #if canImport(Darwin)
@@ -277,13 +728,42 @@ public actor LocalTerminalHost: TerminalHost {
             }
         }
         #endif
-        var pendingPermission = false
+        var pendingRequest: AgentMessagingPending?
+        if includePending, agentMessagingPeerAnswers, let ledger = peerClaudePending[id],
+           let owner = terminals[id] {
+            switch ledger.answer {
+            case .question:
+                if owner.currentClaudeQuestion()?.requestID == ledger.requestID {
+                    pendingRequest = ledger.pending
+                }
+            case .permission:
+                if owner.currentClaudePermission()?.id == ledger.requestID {
+                    pendingRequest = ledger.pending
+                }
+            }
+        }
+        // A #111 permission the peer cannot answer is still a waiting type. It
+        // projects only the content-free human-only marker: no request ID,
+        // summary, command, path or other provider field.
+        if includePending, pendingRequest == nil, agentMessagingPeerAnswers,
+           peerClaudePending[id] == nil,
+           let owner = terminals[id],
+           owner.currentClaudePermission() != nil {
+            pendingRequest = .humanOnlyPermission
+        }
         #if canImport(Darwin)
-        pendingPermission = pendingPermissions[id] != nil
+        if includePending, agentMessagingPeerAnswers, let root, let services = openCodeServices,
+           session.activity?.status.agent == .waitingForInput,
+           let target = await services.agentMessageTarget(
+            for: id, generation: root.serviceGeneration),
+           let pending = await services.agentMessagePending(
+            for: target, until: .now + .milliseconds(200)) {
+            pendingRequest = pending.pending
+        }
         #endif
         return AgentMessagingTargetState(
             session: session,
-            pendingPermission: pendingPermission,
+            pendingRequest: pendingRequest,
             // A reservation prevents new ownership of this exact root. Do not
             // read it back as a competing view while revalidating the target.
             nativeViewActive: root.map { $0.gateKey != delivery && !agentMessagingGate.isClear($0.gateKey) } ?? false,
@@ -454,6 +934,68 @@ public actor LocalTerminalHost: TerminalHost {
     private let agentMessagingCredentials = AgentMessagingCredentials()
     private let agentMessagingGate = AgentMessagingDeliveryGate()
     private let agentMessagingBridge: AgentMessagingHostBridge
+    /// Fixed for this Host process. Changing it requires a Host restart; no
+    /// agent-socket operation can mutate it.
+    private let agentMessagingPeerAnswers: Bool
+    /// The exact binding a successful manual peer send targeted. Wait-start
+    /// notices are only sent while that binding is still current.
+    private enum AgentMessagingPeerBinding: Hashable, Sendable {
+        case claude(TerminalStatusRouter.ClaudeBinding)
+        #if canImport(Darwin)
+        case openCode(OpenCodeAgentMessageTarget)
+        #endif
+    }
+
+    private struct AgentMessagingPeer: Hashable, Sendable {
+        let terminal: TerminalSessionID
+        let binding: AgentMessagingPeerBinding
+    }
+
+    private struct AgentMessagingLastSender: Sendable {
+        let sender: AgentMessagingPeer
+        let target: AgentMessagingPeer
+        let permit = AgentMessagingNoticePermit()
+    }
+
+    private struct AgentMessagingWaitNotice: Sendable {
+        let last: AgentMessagingLastSender
+        let request: String
+    }
+
+    /// Linearizes a newer successful manual send against the actual POST.
+    /// The flag is read and written only under this lock; submit never awaits.
+    final class AgentMessagingNoticePermit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = true
+        func revoke() { lock.withLock { current = false } }
+        #if canImport(Darwin)
+        func submit(_ action: () -> Void) throws {
+            try lock.withLock {
+                guard current else { throw OpenCodeServiceError.unavailable }
+                action()
+            }
+        }
+        #endif
+    }
+
+    private struct AgentMessagingWaitNoticeKey: Hashable {
+        let target: AgentMessagingPeer
+        let request: String
+    }
+
+    /// One entry per target terminal. A notice or failed send never replaces it.
+    private var agentMessagingLastSenders: [TerminalSessionID: AgentMessagingLastSender] = [:]
+    /// Bounded one-shot wait-start notice keys. Reaching capacity fails closed
+    /// (no more notices) rather than dropping an old de-duplication key.
+    private var agentMessagingNotifiedWaits: Set<AgentMessagingWaitNoticeKey> = []
+    /// Exact requests a peer may answer, keyed by terminal lifetime. The router
+    /// remains the source of truth for pending state; this ledger retains the
+    /// socket attempt and the narrow safe permission classification.
+    private var peerClaudePending: [TerminalSessionID: AgentMessagingPendingRequest] = [:]
+    /// Request IDs whose helper waiter already expired or disconnected. They
+    /// have no actionable peer ID in the catalogue; this only lets a late
+    /// answer report "unavailable" instead of the generic already-handled state.
+    private var expiredClaudeRequests: Set<String> = []
     /// The dedicated listener path is published only after a successful bind.
     /// A bind failure leaves the Host and every terminal healthy without
     /// advertising a dead endpoint.
@@ -465,7 +1007,7 @@ public actor LocalTerminalHost: TerminalHost {
     private var agentMessagingServer: AgentMessagingServer?
     #endif
     /// Bounded per-terminal Claude FIFOs. A queue is a receipt, never delivery.
-    private var claudeMessageQueues: [TerminalSessionID: ClaudeAgentMessageQueue] = [:]
+    private var claudeMessageQueues: [TerminalSessionID: (binding: TerminalStatusRouter.ClaudeBinding, queue: ClaudeAgentMessageQueue)] = [:]
     private var locator: (shell: String, environment: [String: String], value: HarnessLocator)?
     private var lookupOwners: [UUID: HarnessLocator] = [:]
     private var stoppingIfIdle = false
@@ -631,6 +1173,15 @@ public actor LocalTerminalHost: TerminalHost {
         self.init(configuration: configuration, monitorSession: .shared, generation: generation)
     }
 
+    /// The service consumes the launch policy before constructing the Host. The
+    /// explicit environment lets it keep the rest of its own environment from
+    /// becoming a PTY/saved-launch inheritance path for that opt-in.
+    public init(configuration: HostConfiguration, environment: [String: String],
+                generation: UUID = UUID()) {
+        self.init(configuration: configuration, monitorSession: .shared,
+                  generation: generation, environment: environment)
+    }
+
     init(configuration: HostConfiguration, monitorSession: URLSession, generation: UUID = UUID(),
          environment: [String: String] = ProcessInfo.processInfo.environment,
          repositoryExecutable: URL = URL(fileURLWithPath: "/usr/bin/git"),
@@ -641,8 +1192,14 @@ public actor LocalTerminalHost: TerminalHost {
          captureOpenCodeService: @escaping @Sendable (OpenCodeRuntime, [String: String], String) throws -> OpenCodeServiceSnapshot = {
              try OpenCodeServiceSnapshot.capture(runtime: $0, environment: $1, workingDirectory: $2, until: .now + .seconds(2))
          }) {
-        repositoryService = RepositoryService(runner: GitCommandRunner(executable: repositoryExecutable, environment: environment))
-        baseEnvironment = environment
+        // The opt-in is consumed at the Host launch boundary. Strip it again
+        // here so tests and embedded Hosts cannot turn the process environment
+        // into a PTY or saved-launch inheritance path.
+        var sanitizedEnvironment = environment
+        _ = AgentMessagingOperatorPolicy.consumePeerAnswers(environment: &sanitizedEnvironment)
+        repositoryService = RepositoryService(runner: GitCommandRunner(
+            executable: repositoryExecutable, environment: sanitizedEnvironment))
+        baseEnvironment = sanitizedEnvironment
         processGeneration = generation
         self.monitorSession = monitorSession
         self.loginShell = loginShell
@@ -650,6 +1207,7 @@ public actor LocalTerminalHost: TerminalHost {
         self.captureOpenCodeService = captureOpenCodeService
         let messagingBridge = AgentMessagingHostBridge()
         self.agentMessagingBridge = messagingBridge
+        self.agentMessagingPeerAnswers = configuration.agentMessagingPeerAnswers
         launchHook = configuration.hookExecutable
         let controlRoutes = OpenCodeControlRoutes()
         self.controlRoutes = controlRoutes
@@ -835,35 +1393,141 @@ public actor LocalTerminalHost: TerminalHost {
             await admitClaudeStop(stop, request: request, attempt: attempt, acknowledge: acknowledge)
             return
         }
-        guard let viewer = permissionWatchers.values.first(where: { $0.watch.terminal == terminalID && $0.watch.isLive }),
-              let owner = terminals[terminalID],
-              let detail = ClaudePermissionPayload.parse(request.envelope.payload)
-        else { return }
+        // AskUserQuestion and the narrow #111 permission paths share the same
+        // one-shot helper socket but never redeem each other.
+        if let question = ClaudeQuestionPayload.parse(request.envelope.payload) {
+            await admitClaudeQuestion(question, request: request, attempt: attempt,
+                                      acknowledge: acknowledge)
+            return
+        }
+        guard let detail = ClaudePermissionPayload.parse(request.envelope.payload),
+              let owner = terminals[terminalID] else { return }
+        let viewer = permissionWatchers.values.first(where: {
+            $0.watch.terminal == terminalID && $0.watch.isLive
+        })
+        let safe = agentMessagingPeerAnswers
+            ? AgentMessagingSafePermission.parse(request.envelope.payload) : nil
+        // A permission with neither a Mac viewer nor the operator's safe subset
+        // is the TUI's; no ACK, no peer-visible ID, no provider detail.
+        guard viewer != nil || safe != nil else { return }
         let event = ClaudeManagedEvent(
             session: detail.session, transcriptPath: nil,
             payload: .permissionRequest(promptID: detail.promptID))
-        // Status and permission frames arrive on different sockets. Give the prior
-        // prompt a bounded handoff without switching viewers or retrying an ACK.
+        if let viewer {
+            // Status and permission frames arrive on different sockets. Give the
+            // prior prompt a bounded handoff without switching viewers or
+            // retrying an ACK.
+            let deadline = ContinuousClock.now + .milliseconds(140)
+            while true {
+                guard !stopped, viewer.watch.isLive, terminals[terminalID] === owner else { return }
+                var attemptedACK = false
+                if owner.offerClaudePermission(requestID: request.requestID, event: event, detail: detail,
+                                               acknowledge: {
+                    attemptedACK = true
+                    return viewer.watch.whileLive(acknowledge)
+                }) { break }
+                guard !attemptedACK, ContinuousClock.now < deadline else { return }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            if let old = pendingPermissions[terminalID] { clearPermission(old.id, terminal: terminalID) }
+            guard viewer.watch.isLive, let current = owner.currentClaudePermission(),
+                  current.id == request.requestID else {
+                owner.revokeClaudePermission(requestID: request.requestID)
+                permissionIngress?.revoke(request.requestID, attempt: attempt)
+                return
+            }
+            pendingPermissions[terminalID] = (current.id, attempt, viewer.watch)
+            viewer.continuation.yield(current)
+        } else {
+            // No Mac watch: only the operator-enabled exact allowlist may be
+            // admitted for a peer. The provider's original input is untouched;
+            // this path only chooses whether the peer may decide it. Reject an
+            // uncredentialed same-UID spoof before ACK or any router state.
+            guard admitsPeerOnlyRequest(request, terminalID: terminalID) else { return }
+            let deadline = ContinuousClock.now + .milliseconds(140)
+            while true {
+                guard !stopped, terminals[terminalID] === owner else { return }
+                var attemptedACK = false
+                if owner.offerClaudePermission(requestID: request.requestID, event: event,
+                                               detail: detail, acknowledge: {
+                    attemptedACK = true
+                    return acknowledge()
+                }) { break }
+                guard !attemptedACK, ContinuousClock.now < deadline else {
+                    owner.revokeClaudePermission(requestID: request.requestID)
+                    permissionIngress?.revoke(request.requestID, attempt: attempt)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            guard owner.currentClaudePermission()?.id == request.requestID else {
+                owner.revokeClaudePermission(requestID: request.requestID)
+                permissionIngress?.revoke(request.requestID, attempt: attempt)
+                return
+            }
+        }
+        if let safe, admitsPeerOnlyRequest(request, terminalID: terminalID) {
+            // A Mac viewer keeps the ordinary #111 wait even when the frame
+            // lacks a credential, but only a credential-bearing frame may add
+            // the new peer-answerable ledger.
+            expiredClaudeRequests.remove(request.requestID.uuidString.lowercased())
+            peerClaudePending[terminalID] = AgentMessagingPendingRequest(
+                terminal: terminalID, requestID: request.requestID, attempt: attempt,
+                session: detail.session, promptID: detail.promptID,
+                answer: .permission(detail: detail, safe: safe))
+        }
+        // The unchanged #111 path can still admit a human-only permission.
+        // Only a launch-authenticated observation may trigger a peer notice.
+        if agentMessagingPeerAnswers, admitsPeerOnlyRequest(request, terminalID: terminalID) {
+            notifyClaudeWaitStarted(for: terminalID, request: request.requestID)
+        }
+    }
+
+    /// Admits a typed question without requiring a Mac watch. The helper must
+    /// stay connected for the complete first-writer answer, but the Mac viewer
+    /// is not the authority for a question.
+    /// Peer-only question/safe-permission state is created from an untrusted
+    /// same-UID socket. It must prove this exact terminal launch, not just know
+    /// the socket path and terminal ID. The Mac-viewer #111 path keeps its
+    /// existing no-credential admission and 30-second human response.
+    private func admitsPeerOnlyRequest(_ request: ClaudePermissionIngress.Request,
+                                       terminalID: TerminalSessionID) -> Bool {
+        guard request.isValidLaunchCredential, let credential = request.launchCredential,
+              case .success(let authorized) = agentMessagingAuthorizeTerminal(
+                id: terminalID.rawValue.uuidString, credential: credential),
+              authorized == terminalID else { return false }
+        return true
+    }
+
+    private func admitClaudeQuestion(_ detail: ClaudeQuestionDetail,
+                                     request: ClaudePermissionIngress.Request, attempt: UUID,
+                                     acknowledge: @Sendable () -> Bool) async {
+        let terminalID = request.envelope.terminalID
+        guard agentMessagingPeerAnswers, admitsPeerOnlyRequest(request, terminalID: terminalID),
+              !stopped, let owner = terminals[terminalID] else { return }
+        let event = ClaudeManagedEvent(
+            session: detail.session, transcriptPath: nil,
+            payload: .questionRequest(promptID: detail.promptID))
+        // The status frame and the permission frame arrive on different sockets.
+        // Give the prior prompt a bounded handoff without inventing a watch.
         let deadline = ContinuousClock.now + .milliseconds(140)
         while true {
-            guard !stopped, viewer.watch.isLive, terminals[terminalID] === owner else { return }
+            guard !stopped, terminals[terminalID] === owner else { return }
             var attemptedACK = false
-            if owner.offerClaudePermission(requestID: request.requestID, event: event, detail: detail,
-                                           acknowledge: {
+            if owner.offerClaudeQuestion(requestID: request.requestID, event: event,
+                                         detail: detail, acknowledge: {
                 attemptedACK = true
-                return viewer.watch.whileLive(acknowledge)
+                return acknowledge()
             }) { break }
             guard !attemptedACK, ContinuousClock.now < deadline else { return }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        if let old = pendingPermissions[terminalID] { clearPermission(old.id, terminal: terminalID) }
-        guard viewer.watch.isLive, let current = owner.currentClaudePermission(), current.id == request.requestID else {
-            owner.revokeClaudePermission(requestID: request.requestID)
-            permissionIngress?.revoke(request.requestID, attempt: attempt)
-            return
-        }
-        pendingPermissions[terminalID] = (current.id, attempt, viewer.watch)
-        viewer.continuation.yield(current)
+        guard owner.currentClaudeQuestion()?.requestID == request.requestID else { return }
+        expiredClaudeRequests.remove(request.requestID.uuidString.lowercased())
+        peerClaudePending[terminalID] = AgentMessagingPendingRequest(
+            terminal: terminalID, requestID: request.requestID, attempt: attempt,
+            session: detail.session, promptID: detail.promptID, answer: .question(detail))
+        notifyClaudeWaitStarted(for: terminalID, request: request.requestID)
     }
 
     /// A Stop may hand one already-queued item back through the same validated
@@ -886,44 +1550,80 @@ public actor LocalTerminalHost: TerminalHost {
               authorized == terminalID,
               !stopped, event.stopHookActive == false,
               let owner = terminals[terminalID],
-              pendingPermissions[terminalID] == nil,
               let ingress = permissionIngress,
-              var queue = claudeMessageQueues[terminalID],
-              queue.count > 0, queue.session == event.session else { return }
+              var queued = claudeMessageQueues[terminalID],
+              queued.queue.count > 0, queued.binding.session == event.session else { return }
         // The Host actor owns the FIFO; the terminal queue owns rebind and
         // permission state. Hold both through the continuation submission.
-        let dequeued = owner.withCurrentClaudeStopSession(event.session) {
+        let result = owner.withCurrentClaudeStopSession(event, binding: queued.binding) {
             guard acknowledge() else { return false }
-            guard let message = queue.dequeue(for: event, terminal: terminalID,
-                                              isLiveLaunch: true, hasPendingPermission: false) else {
+            guard let message = queued.queue.dequeue(for: event, terminal: terminalID,
+                                              isLiveLaunch: true, hasPendingRequest: false) else {
                 ingress.revoke(request.requestID, attempt: attempt)
                 return false
             }
             _ = ingress.commitStopContinuation(request.requestID, .init(reason: message), attempt: attempt)
             return true
         }
-        if dequeued { claudeMessageQueues[terminalID] = queue }
+        if let cleared = result.clearedRequestID {
+            // The authenticated Stop is the provider's own resolution of this
+            // exact wait. Release the peer helper and GUI waiter with the exact
+            // request; never touch a different current wait.
+            if peerClaudePending[terminalID]?.requestID == cleared {
+                revokePeerClaudePending(terminalID, requestID: cleared)
+            }
+            if pendingPermissions[terminalID]?.id == cleared {
+                clearPermission(cleared, terminal: terminalID)
+            }
+        }
+        if result.dequeued { claudeMessageQueues[terminalID] = queued }
     }
 
     private func claudePermissionConnectionClosed(_ request: ClaudePermissionIngress.Request, attempt: UUID) {
         let terminal = request.envelope.terminalID
+        if let pending = peerClaudePending[terminal],
+           pending.requestID == request.requestID, pending.attempt == attempt {
+            revokePeerClaudePending(terminal, requestID: request.requestID)
+            // A peer-only waiter has no #111 GUI entry to clear. Retire the
+            // router's answerable wait with this exact request/attempt so the
+            // catalogue and a later prompt do not keep a dead helper visible.
+            terminals[terminal]?.revokeClaudePermission(requestID: request.requestID)
+            expiredClaudeRequests.insert(request.requestID.uuidString.lowercased())
+            if expiredClaudeRequests.count > 256 { expiredClaudeRequests.removeFirst() }
+        }
         guard pendingPermissions[terminal]?.attempt == attempt else { return }
         terminals[terminal]?.revokeClaudePermission(requestID: request.requestID)
         clearPermission(request.requestID, terminal: terminal)
     }
 
     private func claudePermissionChanged(_ change: ClaudePermissionChange, terminal: TerminalSessionID) {
-        guard case let .cleared(id) = change,
-              pendingPermissions[terminal]?.id == id,
-              terminals[terminal]?.currentClaudePermission()?.id != id else { return }
+        guard case let .cleared(id) = change else { return }
+        if peerClaudePending[terminal]?.requestID == id {
+            revokePeerClaudePending(terminal, requestID: id)
+        }
+        guard pendingPermissions[terminal]?.id == id,
+              terminals[terminal]?.currentClaudePermission()?.id != id,
+              terminals[terminal]?.currentClaudeQuestion()?.requestID != id else { return }
         clearPermission(id, terminal: terminal)
     }
 
     private func clearPermission(_ requestID: UUID, terminal: TerminalSessionID) {
+        if peerClaudePending[terminal]?.requestID == requestID {
+            revokePeerClaudePending(terminal, requestID: requestID)
+        }
         guard let pending = pendingPermissions[terminal], pending.id == requestID else { return }
         pendingPermissions.removeValue(forKey: terminal)
         permissionIngress?.revoke(requestID, attempt: pending.attempt)
         permissionWatchers[ObjectIdentifier(pending.watch)]?.continuation.yield(nil)
+    }
+
+    /// Drops an expired/superseded peer-answer waiter and releases the helper
+    /// with the exact stored attempt. The server's one-shot claim makes this a
+    /// no-op after a successful answer; it never changes #111's GUI path.
+    private func revokePeerClaudePending(_ terminal: TerminalSessionID, requestID: UUID) {
+        guard let pending = peerClaudePending.removeValue(forKey: terminal),
+              pending.requestID == requestID else { return }
+        permissionIngress?.revoke(requestID, attempt: pending.attempt)
     }
 
     func removePermissionWatcher(_ watch: ClaudePermissionWatch) {
@@ -2340,6 +3040,9 @@ public actor LocalTerminalHost: TerminalHost {
         if let shutdownTask { await shutdownTask.value; return }
         guard !stopped else { return }
         stopped = true
+        for last in agentMessagingLastSenders.values { last.permit.revoke() }
+        agentMessagingLastSenders.removeAll()
+        agentMessagingNotifiedWaits.removeAll()
         let task = Task { await self.performShutdown() }
         shutdownTask = task
         await task.value
@@ -2375,6 +3078,8 @@ public actor LocalTerminalHost: TerminalHost {
         observations.removeAll()
         agentMessagingCredentials.removeAll()
         claudeMessageQueues.removeAll()
+        peerClaudePending.removeAll()
+        expiredClaudeRequests.removeAll()
         terminals.removeAll()
         records.removeAll()
         for subscriber in subscribers.values { subscriber.continuation.finish() }
@@ -2728,9 +3433,17 @@ public actor LocalTerminalHost: TerminalHost {
             sourceStamps[session.id] = stamp
         }
         guard let current = records[session.id] else { return }
+        if previous.activity?.status.agent != .waitingForInput,
+           current.activity?.status.agent == .waitingForInput,
+           current.activity?.harness == .opencode,
+           let last = agentMessagingLastSenders[session.id] {
+            Task { await self.openCodeWaitStarted(last) }
+        }
         if previous.process.isLive, !current.process.isLive {
             agentMessagingCredentials.revoke(session.id)
             claudeMessageQueues.removeValue(forKey: session.id)
+            peerClaudePending.removeValue(forKey: session.id)
+            forgetPeerNoticeState(session.id)
             #if canImport(Darwin)
             openCodeServices?.executionPublications.retire(session.id)
             #endif
@@ -2751,6 +3464,8 @@ public actor LocalTerminalHost: TerminalHost {
     private func remove(_ id: TerminalSessionID) {
         agentMessagingCredentials.revoke(id)
         claudeMessageQueues.removeValue(forKey: id)
+        peerClaudePending.removeValue(forKey: id)
+        forgetPeerNoticeState(id)
         controlRoutes.remove(id)
         routes.remove(id)
         observations.removeValue(forKey: id)?.cancel()

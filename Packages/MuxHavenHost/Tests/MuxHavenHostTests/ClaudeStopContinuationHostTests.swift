@@ -169,16 +169,16 @@ struct ClaudeStopContinuationHostTests {
 
             // A missing or mismatched credential never ACKs and never dequeues.
             stage = "missingCredential"
-            #expect(try stop(sessionA, promptID: "p2", credential: nil).kind == .unavailable)
+            #expect(try stop(sessionA, promptID: "p1", credential: nil).kind == .unavailable)
             stage = "mismatchedCredential"
-            #expect(try stop(sessionA, promptID: "p2", credential: senderToken).kind == .unavailable)
+            #expect(try stop(sessionA, promptID: "p1", credential: senderToken).kind == .unavailable)
             stage = "stillQueued"
             let stillQueued = await queue("still queued")
             #expect(stillQueued.receipt?.outcome == .queued)
 
             // The current launch credential and current session deliver exactly one.
             stage = "deliver"
-            let delivered = try stop(sessionA, promptID: "p3", credential: claudeToken)
+            let delivered = try stop(sessionA, promptID: "p1", credential: claudeToken)
             #expect(delivered.kind == .stop)
             #expect(delivered.continuation?.reason.contains("first peer message") == true)
 
@@ -207,12 +207,14 @@ struct ClaudeStopContinuationHostTests {
             stage = "queueNewSession"
             #expect(await queue("new session message").receipt?.outcome == .queued)
             stage = "deliverNewSession"
-            let next = try stop(sessionB, promptID: "p5", credential: claudeToken)
+            let next = try stop(sessionB, promptID: "p4", credential: claudeToken)
             #expect(next.kind == .stop)
             #expect(next.continuation?.reason.contains("new session message") == true)
 
             // One Stop is one shot: a replay cannot consume the next queued item.
             stage = "queueTwo"
+            try sendStatus(sessionB, "UserPromptSubmit", ["prompt": "Next turn", "prompt_id": "p6"])
+            try await waitForQueueable()
             #expect(await queue("one").receipt?.outcome == .queued)
             #expect(await queue("two").receipt?.outcome == .queued)
             stage = "oneShotFirst"
@@ -221,6 +223,9 @@ struct ClaudeStopContinuationHostTests {
             stage = "oneShotReplay"
             #expect(try stop(sessionB, promptID: "p6", credential: claudeToken).kind == .unavailable)
             stage = "oneShotSecond"
+            try sendStatus(sessionB, "UserPromptSubmit", ["prompt": "Newer turn", "prompt_id": "p7"])
+            try await waitForQueueable()
+            #expect(try stop(sessionB, promptID: "p6", credential: claudeToken).kind == .unavailable)
             let second = try stop(sessionB, promptID: "p7", credential: claudeToken)
             #expect(second.continuation?.reason.contains("\"two\"") == true)
         } catch {

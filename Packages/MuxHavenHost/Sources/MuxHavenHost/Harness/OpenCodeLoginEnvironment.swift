@@ -63,7 +63,8 @@ enum OpenCodeLoginEnvironment {
                                         cancellation: CaptureCancellation) -> Result<[String: String], Failure> {
         guard let executable = HarnessLocator.executableURL(shell) else { return .failure(.invalidShell) }
         guard !directory.isEmpty, !directory.utf8.contains(0) else { return .failure(.spawnFailed) }
-        let environment = ProcessInfo.processInfo.environment
+        let environment = AgentMessagingOperatorPolicy.removingPeerAnswers(
+            from: ProcessInfo.processInfo.environment)
         guard environment.allSatisfy({ !$0.key.isEmpty && !$0.key.contains("=") &&
             !$0.key.utf8.contains(0) && !$0.value.utf8.contains(0) }) else { return .failure(.invalidEnvironment) }
         guard !cancellation.isCancelled else { return .failure(.cancelled) }

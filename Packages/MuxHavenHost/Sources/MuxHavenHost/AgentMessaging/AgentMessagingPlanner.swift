@@ -15,7 +15,9 @@ struct AgentMessagingOpenCodeRoot: Equatable, Sendable {
 /// Everything the Host can prove about a delivery target at one observation.
 struct AgentMessagingTargetState: Equatable, Sendable {
     let session: TerminalSession
-    let pendingPermission: Bool
+    /// The exact pending request, already filtered by operator policy. It never
+    /// carries raw provider input: only the bounded peer projection.
+    let pendingRequest: AgentMessagingPending?
     let nativeViewActive: Bool
     let openCodeRoot: AgentMessagingOpenCodeRoot?
 
@@ -32,7 +34,6 @@ enum AgentMessagingRefusal: String, Equatable, Sendable {
     case messageTooLarge
     case invalidSender
     case senderNotLive
-    case pendingPermission
     case claudeNotBusy
     case noVerifiedClaudeSession
     case claudeComposerUnverified
@@ -44,6 +45,16 @@ enum AgentMessagingRefusal: String, Equatable, Sendable {
     case nativeViewActive
     case deliveryUnavailable
     case deliveryFailed
+    case selfTarget
+    case answerDisabled
+    case answerNotFound
+    case answerNotPending
+    case answerExpired
+    case answerMismatch
+    case answerHumanOnly
+    case answerUnknown
+    case answerUnsupported
+    case answerUnavailable
 }
 
 enum AgentMessagingPlan: Equatable, Sendable {
@@ -77,7 +88,6 @@ enum AgentMessagingPlanner {
     }
 
     private static func claudePlan(_ state: AgentMessagingTargetState) -> AgentMessagingPlan {
-        guard !state.pendingPermission else { return .refused(.pendingPermission) }
         guard let activity = state.session.activity, activity.harness == .claudeCode, !activity.ended,
               activity.status.monitoring != .lost else {
             return .refused(.claudeComposerUnverified)
@@ -87,7 +97,11 @@ enum AgentMessagingPlanner {
             guard let session = activity.status.boundSession else { return .refused(.noVerifiedClaudeSession) }
             return .claudeQueue(terminalID: state.session.id, session: session)
         case .waitingForInput:
-            return .refused(.pendingPermission)
+            // A permission or question wait is still a live, session-bound turn.
+            // Queueing must not dismiss it; the next eligible Stop delivers only
+            // after the wait has cleared.
+            guard let session = activity.status.boundSession else { return .refused(.noVerifiedClaudeSession) }
+            return .claudeQueue(terminalID: state.session.id, session: session)
         default:
             // The Host cannot prove an empty composer in an idle managed TUI.
             return .refused(.claudeComposerUnverified)
@@ -140,10 +154,8 @@ enum AgentMessagingReceiptText {
             return "Not sent — the sender terminal identity is invalid."
         case .senderNotLive:
             return "Not sent — the sender terminal is no longer live."
-        case .pendingPermission:
-            return "Not sent — Claude is waiting for permission."
         case .claudeNotBusy:
-            return "Not sent — the Claude session is not in a verified busy turn."
+            return "Not sent — the Claude session is not a verified live turn."
         case .noVerifiedClaudeSession:
             return "Not sent — no verified Claude session is bound to this terminal."
         case .claudeComposerUnverified:
@@ -164,12 +176,42 @@ enum AgentMessagingReceiptText {
             return "Not sent — the verified delivery transport is unavailable."
         case .deliveryFailed:
             return "Not sent — the delivery request failed."
+        case .selfTarget:
+            return "Not answered — a terminal cannot answer its own request."
+        case .answerDisabled:
+            return "Not answered — peer answers are disabled by Host launch policy."
+        case .answerNotFound:
+            return "Not answered — no matching pending request was found on the target."
+        case .answerNotPending:
+            return "Not answered — that request is no longer pending."
+        case .answerExpired:
+            return "Not answered — the request expired or its helper is no longer available."
+        case .answerMismatch:
+            return "Not answered — the answer does not match the pending request."
+        case .answerHumanOnly:
+            return "Not answered — this permission is reserved for the human."
+        case .answerUnknown:
+            return "Answer outcome unknown — the answer may have been delivered. Do not retry automatically."
+        case .answerUnsupported:
+            return "Not answered — this pending request cannot be answered from the agent socket."
+        case .answerUnavailable:
+            return "Not answered — the target is not currently answerable from the agent socket."
         }
     }
 
     static let queuedClaude = "Queued — not delivered. The matching Claude Stop hook may deliver it once."
+    /// The target has an active wait. The message is still only a bounded queue
+    /// receipt, and the wait is never dismissed by this path.
+    static let queuedClaudePending = "Queued — not delivered. Claude is waiting for a response; the message remains queued until a later eligible Stop."
     static let submittedOpenCode = "Submitted to OpenCode — acknowledgement is not proof of a reply or a completed turn."
     static let unknownOpenCode = "Delivery is unknown — the OpenCode request was sent, but the Host did not receive a bounded result. Do not retry automatically."
+    /// A provider answer is transport submission. The TUI may already have won
+    /// in Claude before the helper socket write; the Host cannot prove otherwise.
+    static let submittedClaudeAnswer = "Submitted to Claude — transport acceptance only. The TUI may already have answered this request."
+    static let submittedOpenCodeAnswer = "Submitted to OpenCode — acknowledgement is not proof that the TUI did not already answer."
+    /// A second CLI attempt for the same exact request is refused without a
+    /// second POST, while still disclosing that the first attempt was submitted.
+    static let alreadySubmittedOpenCodeAnswer = "Not sent again — this exact request was already submitted by this Host. The prior submission remains the only attempt."
     /// The listener stopped waiting for its bounded handler. The request may
     /// already have been delivered, so this is never reported as a refusal.
     static let unknownHostTimeout = "Delivery is unknown — the Host stopped waiting for the messaging handler. The request may have been delivered. Do not retry automatically."

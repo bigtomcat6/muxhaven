@@ -139,6 +139,8 @@ Run these commands from the repository root, selecting the rows that apply:
 ## Commits, PRs and evidence
 
 - Use the repository's conventional commit/title style, such as `fix(status): reject stale session evidence` or `docs: clarify agent verification`.
+- Once `main` has `.github/mergespan.toml`, pull requests land through the MergeSpan merge queue. Use the `mergespan-pr` skill (and `mergespan-usage` for queue behavior) when installed in the current harness. Without them: open the pull request ready for review, wait for its CI to pass, finish all pushes, then add the `queue` label (or comment `@mergespan queue`) and wait until MergeSpan squash-merges it. If MergeSpan removes the label, its comment says why; fix that, then add the label again.
+- While MergeSpan is enabled, never run `gh pr merge` or enable auto-merge on a same-repository pull request; this overrides any general instruction to auto-merge. Fork pull requests are not queued; the maintainer merges them. Add `urgent` only when the maintainer asks.
 - Describe the concrete problem, resulting behavior and relevant validation. Separate automated tests, native runtime checks, real-provider evidence and remaining human acceptance.
 - Never claim a build or test passed without executing it and inspecting its output in that environment. Report checks skipped or blocked and why; do not generalize a focused check into full acceptance.
 - Keep README and PR claims aligned with implementation and evidence. Link the relevant design or acceptance report instead of copying changing release status into this guide.
