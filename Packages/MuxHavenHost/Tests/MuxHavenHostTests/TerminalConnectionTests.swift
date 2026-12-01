@@ -82,6 +82,7 @@ struct TerminalConnectionTests {
     final class UpdateLog {
         var updates: [PresentationUpdate] = []
         var attachments: [UUID?] = []
+        var streamClosed = 0
     }
 
     final class InputByteCounts: @unchecked Sendable {
@@ -139,6 +140,28 @@ struct TerminalConnectionTests {
         connection.close(); try await eventually { await host.calls.last == .detach(host.attachmentID) }
         #expect(log.attachments.last == .some(nil))
         #expect(!log.updates.contains(.synchronization(false)), "Client lifecycle never reaches the terminal renderer")
+    }
+
+    @Test @MainActor func unexpectedStreamEndIsReportedSeparatelyFromSynchronizationLossOrClose() async throws {
+        let host = RecordingHost(), log = UpdateLog()
+        let connection = TerminalConnection(host: host, terminalID: terminalID,
+            onAttachment: { log.attachments.append($0) },
+            onStreamClosed: { log.streamClosed += 1 }) { update in
+            log.updates.append(update)
+        }
+        host.feed.yield(.bytes([1]))
+        try await eventually { log.updates == [.bytes([1])] }
+
+        host.feed.yield(.synchronization(false))
+        try await eventually { log.attachments == [host.attachmentID, nil] }
+        #expect(log.streamClosed == 0, "A synchronization loss keeps the stream open")
+
+        host.feed.finish()
+        try await eventually { log.streamClosed == 1 }
+
+        connection.close()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(log.streamClosed == 1, "A client close must not report a transport loss")
     }
 
     @Test func messagesSentBeforeAttachWaitForIt() async throws {
