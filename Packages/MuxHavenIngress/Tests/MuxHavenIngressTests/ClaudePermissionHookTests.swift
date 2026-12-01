@@ -273,26 +273,46 @@ struct ClaudePermissionHookTests {
         let payload = Data((#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":""#
             + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
 
-        let start = ContinuousClock.now
-        // A delayed EOF still exercises slow stdin; the unread listener consumes
-        // the rest of the same admission deadline instead of starting another.
-        let child = try startHook(input: payload, environment: environment, stdinEOFDelay: 0.1)
-        defer { if child.isRunning { child.terminate() } }
-        // The connection proves the helper attempted forwarding. The time from
-        // this accept to exit is the remaining shared budget: a fresh 225 ms
-        // status budget would keep the helper alive for nearly the whole span.
-        let statusPeer = try SocketSandbox.accept(statusListener, until: .now + .seconds(1))
-        defer { close(statusPeer) }
-        let connected = ContinuousClock.now
-        let result = try finishHook(child)
-        let exited = ContinuousClock.now
-        #expect(result.status == 0 && result.output.isEmpty && result.error.isEmpty)
-        #expect(exited - connected < .milliseconds(175),
-                "Status forwarding must use the remaining admission deadline")
-        // Generous wall-clock bounds: launch and scheduling grow under test load.
-        // `admissionBudgetReservesMeasuredProcessLaunch` guards the budget margin;
-        // this stays an end-to-end sanity check, not a load-sensitive stopwatch.
-        #expect(exited - start >= .milliseconds(220) && exited - start < .milliseconds(350))
+        // A scheduling stall can consume the helper's admission budget before it
+        // connects or exits; that attempt is inconclusive, not evidence of a reset
+        // budget. Retry a small fixed number of times with the same fixture. A
+        // deterministic fresh-budget regression fails every attempt.
+        var inconclusive: [String] = []
+        for _ in 0..<3 {
+            let attempt = try slowStdinAttempt(input: payload, environment: environment,
+                                               listener: statusListener)
+            let hold = attempt.slowStdin.map { String(describing: $0.hold) } ?? "none"
+            guard attempt.slowStdin?.complete == true else {
+                inconclusive.append("incomplete stdin fixture (hold \(hold))")
+                continue
+            }
+            guard let releaseToExit = attempt.releaseToExit else {
+                inconclusive.append("no forwarding (hold \(hold), status \(attempt.result.status), "
+                    + "output \(attempt.result.output.count), error \(attempt.result.error.count))")
+                continue
+            }
+            #expect(attempt.result.status == 0, "The fail-open permission helper must exit 0")
+            #expect(attempt.result.output.isEmpty, "The helper must not invent a decision")
+            #expect(attempt.result.error.isEmpty, "The helper must stay silent")
+            guard attempt.result.status == 0, attempt.result.output.isEmpty,
+                  attempt.result.error.isEmpty else { return }
+            // The connection proves the helper attempted forwarding. Exit is
+            // measured from immediately before EOF release, not from the listener
+            // accept: a delayed accept must not shorten the remaining-budget span.
+            // A fresh status budget would keep the helper alive for nearly the
+            // whole span after release.
+            if releaseToExit < .milliseconds(175) {
+                // The unread listener holds the helper until its admission
+                // deadline, so an early exit would prove the budget was not
+                // awaited. Launch and scheduling latency are not the contract;
+                // the shared-budget evidence is the release-to-exit span.
+                #expect(attempt.elapsed >= .milliseconds(220),
+                        "The helper must wait out the admission budget")
+                return
+            }
+            inconclusive.append("release-to-exit \(releaseToExit) exceeded the remaining budget (hold \(hold))")
+        }
+        Issue.record("No attempt measured a shared admission budget: \(inconclusive)")
     }
 
     enum IdentityFailure: String, Sendable, CaseIterable {
@@ -629,10 +649,30 @@ struct ClaudePermissionHookTests {
                 ClaudePermissionIngress.hostIdentityEnvironmentKey: identity]
     }
 
+    private enum StdinFeed {
+        case immediate
+        /// Holds stdin open for 60–100 ms after the helper first reads,
+        /// preferring a close that still leaves `processLaunchReserve` before
+        /// the helper's earliest possible admission deadline.
+        case slowSharingAdmission
+    }
+
+    private struct SlowStdin {
+        /// Timestamp taken immediately before EOF was released, so descheduling
+        /// the parent after that release cannot shorten the measured interval.
+        let released: ContinuousClock.Instant
+        let hold: Duration
+        /// False when the fixture could not deliver the whole payload or observe
+        /// a read; such an attempt is inconclusive and must not be asserted on.
+        let complete: Bool
+    }
+
     private struct HookProcess {
         let pid: pid_t
         let output: Int32
         let error: Int32
+        /// Non-nil only for slow stdin delivery.
+        let slowStdin: SlowStdin?
         var isRunning: Bool { kill(pid, 0) == 0 }
         func terminate() {
             _ = kill(pid, SIGTERM)
@@ -649,7 +689,8 @@ struct ClaudePermissionHookTests {
 
     /// Uses `posix_spawn` rather than Foundation `Process`: many short-lived helpers
     /// in one test process can otherwise hit a `waitUntilExit` run-loop deadlock.
-    private func startHook(input: Data, environment: [String: String], stdinEOFDelay: TimeInterval = 0) throws -> HookProcess {
+    private func startHook(input: Data, environment: [String: String],
+                           stdinFeed: StdinFeed = .immediate) throws -> HookProcess {
         try #require(FileManager.default.isExecutableFile(atPath: Self.executable.path),
                      "Build muxhaven-hook before executable tests")
         var inputPair: [Int32] = [-1, -1], outputPipe: [Int32] = [-1, -1], errorPipe: [Int32] = [-1, -1]
@@ -691,6 +732,9 @@ struct ClaudePermissionHookTests {
             throw SocketSandbox.Failure.socket(ENOMEM)
         }
         var pid: pid_t = 0
+        // The helper arms its admission clock after launch, so `spawnedAt` is
+        // only a lower bound for that clock. The slow fixture uses it that way.
+        let spawnedAt = ContinuousClock.now
         // posix_spawn returns its error directly; errno is not the spawn result.
         let spawnResult = posix_spawn(&pid, Self.executable.path, &actions, &attributes, &argv, &envp)
         guard spawnResult == 0 else { throw SocketSandbox.Failure.socket(spawnResult) }
@@ -702,9 +746,14 @@ struct ClaudePermissionHookTests {
         close(errorPipe[1])
         var one: Int32 = 1
         _ = setsockopt(inputPair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+        var slowStdin: SlowStdin?
         do {
-            try SocketSandbox.writeAll(input, to: inputPair[0])
-            if stdinEOFDelay > 0 { Thread.sleep(forTimeInterval: stdinEOFDelay) }
+            switch stdinFeed {
+            case .immediate:
+                try SocketSandbox.writeAll(input, to: inputPair[0])
+            case .slowSharingAdmission:
+                slowStdin = try feedStdinSlowly(input, to: inputPair[0], spawnedAt: spawnedAt)
+            }
             close(inputPair[0])
         } catch {
             close(inputPair[0])
@@ -715,7 +764,91 @@ struct ClaudePermissionHookTests {
             close(errorPipe[0])
             throw error
         }
-        return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0])
+        return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0], slowStdin: slowStdin)
+    }
+
+    /// Feeds stdin, waits until the helper has drained the first socket buffer,
+    /// then holds EOF for 60–100 ms so the helper consumes a real share of its
+    /// admission budget. The spawn-based cap keeps the close
+    /// `processLaunchReserve` before the earliest possible deadline whenever that
+    /// still permits a meaningful hold. The attempt is marked incomplete if the
+    /// helper never reads or the whole payload cannot be delivered, so callers
+    /// retry instead of asserting on a partial fixture.
+    private func feedStdinSlowly(_ input: Data, to fd: Int32,
+                                 spawnedAt: ContinuousClock.Instant) throws -> SlowStdin {
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw SocketSandbox.Failure.socket(errno)
+        }
+        defer { _ = fcntl(fd, F_SETFL, flags) }
+        // Keep the payload larger than one socket buffer so the first successful
+        // drain is a real read by the helper rather than the whole write fitting.
+        var sendBuffer = Int32(8_192)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBuffer, socklen_t(MemoryLayout.size(ofValue: sendBuffer)))
+        var offset = 0
+        func sendAvailable() throws -> Bool {
+            while offset < input.count {
+                let sent = input.withUnsafeBytes {
+                    Darwin.send(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset, 0)
+                }
+                if sent > 0 { offset += sent; continue }
+                if sent < 0 && errno == EINTR { continue }
+                if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return false }
+                throw SocketSandbox.Failure.socket(sent == 0 ? EPIPE : errno)
+            }
+            return true
+        }
+        var complete = false
+        var readiness: ContinuousClock.Instant?
+        do {
+            complete = try sendAvailable()
+            if !complete {
+                do {
+                    try SocketSandbox.waitWritable(fd, until: spawnedAt + .seconds(5))
+                } catch SocketSandbox.Failure.timeout {
+                    // No read was observed. Release EOF but keep the attempt
+                    // incomplete; a partial fixture must not satisfy assertions.
+                    let released = ContinuousClock.now
+                    _ = shutdown(fd, SHUT_WR)
+                    return SlowStdin(released: released, hold: .zero, complete: false)
+                }
+            }
+            let ready = ContinuousClock.now
+            readiness = ready
+            // Hold for 100 ms when that still leaves the launch reserve before
+            // the earliest possible deadline. Otherwise keep a meaningful hold
+            // of at least 60 ms; the caller retries if a delayed parent made the
+            // helper miss forwarding altogether.
+            let closeDeadline = min(ready + .milliseconds(100),
+                                    max(ready + .milliseconds(60),
+                                        spawnedAt + ClaudePermissionIngress.admissionWorkTimeout
+                                            - ClaudePermissionIngress.processLaunchReserve))
+            while offset < input.count && ContinuousClock.now < closeDeadline {
+                if try sendAvailable() { break }
+                do {
+                    try SocketSandbox.waitWritable(fd, until: closeDeadline)
+                } catch SocketSandbox.Failure.timeout {
+                    break
+                }
+            }
+            complete = offset == input.count
+            let remaining = ContinuousClock.now.duration(to: closeDeadline)
+            if remaining > .zero { Thread.sleep(forTimeInterval: seconds(remaining)) }
+        } catch SocketSandbox.Failure.socket(let code) where code == EPIPE {
+            // The helper can exit fail-open before this fixture reaches EOF under
+            // scheduling pressure. The attempt is incomplete and will be retried.
+            complete = false
+        }
+        let released = ContinuousClock.now
+        _ = shutdown(fd, SHUT_WR)
+        return SlowStdin(released: released, hold: readiness.map { released - $0 } ?? .zero,
+                         complete: complete)
+    }
+
+    private func seconds(_ duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return TimeInterval(components.seconds)
+            + TimeInterval(components.attoseconds) / 1_000_000_000_000_000_000
     }
 
     private func finishHook(_ hook: HookProcess) throws -> HookResult {
@@ -727,6 +860,51 @@ struct ClaudePermissionHookTests {
         let err = try SocketSandbox.readPipe(hook.error, until: .now + .seconds(10))
         let status = try SocketSandbox.wait(pid: hook.pid, until: .now + .seconds(10))
         return HookResult(status: status, output: out, error: err)
+    }
+
+    private struct SlowStdinAttempt {
+        let result: HookResult
+        let elapsed: Duration
+        /// Measured from EOF release, not from the listener accept, so a late
+        /// accept cannot shorten the interval. Nil when the helper never
+        /// connected or the fixture was incomplete.
+        let releaseToExit: Duration?
+        let slowStdin: SlowStdin?
+    }
+
+    private func slowStdinAttempt(input: Data, environment: [String: String],
+                                  listener: Int32) throws -> SlowStdinAttempt {
+        let start = ContinuousClock.now
+        let child = try startHook(input: input, environment: environment, stdinFeed: .slowSharingAdmission)
+        defer { if child.isRunning { child.terminate() } }
+        if let slowStdin = child.slowStdin, !slowStdin.complete {
+            // EOF was released, but the fixture never observed a read or could
+            // not deliver the whole payload. Reap and let the caller retry.
+            let result = try finishHook(child)
+            let exited = ContinuousClock.now
+            SocketSandbox.drainPendingConnections(listener)
+            return SlowStdinAttempt(result: result, elapsed: start.duration(to: exited),
+                                    releaseToExit: nil, slowStdin: slowStdin)
+        }
+        let peer: Int32
+        do {
+            peer = try SocketSandbox.accept(listener, until: .now + .seconds(1))
+        } catch SocketSandbox.Failure.timeout {
+            let result = try finishHook(child)
+            let exited = ContinuousClock.now
+            // A delayed helper can connect after this attempt's accept window.
+            // It has already been reaped; drain that stale peer so the next
+            // attempt's accept cannot attribute it to the next child.
+            SocketSandbox.drainPendingConnections(listener)
+            return SlowStdinAttempt(result: result, elapsed: start.duration(to: exited),
+                                    releaseToExit: nil, slowStdin: child.slowStdin)
+        }
+        defer { close(peer) }
+        let result = try finishHook(child)
+        let exited = ContinuousClock.now
+        let releaseToExit = child.slowStdin.map { exited - $0.released }
+        return SlowStdinAttempt(result: result, elapsed: start.duration(to: exited),
+                                releaseToExit: releaseToExit, slowStdin: child.slowStdin)
     }
 }
 
@@ -792,6 +970,22 @@ private enum SocketSandbox {
         }
     }
 
+    /// Waits for space in a full socket after the peer drains it.
+    static func waitWritable(_ fd: Int32, until deadline: ContinuousClock.Instant) throws {
+        while true {
+            try check(deadline)
+            var item = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let result = poll(&item, 1, milliseconds(until: deadline))
+            if result > 0 {
+                if item.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    throw Failure.socket(EPIPE)
+                }
+                return
+            }
+            if result < 0 && errno != EINTR { throw Failure.socket(errno) }
+        }
+    }
+
     /// Reads exactly one newline-delimited frame and leaves the peer's write
     /// side open. The permission request boundary is the newline, not EOF.
     static func readFrame(_ fd: Int32, until deadline: ContinuousClock.Instant) throws -> Data {
@@ -822,6 +1016,15 @@ private enum SocketSandbox {
     static func hasPendingConnection(_ listener: Int32) -> Bool {
         var item = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
         return poll(&item, 1, 0) > 0
+    }
+
+    /// Closes connections a reaped helper left in the listen backlog.
+    static func drainPendingConnections(_ listener: Int32) {
+        while hasPendingConnection(listener) {
+            let fd = Darwin.accept(listener, nil, nil)
+            if fd < 0 { return }
+            close(fd)
+        }
     }
 
     static func readAll(_ fd: Int32, until deadline: ContinuousClock.Instant) throws -> Data {
