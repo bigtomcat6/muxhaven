@@ -127,21 +127,28 @@ The macOS 26+ arm64 Developer ID DMG release workflow is documented in
 [the release runbook](docs/runbooks/release.md). It is manually dispatched by
 the repository owner from `main` only, and reruns are also owner-only. A real
 release requires both `ci.yml` jobs, Linux portable and macOS Swift, to succeed
-in the same first `main` push attempt at the exact source SHA before any tag or
-draft is created. The workflow then archives with `macos-26` and Xcode 26.3,
-signs in a temporary keychain, notarizes with a Team App Store Connect API key,
-staples and validates, and publishes only the DMG, `release-manifest.json` and
-`SHA256SUMS` from a verified draft using `GITHUB_TOKEN`. Versions are restricted
-to v0.1.x; the archived v0.1.20 release is the floor and later build numbers
-increase by one for each patch. Xcode Cloud, its workflow variables and the extra
-release PAT are retired. The five signing and notary secrets are configured on
-the protected GitHub Environment named `release`, restricted to `main`
-deployments and used only by the macOS build job, not as repository secrets.
+in the same attempt of the canonical `ci.yml` `push` run on `main` at the
+exact source SHA before any tag or draft is created. The attempt need not be
+the first: a later rerun in which both jobs run again and succeed is eligible,
+but jobs from different attempts are never combined. The workflow then archives
+with `macos-26` and Xcode 26.3, signs in a temporary keychain, notarizes with a
+Team App Store Connect API key, staples and validates, and publishes only the
+DMG, `release-manifest.json` and `SHA256SUMS` from a verified draft using
+`GITHUB_TOKEN`. The release build does not rerun the repository test suites,
+including Rust tests; its setup step builds the locked Rust observation helper.
+Versions are restricted to v0.1.x; the archived v0.1.20 release is the floor and
+later build numbers increase by one for each patch. Xcode Cloud, its workflow
+variables and the extra release PAT are retired. The five signing and notary
+secrets are configured on the protected GitHub Environment named `release`,
+restricted to `main` deployments and used only by the macOS build job, not as
+repository secrets.
 
 A nonpublishing `dry_run` dispatch skips the CI gate and every tag, reservation
 and release mutation, uses preview version 0.1.21/build 60, still builds, signs,
-notarizes and validates, and uploads only the DMG as an Actions artifact. The
-signing and notary dry run has not been performed yet. Local agent regression
-checks remain required. Implementation checks do not establish a successful
-signed distribution; see
+notarizes and validates, and uploads only the DMG as an Actions artifact. On
+this public repository, Actions artifacts are downloadable by signed-in users
+with read access, including the dry-run DMG and the real-build intermediate
+artifact before publication. The signing and notary dry run has not been
+performed yet. Local agent regression checks remain required. Implementation
+checks do not establish a successful signed distribution; see
 [the validation report](docs/superpowers/reports/2026-10-25-release-ci.md).

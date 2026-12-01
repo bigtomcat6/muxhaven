@@ -14,8 +14,10 @@ second authorization for the same work.
 > dispatched by the repository owner from `main`, with owner-only reruns and one
 > no-cancel concurrency group. Xcode Cloud, its workflow variables and the extra
 > release PAT are retired. A real release is gated on both successful `ci.yml`
-> jobs from the same first `main` push attempt at the exact SHA, then archives
-> on `macos-26` with Xcode 26.3. Historical reports remain historical evidence.
+> jobs in the same attempt of the canonical `ci.yml` `push` run on `main` at the
+> exact SHA (a later all-job rerun is eligible; jobs are not pooled across
+> attempts), then archives on `macos-26` with Xcode 26.3. Historical reports
+> remain historical evidence.
 
 Produce a Developer ID signed, notarized DMG for macOS 26.0 and newer on arm64.
 Use GitHub-hosted Linux runners for public portable CI, `macos-26` with an
@@ -39,11 +41,13 @@ v0.1.20 release is the current version floor.
 - A single repository-wide concurrency group serializes releases without
   canceling a run already in progress.
 - A real release requires both `Linux portable` and `macOS Swift` jobs to have
-  succeeded in the same first `.github/workflows/ci.yml` `push` run attempt on
-  `main` at the exact checked-out source SHA, before any tag or draft
-  reservation is created. Pull-request runs, manual `ci.yml` dispatches, a CI
-  rerun, another attempt or an older SHA are not evidence. A later `main` commit
-  does not silently become the candidate.
+  succeeded in the same attempt of the canonical `.github/workflows/ci.yml`
+  `push` run on `main` at the exact checked-out source SHA, before any tag or
+  draft reservation is created. The attempt need not be the first: a later
+  rerun in which both jobs run again and succeed is eligible, but jobs from
+  different attempts are never combined. Pull-request runs, manual `ci.yml`
+  dispatches, an older SHA or mixed attempts are not evidence. A later `main`
+  commit does not silently become the candidate.
 - Create an immutable, create-only release tag and a draft reservation on the
   selected source SHA. Publish only from that verified draft. Drafts and
   prereleases do not advance the published baseline, but every occupied canonical
@@ -66,8 +70,10 @@ v0.1.20 release is the current version floor.
 The only release workflow is manually dispatched from trusted repository code.
 Every dispatch and rerun must be triggered by the repository owner and must
 target `refs/heads/main`; another ref or actor fails closed. The build job runs
-on GitHub-hosted `macos-26` with Xcode 26.3. A separate public `ci.yml`
-handles `pull_request`, `push` to `main` and `workflow_dispatch` with read-only
+on GitHub-hosted `macos-26` with Xcode 26.3. It does not rerun the repository
+test suites, including Rust tests; setup verifies the pinned toolchain and
+builds the locked Rust observation helper. A separate public `ci.yml` handles
+`pull_request`, `push` to `main` and `workflow_dispatch` with read-only
 `contents` permission, no secrets and no self-hosted labels. Fork PR code is
 untrusted: use `pull_request`, never `pull_request_target`, and keep public CI
 separate from release jobs.
@@ -103,7 +109,10 @@ A real release publishes exactly `MuxHaven-0.1.PATCH-macOS-arm64.dmg`,
 `release-manifest.json` and `SHA256SUMS`. The macOS build job uploads those
 assets as the exact same-run Actions build artifact; a separate publication job
 downloads and verifies that artifact before uploading the three assets to the
-reserved draft with `GITHUB_TOKEN`. The manifest binds the repository, tag,
+reserved draft with `GITHUB_TOKEN`. Actions artifacts on this public repository
+are downloadable by signed-in users with read access, so the dry-run DMG and
+this pre-publication build artifact are public intermediate outputs, not release
+assets or release evidence. The manifest binds the repository, tag,
 semantic version, source SHA, GitHub Actions release run/attempt, build number,
 personal Team ID, architecture, minimum OS, app/DMG notarization submission IDs
 and final DMG name, size and checksum. It does not contain CI evidence; the CI
@@ -160,7 +169,7 @@ UI is a separate product change; safe manual steps are required for v0.1.0.
 
 Behavioral tests cover version selection above the floor, build-number binding,
 latest-version refusal, tag/draft collision, pagination, API errors, duplicate
-dispatch, a missing/failed/wrong-SHA/wrong-attempt CI gate, immutable tag and
+dispatch, a missing/failed/wrong-SHA/mixed-attempt CI gate, immutable tag and
 draft ownership, resume of the original SHA with partial upload progress,
 manifest/checksum mismatch, extra or missing assets, and rejection of versions
 outside v0.1.x or older than the latest release. The nonpublishing `dry_run`

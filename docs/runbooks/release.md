@@ -76,12 +76,14 @@ Git history, artifacts or logs.
 ## Release gate and source
 
 A real release has no separate native preflight workflow. Before creating any
-version tag or draft reservation, the workflow requires both jobs from
-`.github/workflows/ci.yml` — `Linux portable` and `macOS Swift` — to have
-succeeded in the same first `push` run attempt on `main` at the dispatch's exact
-source SHA. Pull-request runs, manual `ci.yml` dispatches, an older run,
-a CI rerun or a different attempt cannot substitute for that evidence. If
-`main` advances, the previous run no longer qualifies.
+version tag or draft reservation, the workflow requires exactly one canonical
+`.github/workflows/ci.yml` `push` run on `main` at the dispatch's exact source
+SHA, with both `Linux portable` and `macOS Swift` successful in the same attempt
+of that run. The attempt need not be the first: a later rerun in which both jobs
+run again and succeed is eligible, but jobs from different attempts are never
+combined. Pull-request runs, manual `ci.yml` dispatches, an older run or an
+older SHA cannot substitute for that evidence. If `main` advances, the previous
+run no longer qualifies.
 
 After that gate passes, the release job selects the next unoccupied version,
 creates its immutable create-only tag and verifies the source again before
@@ -92,10 +94,16 @@ A `macos-26` runner with Xcode 26.3 archives `MuxHavenRelease.xcworkspace` using
 the shared `MuxHavenRelease` scheme. Distribution scripts reject an archive from
 any other source SHA, tag, architecture or minimum OS.
 
+The release build does not rerun the repository test suites, including Rust
+tests. The protected `scripts/release/prepare-build.sh` setup step verifies the
+pinned toolchain and builds the locked Rust observation helper; the gate's CI
+jobs and local regression checks remain the test evidence.
+
 ## Start a release
 
 Merge the reviewed application and release implementation into `main`, wait for
-both `ci.yml` jobs to succeed in that push attempt, then dispatch from `main`:
+both `ci.yml` jobs to succeed in the same attempt of that push run, then
+dispatch from `main`:
 
 ```sh
 gh workflow run release.yml --repo bigtomcat6/muxhaven --ref main
@@ -104,9 +112,9 @@ gh workflow run release.yml --repo bigtomcat6/muxhaven --ref main
 Do not create a release tag manually. A single dispatch completes these stages:
 
 1. Validate that the trigger is the repository owner and the ref is
-   `refs/heads/main`, then re-read the exact `ci.yml` `push` run attempt and
-   require both `Linux portable` and `macOS Swift` to be successful at the
-   checked-out SHA.
+   `refs/heads/main`, then re-read the same attempt of the exact `ci.yml` `push`
+   run and require both `Linux portable` and `macOS Swift` to be successful at
+   the checked-out SHA.
 2. Select the next unoccupied v0.1.x version and its build number, then create
    its immutable create-only tag and draft reservation at the exact source SHA.
    The reservation binds the tag, version, build number, source SHA and release
@@ -147,8 +155,10 @@ The dry run uses preview version 0.1.21 and `CFBundleVersion` 60 regardless of
 the next real version. It still performs the archive, Developer ID signing,
 app/DMG notarization, stapling, `spctl` checks and artifact validation, but it
 uploads only the DMG as the nonpublishing `muxhaven-preview-0.1.21` Actions
-artifact. It creates no release, tag, draft or published asset and is not
-release evidence.
+artifact. Actions artifacts on this public repository are downloadable by
+signed-in users with read access, so the preview DMG is public before
+publication; it is not a release asset or release evidence. It creates no
+release, tag, draft or published asset.
 
 The signing and notary dry run has not been performed yet. Report it as
 `not run` until a dispatch supplies the actual evidence; do not claim it from
@@ -212,11 +222,14 @@ source commit, GitHub Actions release run/attempt, build number, personal Team
 ID, architecture, minimum OS, the app and DMG notarization submission IDs and the
 DMG name, size and SHA-256. `SHA256SUMS` is exactly that DMG SHA-256 and
 filename. The CI gate is verified before reservation; it is not stored in either
-receipt. The publication job downloads the exact same-run build artifact,
-validates this metadata and the DMG bytes, uploads only missing known assets,
-then re-downloads the attached manifest, checksums and DMG and verifies their
-bytes and SHA-256 before publishing the draft. Native script success alone
-cannot publish a release.
+receipt. The publication job downloads the exact same-run build artifact while
+the draft is still unpublished, validates this metadata and the DMG bytes,
+uploads only missing known assets, then re-downloads the attached manifest,
+checksums and DMG and verifies their bytes and SHA-256 before publishing the
+draft. Actions artifacts on this public repository are downloadable by
+signed-in users with read access, so that real-build intermediate artifact is
+public before release publication; it is not a release asset or release
+evidence. Native script success alone cannot publish a release.
 
 ## Failure and diagnosis
 

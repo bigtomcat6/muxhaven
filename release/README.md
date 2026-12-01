@@ -78,8 +78,10 @@ the absence of desktop receipts inside the support app.
 Read-only local checks are `xcodebuild -list -workspace
 MuxHavenRelease.xcworkspace` and `xcodebuild -showBuildSettings -project
 release/MuxHaven.xcodeproj -alltargets -configuration Release`. Native release
-builds run on the GitHub-hosted `macos-26` runner; Swift package tests run in
-public CI. Python receipt tests can run with
+builds run on the GitHub-hosted `macos-26` runner and do not rerun the repository
+test suites, including Rust tests; `scripts/release/prepare-build.sh` verifies
+the pinned toolchain and builds the locked Rust observation helper. Swift package
+tests run in public CI. Python receipt tests can run with
 `python3 -m unittest discover -s release -p 'test_*.py'`.
 
 ## Release gate and archive
@@ -89,16 +91,21 @@ configuration is Release so the hosted archive compiles the actual native
 Release targets. No separate preflight workflow or release candidate branch is
 needed.
 
-A real release requires both `Linux portable` and `macOS Swift` jobs to succeed
-in the same first `ci.yml` `main` push attempt at the exact source SHA before
-the workflow creates any tag or draft. The `macos-26` build job then archives
-that SHA with Xcode 26.3, runs `scripts/release/package-dmg.sh` to sign,
-notarize, staple and validate the app and DMG, and uploads exactly the DMG,
-`release-manifest.json` and `SHA256SUMS` as the same-run Actions build
-artifact. The publication job downloads and verifies that artifact, uploads the
-three assets to the verified draft and publishes it last. It verifies the CI
-evidence and source SHA before reservation and re-verifies the reservation,
-tag/source and build artifact before publication. The build job uses the
-protected `release` Environment, restricted to `main`, for the five signing and
-notary secrets. See the release runbook for setup, the nonpublishing `dry_run`,
-`resume_tag`, `retry_failed_build` and historical failed reservations.
+A real release requires exactly one canonical `ci.yml` `push` run on `main` at
+the exact source SHA, with both `Linux portable` and `macOS Swift` successful in
+the same attempt. The attempt need not be the first: a later rerun in which both
+jobs run again and succeed is eligible, but jobs from different attempts are
+never combined. The `macos-26` build job then archives that SHA with Xcode 26.3,
+runs `scripts/release/package-dmg.sh` to sign, notarize, staple and validate the
+app and DMG, and uploads exactly the DMG, `release-manifest.json` and
+`SHA256SUMS` as the same-run Actions build artifact. On this public repository,
+Actions artifacts are downloadable by signed-in users with read access,
+including the public `dry_run` DMG and this real-build intermediate artifact
+before release publication. The publication job downloads and verifies that
+artifact, uploads the three assets to the verified draft and publishes it last.
+It verifies the CI evidence and source SHA before reservation and re-verifies
+the reservation, tag/source and build artifact before publication. The build job
+uses the protected `release` Environment, restricted to `main`, for the five
+signing and notary secrets. See the release runbook for setup, the nonpublishing
+`dry_run`, `resume_tag`, `retry_failed_build` and historical failed
+reservations.

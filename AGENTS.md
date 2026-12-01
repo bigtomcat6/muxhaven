@@ -75,7 +75,12 @@ fallback. A local or remote macOS run is not a merge condition for workflow- or
 documentation-only changes. The Linux job runs the portable Python/Node group.
 
 A release is dispatched by the repository owner from `main` only; reruns are
-also owner-only. The five signing and notary secrets are GitHub Environment
+also owner-only. The release build does not rerun tests; setup builds the
+locked Rust observation helper, and the gate's CI jobs and local checks below
+remain the test evidence. Actions artifacts on this public repository are
+downloadable by signed-in users with read access, including a `dry_run` DMG and
+the real-build intermediate artifact before publication; treat them as public,
+non-release outputs. The five signing and notary secrets are GitHub Environment
 secrets on the `release` Environment, restricted to `main` and consumed only by
 the macOS build job, never repository secrets. Do not add an extra release PAT:
 publication uses the workflow's scoped `GITHUB_TOKEN`. Xcode Cloud, its workflow
@@ -87,10 +92,12 @@ release evidence.
 
 Automatic CI provides pull-request and main-push checks but does not publish a
 release. A real release requires both `Linux portable` and `macOS Swift` jobs to
-succeed in the same first `ci.yml` `main` push attempt at the exact SHA before
-its formal version tag is created; the release job then archives that SHA on
-`macos-26` with Xcode 26.3. See the release runbook. CI does not waive the local
-regression checks below.
+succeed in the same attempt of the canonical `ci.yml` `push` run on `main` at
+the exact SHA before its formal version tag is created. The attempt need not be
+the first: a later rerun in which both jobs run again and succeed is eligible,
+but jobs from different attempts are never combined. The release job then
+archives that SHA on `macos-26` with Xcode 26.3. See the release runbook. CI
+does not waive the local regression checks below.
 
 Run these commands from the repository root, selecting the rows that apply:
 
