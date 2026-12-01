@@ -36,6 +36,10 @@ struct ContentView: View {
                 if let notice = model.openCodeSurfaceNotice {
                     NoticeBar(.info, symbol: "info.circle", text: notice)
                 }
+                if let notice = model.hostUpgradeNotice {
+                    NoticeBar(.info, symbol: "info.circle", text: notice,
+                              actionTitle: Strings.dismiss) { model.hostUpgradeNotice = nil }
+                }
                 switch model.route {
                 case .home:
                     HomeView(model: model)
@@ -130,9 +134,6 @@ struct ContentView: View {
         } message: { Text(Strings.restoreFoundHelp) }
         .sheet(item: $model.recoveryTarget) { session in
             RecoveryForm(model: model, session: session)
-        }
-        .sheet(item: $model.hostUpgradePresentation) { _ in
-            HostUpgradeReview(model: model)
         }
         .sheet(item: $model.launchPanel) { context in
             LaunchPanel(model: model, context: context)

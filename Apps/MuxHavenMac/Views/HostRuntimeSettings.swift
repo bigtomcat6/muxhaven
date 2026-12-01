@@ -8,7 +8,6 @@ import MuxHavenCore
 /// prompt merely because the desktop build changed.
 struct HostRuntimeSettings: View {
     @Bindable var model: AppModel
-    @State private var showingUpdateReview = false
     @State private var clearingRetiredSessions = false
 
     var body: some View {
@@ -46,13 +45,10 @@ struct HostRuntimeSettings: View {
         } header: {
             Text(Strings.backgroundService)
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(Strings.hostUpdateHelp)
-                Text(Strings.upgradeNoRestorePromise)
-            }
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            Text(Strings.hostUpdateHelp)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
         Section {
@@ -123,80 +119,64 @@ struct HostRuntimeSettings: View {
             }
         } header: {
             Text(Strings.hostRuntimes)
-        } footer: {
-            Text(Strings.reviewEndAllAndUpdateHelp)
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
 
         Section {
-            Button(Strings.reviewEndAllAndUpdate) {
-                Task {
-                    await model.reviewHostUpdateAll()
-                    showingUpdateReview = model.hostUpdateReview != nil
+            DisclosureGroup {
+                if let problem = model.hostUpdateProblem {
+                    Text(problem).font(.callout).foregroundStyle(.orange)
+                        .textSelection(.enabled)
                 }
-            }
-            .disabled(model.hostUpdateInProgress || model.hostAdoptionInProgress
-                      || model.hostLifecycle == nil || model.hostRuntimeSettings.adoption != .adopted)
-            if model.hostUpdateInProgress { ProgressView(Strings.hostUpdating) }
-            if let problem = model.hostUpdateProblem {
-                Text(problem).font(.callout).foregroundStyle(.orange)
-                    .textSelection(.enabled)
-            }
-            if let result = model.hostRuntimeSettings.update {
-                LabeledContent(Strings.hostMaintenanceTargetActivated,
-                               value: result.targetActivated ? Strings.hostRuntimeHealthy
-                                   : Strings.hostRuntimeUnavailable)
-                LabeledContent(Strings.hostMaintenanceEnded,
-                               value: Strings.endedCount(result.ended.count))
-                if !result.retired.isEmpty {
-                    Text(Strings.hostMaintenanceRetired + " " +
-                         result.retired.map(\.rawValue).joined(separator: Strings.listSeparator))
-                        .font(.caption).textSelection(.enabled)
+                if let result = model.hostRuntimeSettings.update {
+                    LabeledContent(Strings.hostMaintenanceTargetActivated,
+                                   value: result.targetActivated ? Strings.hostRuntimeHealthy
+                                       : Strings.hostRuntimeUnavailable)
+                    LabeledContent(Strings.hostMaintenanceEnded,
+                                   value: Strings.endedCount(result.ended.count))
+                    if !result.retired.isEmpty {
+                        Text(Strings.hostMaintenanceRetired + " " +
+                             result.retired.map(\.rawValue).joined(separator: Strings.listSeparator))
+                            .font(.caption).textSelection(.enabled)
+                    }
+                    if !result.unresolved.isEmpty {
+                        Text(Strings.hostMaintenanceUnresolved)
+                            .font(.callout).foregroundStyle(.orange)
+                        ForEach(result.unresolved.indices, id: \.self) { index in
+                            Text(Strings.hostLifecycleIssue(result.unresolved[index].issue))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                if !result.unresolved.isEmpty {
-                    Text(Strings.hostMaintenanceUnresolved)
-                        .font(.callout).foregroundStyle(.orange)
-                    ForEach(result.unresolved.indices, id: \.self) { index in
-                        Text(Strings.hostLifecycleIssue(result.unresolved[index].issue))
+                if let report = model.hostReconciliationReport {
+                    LabeledContent(Strings.lastHostCheck) {
+                        Text(model.hostRuntimeSettings.lastCheckHealthy ? Strings.hostRuntimeHealthy
+                             : Strings.hostRuntimeUnavailable)
+                    }
+                    if !report.retirements.isEmpty {
+                        Text(Strings.hostMaintenanceDeferred)
                             .font(.caption).foregroundStyle(.secondary)
+                        ForEach(model.hostRuntimeSettings.deferredRetirements.indices,
+                                id: \.self) { index in
+                            let deferred = model.hostRuntimeSettings.deferredRetirements[index]
+                            Text(deferred.0.rawValue + " · " + Strings.hostLifecycleIssue(deferred.1))
+                                .font(.caption2).textSelection(.enabled)
+                        }
+                    }
+                    ForEach(report.issues.indices, id: \.self) { index in
+                        Text(Strings.hostLifecycleIssue(report.issues[index]))
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    ForEach(report.ownerIssues.keys.sorted { $0.uuidString < $1.uuidString },
+                            id: \.self) { owner in
+                        if let issue = report.ownerIssues[owner] {
+                            Text(owner.uuidString + " · " + Strings.hostLifecycleIssue(issue))
+                                .font(.caption2).foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
                     }
                 }
-            }
-            if let report = model.hostReconciliationReport {
-                LabeledContent(Strings.lastHostCheck) {
-                    Text(model.hostRuntimeSettings.lastCheckHealthy ? Strings.hostRuntimeHealthy
-                         : Strings.hostRuntimeUnavailable)
-                }
-                if !report.retirements.isEmpty {
-                    Text(Strings.hostMaintenanceDeferred)
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(model.hostRuntimeSettings.deferredRetirements.indices,
-                            id: \.self) { index in
-                        let deferred = model.hostRuntimeSettings.deferredRetirements[index]
-                        Text(deferred.0.rawValue + " · " + Strings.hostLifecycleIssue(deferred.1))
-                            .font(.caption2).textSelection(.enabled)
-                    }
-                }
-                ForEach(report.issues.indices, id: \.self) { index in
-                    Text(Strings.hostLifecycleIssue(report.issues[index]))
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                ForEach(report.ownerIssues.keys.sorted { $0.uuidString < $1.uuidString },
-                        id: \.self) { owner in
-                    if let issue = report.ownerIssues[owner] {
-                        Text(owner.uuidString + " · " + Strings.hostLifecycleIssue(issue))
-                            .font(.caption2).foregroundStyle(.orange)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-        } header: {
-            Text(Strings.lastHostCheck)
-        }
-        .sheet(isPresented: $showingUpdateReview) {
-            if let review = model.hostUpdateReview {
-                HostUpdateReviewSheet(model: model, review: review)
+            } label: {
+                Text(Strings.hostDiagnostics)
             }
         }
     }
@@ -270,54 +250,4 @@ struct HostRuntimeSettings: View {
     }
 }
 
-private struct HostUpdateReviewSheet: View {
-    @Bindable var model: AppModel
-    let review: HostUpdateReview
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(Strings.reviewEndAllAndUpdate).font(.title3.weight(.semibold))
-            Text(Strings.hostUpdateConfirmation)
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            LabeledContent(Strings.upgradeTarget) {
-                Text(review.target.rawValue)
-                    .font(.body.monospaced()).textSelection(.enabled)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            Text(Strings.hostMaintenanceReviewedRecords)
-                .font(.caption).foregroundStyle(.secondary)
-            ForEach(review.attempts.indices, id: \.self) { index in
-                let attempt = review.attempts[index]
-                Text(attempt.route.recordID.rawValue.uuidString)
-                    .font(.caption).textSelection(.enabled)
-                Text(attempt.route.current.terminalID.rawValue.uuidString)
-                    .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if let problem = model.hostUpdateProblem {
-                Text(problem).font(.callout).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Button(Strings.cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(model.hostUpdateInProgress)
-                Spacer()
-                if model.hostUpdateInProgress { ProgressView().controlSize(.small) }
-                Button(Strings.confirmHostUpdate, role: .destructive) {
-                    Task {
-                        await model.confirmHostUpdateAll(review)
-                        if model.hostUpdateReview == nil { dismiss() }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(model.hostUpdateInProgress)
-            }
-        }
-        .padding(20)
-        .frame(width: 560)
-        .interactiveDismissDisabled(model.hostUpdateInProgress)
-    }
-}
 #endif

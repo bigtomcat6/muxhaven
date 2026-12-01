@@ -63,6 +63,63 @@ struct HostUpgradePresentationTests {
         #expect(summary.contains(Strings.capabilitySurfaceLifecycle) == (revision == 1))
     }
 
+    @Test func liveUpgradeActionIsInformationalAndNeverPreparesOrEnds() async {
+        let terminal = TerminalSession(
+            title: "Live legacy", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: SessionRecordID())
+        let host = RecordingRuntimeHost(info: nil, rows: [terminal])
+        let model = AppModel(host: host, isDemo: false)
+        model.apply([terminal])
+
+        model.explainHostUpgrade(terminal)
+
+        #expect(model.hostUpgradeNotice == Strings.hostUpgradeContinuesRunning)
+        #expect(model.hostUpgradePresentation == nil)
+        #expect(model.hostUpgradeProgress == nil)
+        #expect(await host.terminateCalls == 0)
+        #expect(await host.recoverCalls == 0)
+
+        // Repeated clicks are harmless and do not create a plan or effect.
+        model.explainHostUpgrade(terminal)
+        #expect(model.hostUpgradeNotice == Strings.hostUpgradeContinuesRunning)
+        #expect(model.hostUpgradePresentation == nil)
+        #expect(await host.terminateCalls == 0)
+    }
+
+    @Test func endedUpgradeActionPointsToRecoveryInsteadOfRecreating() async {
+        let terminal = retainedConversation()
+        let host = RecordingRuntimeHost(info: nil, rows: [terminal])
+        let model = AppModel(host: host, isDemo: false)
+        model.apply([terminal])
+
+        model.explainHostUpgrade(terminal)
+
+        #expect(model.hostUpgradeNotice == Strings.hostUpgradeUseReopen)
+        #expect(model.hostUpgradePresentation == nil)
+        #expect(model.hostUpgradeProgress == nil)
+        #expect(await host.terminateCalls == 0)
+        #expect(await host.recoverCalls == 0)
+    }
+
+    @Test func legacyWaitingUpgradeActionDoesNotPromiseTheNewestRuntime() async {
+        let terminal = TerminalSession(
+            title: "Live legacy", workingDirectory: "/tmp", harness: .shell,
+            process: .running, recordID: SessionRecordID())
+        let host = RecordingRuntimeHost(info: nil, rows: [terminal])
+        let model = AppModel(host: host, isDemo: false)
+        model.apply([terminal])
+        model.hostAdoptionPresentation = .legacyWaiting(
+            namespace: "org.muxhaven.local.app",
+            socket: URL(fileURLWithPath: "/private/tmp/mh-socket"),
+            catalogue: URL(fileURLWithPath: "/private/tmp/mh-catalogue"))
+
+        model.explainHostUpgrade(terminal)
+
+        #expect(model.hostUpgradeNotice == Strings.hostUpgradeLegacyContinuesRunning)
+        #expect(model.hostUpgradePresentation == nil)
+        #expect(await host.terminateCalls == 0)
+    }
+
     @Test func unavailableUpgradeOwnerIsNotMisreportedAsOldCapability() async {
         let terminal = retainedConversation()
         let host = RecordingRuntimeHost(info: conversationRuntime(revision: 1),

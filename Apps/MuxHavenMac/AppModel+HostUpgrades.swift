@@ -336,6 +336,24 @@ extension AppModel {
 
     // MARK: - One terminal
 
+    /// The production upgrade action is informational only. A live terminal
+    /// stays on the exact Host that owns it; new terminals use the background
+    /// service that can serve now. It deliberately does not prepare a review,
+    /// reserve an operation, end the source, allocate a replacement or queue a
+    /// restart. Ended or ambiguous rows are directed to the ordinary recovery
+    /// action instead of being recreated here.
+    func explainHostUpgrade(_ terminal: TerminalSession) {
+        if isDemo {
+            hostUpgradeNotice = Strings.hostUpgradeDemoUnavailable
+        } else if case .legacyWaiting = hostAdoptionPresentation {
+            hostUpgradeNotice = Strings.hostUpgradeLegacyContinuesRunning
+        } else if terminal.process.isLive {
+            hostUpgradeNotice = Strings.hostUpgradeContinuesRunning
+        } else {
+            hostUpgradeNotice = Strings.hostUpgradeUseReopen
+        }
+    }
+
     func reviewHostUpgrade(_ terminal: TerminalSession) async {
         await reviewHostUpgrade(terminal, restoration: nil)
     }

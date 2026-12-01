@@ -199,7 +199,7 @@
 "Updating the background Host…" = "正在更新后台 Host…";
 "Background Host registration updated. Reopen MuxHaven before starting new sessions. If macOS requests approval, allow MuxHaven in Login Items & Extensions." = "后台 Host 已重新注册。请重新打开 MuxHaven 后再创建会话；如果 macOS 要求授权，请在「登录项与扩展」中允许 MuxHaven。";
 "The background Host update failed. Check Login Items & Extensions before retrying." = "后台 Host 更新失败。请检查「登录项与扩展」后重试。";
-"After installing an update, finish your tasks before refreshing the background Host. Existing terminals keep running until you confirm." = "安装更新后，请先完成任务，再更新后台 Host。确认更新前，现有终端会继续运行。";
+"Existing terminals keep running on the Host that owns them. New terminals use the available background service; old Hosts retire only after their own safe-idle check." = "现有终端会在拥有它们的 Host 上继续运行。新终端使用可用的后台服务；旧 Host 只会在自身安全检查空闲后退役。";
 "This ends ALL background terminals, including sessions in other windows or clients. Finish your tasks first. Saved session records and preferences will be kept. Continue?" = "这会结束所有后台终端，包括其他窗口或客户端中的会话。请先完成任务。已保存的会话记录和偏好会保留。是否继续？";
 "Could not save project order" = "无法保存项目顺序";
 "The previous project order was kept. Check that preferences can be saved and retry." = "已保留原有项目顺序。请检查设置是否可以保存，然后重试。";
@@ -582,7 +582,10 @@
 "The private Host directory or storage is unavailable. Existing records are unchanged." = "私有 Host 目录或存储不可用。现有记录保持不变。";
 "Some Host cleanup is still incomplete. The affected files and records are retained." = "部分 Host 清理仍未完成。受影响的文件和记录已保留。";
 "Upgrade terminal…" = "升级终端…";
-"Review the exact source, target and restoration before ending this terminal. Its record and sidebar position are kept." = "结束此终端前，请查看确切的源、目标和恢复方式。其记录和侧边栏位置会保留。";
+"This terminal keeps running; new terminals will use the available background service." = "此终端将继续运行；新终端会使用可用的后台服务。";
+"This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle." = "此终端将继续运行；新终端会使用可用的后台服务。旧终端仍在运行时，旧后台服务会继续使用，并在这些终端空闲后自动更新。";
+"This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it." = "此终端已结束，或其归属未知。如可用，请使用“重新打开”或“恢复”；“升级”不会重建它。";
+"Host diagnostics" = "后台服务诊断信息";
 "Host runtimes" = "Host 运行时";
 "Clear Old Host Sessions" = "清空旧 Host 会话";
 "Restore Hidden Host Sessions" = "恢复隐藏的 Host 会话";

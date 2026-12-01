@@ -464,8 +464,18 @@ enum Strings {
     static var backgroundSettings: String { String(localized: "Background service settings", bundle: bundle) }
     static var hostUpgradeTerminal: String { String(localized: "Upgrade terminal…", bundle: bundle) }
     static var hostUpgradeTerminalHelp: String {
-        String(localized: "Review the exact source, target and restoration before ending this terminal. Its record and sidebar position are kept.", bundle: bundle)
+        String(localized: "This terminal keeps running; new terminals will use the available background service.", bundle: bundle)
     }
+    static var hostUpgradeContinuesRunning: String {
+        String(localized: "This terminal keeps running; new terminals will use the available background service.", bundle: bundle)
+    }
+    static var hostUpgradeLegacyContinuesRunning: String {
+        String(localized: "This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle.", bundle: bundle)
+    }
+    static var hostUpgradeUseReopen: String {
+        String(localized: "This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it.", bundle: bundle)
+    }
+    static var hostDiagnostics: String { String(localized: "Host diagnostics", bundle: bundle) }
     static var hostRuntimes: String { String(localized: "Host runtimes", bundle: bundle) }
     static var hostClearRetiredSessions: String { String(localized: "Clear Old Host Sessions", bundle: bundle) }
     static var hostRestoreRetiredSessions: String { String(localized: "Restore Hidden Host Sessions", bundle: bundle) }
@@ -945,7 +955,9 @@ enum Strings {
     static var hostUpdating: String { String(localized: "Updating the background Host…", bundle: bundle) }
     static var hostUpdated: String { String(localized: "Background Host registration updated. Reopen MuxHaven before starting new sessions. If macOS requests approval, allow MuxHaven in Login Items & Extensions.", bundle: bundle) }
     static var hostUpdateFailed: String { String(localized: "The background Host update failed. Check Login Items & Extensions before retrying.", bundle: bundle) }
-    static var hostUpdateHelp: String { String(localized: "After installing an update, finish your tasks before refreshing the background Host. Existing terminals keep running until you confirm.", bundle: bundle) }
+    static var hostUpdateHelp: String {
+        String(localized: "Existing terminals keep running on the Host that owns them. New terminals use the available background service; old Hosts retire only after their own safe-idle check.", bundle: bundle)
+    }
     static var hostUpdateConfirmation: String { String(localized: "This ends ALL background terminals, including sessions in other windows or clients. Finish your tasks first. Saved session records and preferences will be kept. Continue?", bundle: bundle) }
     static func cantStart(_ executable: String) -> String { String(localized: "Can't start \(executable). Check that it's installed.", bundle: bundle) }
     static var ok: String { String(localized: "OK", bundle: bundle) }

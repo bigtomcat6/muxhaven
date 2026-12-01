@@ -32,10 +32,8 @@ struct SessionActions: View {
         Button(Strings.renameMenu) { model.renameTarget = session.id }
         Button(Strings.newConfiguredSession) { model.showOpenCodeLaunchPanel(from: session) }
         if model.canOfferHostUpgrade(session) {
-            Button(Strings.hostUpgradeTerminal) {
-                Task { await model.reviewHostUpgrade(session) }
-            }
-            .help(Strings.hostUpgradeTerminalHelp)
+            Button(Strings.hostUpgradeTerminal) { model.explainHostUpgrade(session) }
+                .help(Strings.hostUpgradeTerminalHelp)
         }
         Menu(Strings.moveTo) {
             ForEach(model.moveTargets(for: session.id), id: \.self) { key in

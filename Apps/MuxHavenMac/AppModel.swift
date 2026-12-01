@@ -48,6 +48,9 @@ final class AppModel {
     var hostUpgradePresentation: HostUpgradePresentation?
     var hostUpgradeProblem: String?
     var hostUpgradeProgress: HostUpgradeProgress?
+    /// The only user-facing result of the terminal upgrade action. It explains
+    /// current ownership and never authorizes an end or replacement.
+    var hostUpgradeNotice: String?
     var hostUpgradeInProgress = false
     var hostUpdateReview: HostUpdateReview?
     var hostUpdateResult: HostUpdateResult?

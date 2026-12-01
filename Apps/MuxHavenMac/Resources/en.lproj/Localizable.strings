@@ -85,7 +85,7 @@
 "Updating the background Host…" = "Updating the background Host…";
 "Background Host registration updated. Reopen MuxHaven before starting new sessions. If macOS requests approval, allow MuxHaven in Login Items & Extensions." = "Background Host registration updated. Reopen MuxHaven before starting new sessions. If macOS requests approval, allow MuxHaven in Login Items & Extensions.";
 "The background Host update failed. Check Login Items & Extensions before retrying." = "The background Host update failed. Check Login Items & Extensions before retrying.";
-"After installing an update, finish your tasks before refreshing the background Host. Existing terminals keep running until you confirm." = "After installing an update, finish your tasks before refreshing the background Host. Existing terminals keep running until you confirm.";
+"Existing terminals keep running on the Host that owns them. New terminals use the available background service; old Hosts retire only after their own safe-idle check." = "Existing terminals keep running on the Host that owns them. New terminals use the available background service; old Hosts retire only after their own safe-idle check.";
 "This ends ALL background terminals, including sessions in other windows or clients. Finish your tasks first. Saved session records and preferences will be kept. Continue?" = "This ends ALL background terminals, including sessions in other windows or clients. Finish your tasks first. Saved session records and preferences will be kept. Continue?";
 "Could not save project order" = "Could not save project order";
 "The previous project order was kept. Check that preferences can be saved and retry." = "The previous project order was kept. Check that preferences can be saved and retry.";
@@ -430,7 +430,10 @@
 "The private Host directory or storage is unavailable. Existing records are unchanged." = "The private Host directory or storage is unavailable. Existing records are unchanged.";
 "Some Host cleanup is still incomplete. The affected files and records are retained." = "Some Host cleanup is still incomplete. The affected files and records are retained.";
 "Upgrade terminal…" = "Upgrade terminal…";
-"Review the exact source, target and restoration before ending this terminal. Its record and sidebar position are kept." = "Review the exact source, target and restoration before ending this terminal. Its record and sidebar position are kept.";
+"This terminal keeps running; new terminals will use the available background service." = "This terminal keeps running; new terminals will use the available background service.";
+"This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle." = "This terminal keeps running; new terminals will use the available background service. While old terminals are still running, the old service remains in use and updates automatically after they become idle.";
+"This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it." = "This terminal has ended or its ownership is unknown. Use Reopen or Recover where available; Upgrade does not recreate it.";
+"Host diagnostics" = "Host diagnostics";
 "Host runtimes" = "Host runtimes";
 "Clear Old Host Sessions" = "Clear Old Host Sessions";
 "Restore Hidden Host Sessions" = "Restore Hidden Host Sessions";
