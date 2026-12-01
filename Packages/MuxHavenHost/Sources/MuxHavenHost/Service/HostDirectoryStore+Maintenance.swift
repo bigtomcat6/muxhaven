@@ -78,6 +78,18 @@ extension HostDirectoryStore {
         try readTransaction { try readExecutingGeneration(key: build) }
     }
 
+    /// One atomic observation of the durable revision and executing generation.
+    /// Candidate readiness compares this generation with the exact peer and
+    /// uses the revision for its compare-and-swap, so a generation published
+    /// after the observation cannot be laundered by a later arbitrary revision.
+    public func observedExecutingGeneration(build: HostBuildKey) throws
+        -> (revision: UInt64, host: HostReference?) {
+        try readTransaction {
+            let directory = try readDirectory()
+            return (directory.revision, try readExecutingGeneration(key: build))
+        }
+    }
+
     func readExecutingGeneration(key: HostBuildKey) throws -> HostReference? {
         let fetched = try row(
             "SELECT host_id, executing_generation FROM runtimes WHERE key = ?",

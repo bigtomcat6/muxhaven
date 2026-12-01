@@ -2941,14 +2941,10 @@ struct HostLegacyAdoptionTests {
                 return managedPeer
             })
         let legacy = RemoteTerminalHost(paths: fixture.sourcePaths)
-        let deployment = HostRuntimeDeployment(baseDirectory: fixture.baseDirectory)
         let switchHost: BackgroundHostSwitch = BackgroundHostSwitch(
             controller: controller,
             facade: facade,
             legacy: legacy,
-            bundledSupport: fixture.published.bundleURL,
-            deployment: deployment,
-            desktopNamespace: fixture.namespace,
             initialLegacySelectionForTesting: true)
 
         let model = AppModel(host: switchHost, isDemo: false,
@@ -3136,9 +3132,6 @@ struct InterruptedLegacyAdoptionTests {
             try await fixture.directory.publishExecutingGeneration(executing, build: target.key)
             #expect(replacementCalls.count == 0)
 
-            let bundleFixture = try HostRuntimeDeploymentTests.Fixture(key: replacementKey)
-            defer { withExtendedLifetime(bundleFixture) {} }
-            let (bundle, deployment) = try bundleFixture.makeInspectableCandidate()
             let info = HostRuntimeInfo(
                 buildIdentity: RuntimeBuildIdentity(
                     version: "test", build: "1",
@@ -3152,8 +3145,7 @@ struct InterruptedLegacyAdoptionTests {
                     return managedPeer
                 })
             let switchHost = BackgroundHostSwitch(
-                controller: resumed, facade: facade, legacy: MacAdoptionModelHost(),
-                bundledSupport: bundle, deployment: deployment, desktopNamespace: fixture.namespace)
+                controller: resumed, facade: facade, legacy: MacAdoptionModelHost())
             let stream = await switchHost.sessionUpdates()
             #expect(await switchHost.availabilityProblem() == Strings.hostAdoptionPending)
             let catalogues = MacAdoptionEventLog()

@@ -414,6 +414,16 @@ public actor HostDirectoryStore {
         }
     }
 
+    /// The durable origin of a managed directory. A first bootstrap created
+    /// from positive clean discovery records the surface layout; the legacy
+    /// adoption bootstrap deliberately creates the compatibility layout and its
+    /// own row. Neither value is inferred from a live endpoint, so this
+    /// survives a restart without a new table or an invented adoption marker.
+    public struct ManagedOrigin: Equatable, Sendable {
+        public let isCleanBootstrap: Bool
+        public let adoption: LegacyAdoptionRow?
+    }
+
     /// Owns the SQLite handle across the actor's nonisolated deinit. Only this
     /// store accesses the connection; closing is therefore single-owner.
     private final class SQLiteHandle: @unchecked Sendable {

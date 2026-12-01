@@ -2221,40 +2221,54 @@ extension HostDirectoryStore {
     // MARK: - One-time legacy adoption
 
     public func legacyAdoption() throws -> LegacyAdoptionRow? {
+        try readTransaction { try readLegacyAdoptionRow() }
+    }
+
+    /// One atomic read of the durable managed origin. Callers decide selection
+    /// from this value before resolving any pre-managed endpoint, so a damaged
+    /// legacy lock cannot block an authenticated managed owner.
+    public func managedOrigin() throws -> ManagedOrigin {
         try readTransaction {
-            try row("""
-                SELECT adoption_id, phase, target_key, source_host_id, source_record_count,
-                       archive_path, archive_sha256, archive_size
-                FROM legacy_adoption WHERE id = 1
-                """, []) { statement in
-                guard let id = UUID(uuidString: try text(statement, 0)),
-                      let phase = LegacyAdoptionPhase(rawValue: try text(statement, 1)),
-                      let target = try? HostBuildKey(rawValue: try text(statement, 2)) else {
-                    throw HostLifecycleIssue.incompatibleSchema
-                }
-                let sourceHost: UUID?
-                if let value = try optionalText(statement, 3) {
-                    guard let parsed = UUID(uuidString: value) else {
-                        throw HostLifecycleIssue.incompatibleSchema
-                    }
-                    sourceHost = parsed
-                } else {
-                    sourceHost = nil
-                }
-                let rawCount: Int64 = try integer(statement, 4)
-                let count: UInt = try Self.unsigned(rawCount)
-                guard count <= UInt(Int.max) else { throw HostLifecycleIssue.incompatibleSchema }
-                let archiveSize = try optionalInteger(statement, 7)
-                guard archiveSize.map({ $0 >= 0 }) ?? true else {
-                    throw HostLifecycleIssue.incompatibleSchema
-                }
-                return LegacyAdoptionRow(
-                    id: id, phase: phase, target: target, sourceHostID: sourceHost,
-                    sourceRecordCount: Int(count),
-                    archiveRelativePath: try optionalText(statement, 5),
-                    archiveSHA256: try optionalText(statement, 6),
-                    archiveSize: archiveSize)
+            let adoption = try readLegacyAdoptionRow()
+            return ManagedOrigin(
+                isCleanBootstrap: supportsSurfaceLifecycle && adoption == nil,
+                adoption: adoption)
+        }
+    }
+
+    private func readLegacyAdoptionRow() throws -> LegacyAdoptionRow? {
+        try row("""
+            SELECT adoption_id, phase, target_key, source_host_id, source_record_count,
+                   archive_path, archive_sha256, archive_size
+            FROM legacy_adoption WHERE id = 1
+            """, []) { statement in
+            guard let id = UUID(uuidString: try text(statement, 0)),
+                  let phase = LegacyAdoptionPhase(rawValue: try text(statement, 1)),
+                  let target = try? HostBuildKey(rawValue: try text(statement, 2)) else {
+                throw HostLifecycleIssue.incompatibleSchema
             }
+            let sourceHost: UUID?
+            if let value = try optionalText(statement, 3) {
+                guard let parsed = UUID(uuidString: value) else {
+                    throw HostLifecycleIssue.incompatibleSchema
+                }
+                sourceHost = parsed
+            } else {
+                sourceHost = nil
+            }
+            let rawCount: Int64 = try integer(statement, 4)
+            let count: UInt = try Self.unsigned(rawCount)
+            guard count <= UInt(Int.max) else { throw HostLifecycleIssue.incompatibleSchema }
+            let archiveSize = try optionalInteger(statement, 7)
+            guard archiveSize.map({ $0 >= 0 }) ?? true else {
+                throw HostLifecycleIssue.incompatibleSchema
+            }
+            return LegacyAdoptionRow(
+                id: id, phase: phase, target: target, sourceHostID: sourceHost,
+                sourceRecordCount: Int(count),
+                archiveRelativePath: try optionalText(statement, 5),
+                archiveSHA256: try optionalText(statement, 6),
+                archiveSize: archiveSize)
         }
     }
 

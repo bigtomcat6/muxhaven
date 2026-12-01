@@ -789,6 +789,9 @@ extension AppModel {
                                   catalogue: catalogue)
         case .adoptionPending:
             return .pending
+        case .managedBootstrap:
+            // Verified first bootstrap without a committed owner yet.
+            return .pending
         case .managed:
             return .adopted
         case .blocked(let issue):

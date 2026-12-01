@@ -1981,5 +1981,36 @@ struct HostDirectoryStoreTests {
                                      expectedRevision: try await store.snapshot().revision, explicit: true)
         }
     }
+
+    /// Durable managed origin: only the surface layout created from positive
+    /// clean discovery without an adoption row is a first bootstrap. The
+    /// compatibility layout and any adoption row keep the pre-managed path.
+    @Test func managedOriginRecordsOnlyVerifiedCleanBootstrap() async throws {
+        let fixture = try HostDirectoryFixture(); defer { fixture.remove() }
+        let clean = try fixture.store()
+        #expect(try await clean.managedOrigin()
+            == HostDirectoryStore.ManagedOrigin(isCleanBootstrap: true, adoption: nil))
+
+        let compatibilityRoot = fixture.root.appendingPathComponent("Compatibility")
+        try FileManager.default.createDirectory(
+            at: compatibilityRoot, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let compatibility = try HostDirectoryStore(
+            directory: compatibilityRoot, verifiedFreshNamespace: false)
+        #expect(try await compatibility.managedOrigin().isCleanBootstrap == false)
+
+        let adoptionID = UUID(), target = try fixture.key()
+        try fixture.executeSQL("""
+            INSERT INTO legacy_adoption(
+                id, adoption_id, phase, target_key, source_host_id,
+                source_record_count, archive_path, archive_sha256, archive_size, updated)
+            VALUES(1, '\(adoptionID.uuidString)', 'prepared', '\(target.rawValue)',
+                   NULL, 0, NULL, NULL, NULL, 0)
+            """)
+        let origin = try await clean.managedOrigin()
+        #expect(origin.isCleanBootstrap == false)
+        #expect(origin.adoption?.id == adoptionID)
+        #expect(origin.adoption?.phase == .prepared)
+    }
 }
 #endif

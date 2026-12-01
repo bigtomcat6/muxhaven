@@ -635,6 +635,95 @@ struct HostRuntimeDeploymentTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.cacheRoot.path).isEmpty)
     }
 
+    @Test func malformedCandidateDoesNotHideExistingManagedIncumbent() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        try FileManager.default.removeItem(
+            at: app.appendingPathComponent("Contents/Resources/host-build.json"))
+        let managed = try HostServicePaths.managedHostDirectory(
+            namespace: Self.productionNamespace, base: fixture.base)
+        let store = try HostDirectoryStore(directory: managed, verifiedFreshNamespace: true)
+        _ = store
+        let temporary = fixture.base.appendingPathComponent("Temporary", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let access = AuthAccessCounter()
+
+        let composition = try await BackgroundHostService.prepareComposition(
+            desktopNamespace: Self.productionNamespace,
+            supportBundle: app,
+            applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot,
+            temporaryBase: temporary,
+            deployment: deployment(fixture, probe: Probe()),
+            onNamespaceAccess: { _ in access.increment() },
+            registrationEvidence: { _ in .notRegistered })
+
+        #expect(composition.lifecycle != nil)
+        #expect(access.count == 1,
+                "The authenticated desktop namespace and incumbent are independent of the candidate")
+        #expect(FileManager.default.fileExists(
+            atPath: managed.appendingPathComponent("directory.sqlite").path))
+    }
+
+    @Test func malformedCandidateDoesNotHideExistingLegacyOwner() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        try FileManager.default.removeItem(
+            at: app.appendingPathComponent("Contents/Resources/host-build.json"))
+        let catalogue = try HostServicePaths.catalogueDirectory(
+            namespace: Self.productionNamespace, base: fixture.base)
+        _ = try SessionStore(directory: catalogue)
+        let temporary = fixture.base.appendingPathComponent("Temporary", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: temporary, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let access = AuthAccessCounter()
+
+        let composition = try await BackgroundHostService.prepareComposition(
+            desktopNamespace: Self.productionNamespace,
+            supportBundle: app,
+            applicationSupport: fixture.base,
+            cacheRoot: fixture.cacheRoot,
+            temporaryBase: temporary,
+            deployment: deployment(fixture, probe: Probe()),
+            onNamespaceAccess: { _ in access.increment() },
+            registrationEvidence: { _ in .notRegistered })
+
+        #expect(composition.lifecycle != nil)
+        #expect(access.count == 1)
+        #expect(try SessionStore(directory: catalogue, readOnly: true).count() == 0)
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.cacheRoot.appendingPathComponent("mh").path))
+    }
+
+    @Test func malformedCandidateCannotBootstrapACleanNamespace() async throws {
+        let key = try Fixture.key("a")
+        let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
+        let app = try fixture.makeApp(at: "Desktop.app/Contents/Helpers/MuxHavenHostRuntime.app")
+        try FileManager.default.removeItem(
+            at: app.appendingPathComponent("Contents/Resources/host-build.json"))
+        let access = AuthAccessCounter()
+
+        await #expect(throws: (any Error).self) {
+            try await BackgroundHostService.prepareComposition(
+                desktopNamespace: Self.productionNamespace,
+                supportBundle: app,
+                applicationSupport: fixture.base,
+                cacheRoot: fixture.cacheRoot,
+                temporaryBase: fixture.base.appendingPathComponent("Temporary"),
+                deployment: deployment(fixture, probe: Probe()),
+                onNamespaceAccess: { _ in access.increment() },
+                registrationEvidence: { _ in .notRegistered })
+        }
+        #expect(access.count == 0)
+        #expect(!FileManager.default.fileExists(
+            atPath: fixture.base.appendingPathComponent("MuxHaven").path))
+    }
+
     @Test func damagedLegacyCatalogueFailsClosedBeforeCreatingManagedState() async throws {
         let key = try Fixture.key("a")
         let fixture = try Fixture(namespace: Self.productionNamespace, key: key)
