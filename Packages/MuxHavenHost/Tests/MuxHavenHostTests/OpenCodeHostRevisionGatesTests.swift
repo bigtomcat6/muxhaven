@@ -10,7 +10,6 @@ import MuxHavenCore
 private struct SyntheticOpenCodeRelease {
     let directory: URL
     let database: URL
-    let executable: URL
 
     init(version: String, sessionID: String = "ses-root") throws {
         let directory = URL(fileURLWithPath: "/private/tmp/MH-release-" + UUID().uuidString)
@@ -37,13 +36,9 @@ private struct SyntheticOpenCodeRelease {
             exec /bin/sleep 20
             """.utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-        try Data("export PATH=\"$HOME/bin:/usr/bin:/bin\"\n".utf8)
-            .write(to: directory.appendingPathComponent(".zprofile"))
-        try Data("export PATH=\"$HOME/bin:/usr/bin:/bin\"\n".utf8)
-            .write(to: directory.appendingPathComponent(".zshrc"))
+        try installLoginShellStartup("export PATH=\"$HOME/bin:/usr/bin:/bin\"\n", in: directory)
         self.directory = directory
         self.database = database
-        self.executable = executable
     }
 
     func resume(version: String, sessionID: String = "ses-root") -> OpenCodeResumeContext {
@@ -282,7 +277,7 @@ private func throwsCoordinatorIssue(_ issue: HostLifecycleIssue,
     }
 }
 
-@Suite(.serialized, .timeLimit(.minutes(2)))
+@Suite(.serialized, .timeLimit(.minutes(2)), RecoveryShellIsolation())
 struct OpenCodeHostRevisionGateTests {
     @Test(arguments: [false, true])
     func revision4TargetRejects23ReviewBeforeSourceEnd(fresh: Bool) async throws {
@@ -506,9 +501,7 @@ struct OpenCodeHostRevisionGateTests {
         defer { release.remove() }
         var spec = TerminalLaunchSpec.loginShell(workingDirectory: release.directory.path)
         spec.startup = HarnessStartup(harness: .opencode)
-        spec.environment["HOME"] = release.directory.path
-        spec.environment["ZDOTDIR"] = release.directory.path
-        spec.environment["PATH"] = release.executable.deletingLastPathComponent().path + ":/usr/bin:/bin"
+        spec.environment = fixtureLaunchEnvironment(home: release.directory)
         let version = await RemoteTerminalHost.resolvedOpenCodeVersion(spec)
         #expect(version == "2.4.0")
     }

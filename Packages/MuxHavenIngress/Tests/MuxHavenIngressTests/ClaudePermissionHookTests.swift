@@ -274,16 +274,25 @@ struct ClaudePermissionHookTests {
             + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
 
         let start = ContinuousClock.now
-        let child = try startHook(input: payload, environment: environment, stdinEOFDelay: 0.15)
+        // A delayed EOF still exercises slow stdin; the unread listener consumes
+        // the rest of the same admission deadline instead of starting another.
+        let child = try startHook(input: payload, environment: environment, stdinEOFDelay: 0.1)
         defer { if child.isRunning { child.terminate() } }
+        // The connection proves the helper attempted forwarding. The time from
+        // this accept to exit is the remaining shared budget: a fresh 225 ms
+        // status budget would keep the helper alive for nearly the whole span.
+        let statusPeer = try SocketSandbox.accept(statusListener, until: .now + .seconds(1))
+        defer { close(statusPeer) }
+        let connected = ContinuousClock.now
         let result = try finishHook(child)
-        let elapsed = start.duration(to: .now)
+        let exited = ContinuousClock.now
         #expect(result.status == 0 && result.output.isEmpty && result.error.isEmpty)
-        #expect(SocketSandbox.hasPendingConnection(statusListener), "The helper must attempt status forwarding")
+        #expect(exited - connected < .milliseconds(175),
+                "Status forwarding must use the remaining admission deadline")
         // Generous wall-clock bounds: launch and scheduling grow under test load.
         // `admissionBudgetReservesMeasuredProcessLaunch` guards the budget margin;
         // this stays an end-to-end sanity check, not a load-sensitive stopwatch.
-        #expect(elapsed >= .milliseconds(220) && elapsed < .milliseconds(350))
+        #expect(exited - start >= .milliseconds(220) && exited - start < .milliseconds(350))
     }
 
     enum IdentityFailure: String, Sendable, CaseIterable {
