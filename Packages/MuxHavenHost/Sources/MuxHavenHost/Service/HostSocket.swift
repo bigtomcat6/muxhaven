@@ -270,6 +270,9 @@ public struct HostServicePaths: Sendable {
     }
 
     public static func managedCatalogueDirectory(namespace: String, build: HostBuildKey, base: URL) throws -> URL {
+        // An invalid namespace is caller error, not storage failure. Keep its
+        // unsafeDirectory classification before mapping preparation failures.
+        try validate(namespace: namespace)
         do {
             let namespaced = try managedHostDirectory(namespace: namespace, base: base)
             let keyed = try PrivateRuntimeDirectory.prepare(at: namespaced.appendingPathComponent(build.rawValue))
