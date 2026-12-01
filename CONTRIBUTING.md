@@ -23,3 +23,4 @@ Terminal output and agent sessions can expose source code, environment variables
 ## Pull requests
 
 Include scope, tests run (with platform), documentation changes, security implications and known limitations. Avoid claiming that a planned feature is implemented.
+Every pull request, including documentation-only ones, runs the public `CI` workflow on GitHub-hosted runners.
