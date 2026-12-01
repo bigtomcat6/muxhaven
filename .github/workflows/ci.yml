@@ -6,8 +6,17 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "mergespan/queue/**"]
   workflow_dispatch:
+
+# Only MergeSpan queue pushes share a group, so a later candidate replaces an
+# obsolete one. Including created keeps the branch-creation push (true) in its
+# own group so it cannot cancel the candidate push (false). Every other run
+# gets a unique run/attempt group so pull request, main and manual runs never
+# cancel each other.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event.created }}-${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/mergespan/queue/') && 'queue' || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,7 +24,7 @@ permissions:
 jobs:
   macos:
     name: macOS Swift
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !(github.event_name == 'push' && github.event.created == true) }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -42,7 +51,7 @@ jobs:
 
   linux:
     name: Linux portable
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !(github.event_name == 'push' && github.event.created == true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
