@@ -67,6 +67,12 @@ public actor MultiplexedTerminalHost: TerminalHost {
         let task: Task<Connected, any Error>
     }
 
+    /// A cold catalogue read did not admit the candidate. Keep its exact cause
+    /// for availability without weakening the existing new-work admission block.
+    private struct CatalogueAdmissionFailure: Error {
+        let cause: any Error
+    }
+
     struct RowOwner {
         let key: HostBuildKey
         let session: TerminalSession
@@ -84,6 +90,17 @@ public actor MultiplexedTerminalHost: TerminalHost {
         /// by picking one UUID.
         var conflicting: Set<TerminalSessionID> = []
         var problems: [HostBuildKey: String] = [:]
+        /// The directory selection and phases from the same snapshot this
+        /// merge read. Presentation never combines them with a newer snapshot
+        /// or a live connection cache.
+        var active: HostBuildKey?
+        var phases: [HostBuildKey: HostRuntimePhase] = [:]
+        /// Owners this merge positively proved reachable and mutually
+        /// identified. The absence of a problem alone is not health evidence.
+        var healthyOwners: Set<HostBuildKey> = []
+        /// Owners whose recorded problem is a lost connection, not an identity,
+        /// schema, storage or other Host-wide refusal.
+        var unreachableOwners: Set<HostBuildKey> = []
         /// Exact visible attempts read from verified retired catalogues.
         var retiredOwners: [TerminalSessionID: UUID] = [:]
         /// Retired builds with at least one retained catalogue row. One identity
@@ -421,8 +438,37 @@ public actor MultiplexedTerminalHost: TerminalHost {
             return "The Host directory is unavailable; saved task state is not confirmed"
         }
         let merged = await merge(snapshot: snapshot)
+        // A candidate failure can be recorded while the merge above suspends.
+        // It closes new work and must still win when the caller resumes.
+        if let newWorkBlock { return newWorkBlock }
         if let problem = merged.problem { return problem }
-        return merged.problems.values.sorted().first
+        // The selected build always wins. An unreachable build that is already
+        // retiring is local detail for Settings, not a reason to present the
+        // selected Host as disconnected or to withhold recovery.
+        if let active = merged.active, let problem = merged.problems[active] {
+            return problem
+        }
+        return globalAvailabilityProblems(merged).first
+    }
+
+    /// Per-build problems that still describe the Host as a whole. A lost
+    /// connection to a non-selected `.retiring` build is scoped only when the
+    /// same merge positively proved the selected build healthy. Identity,
+    /// schema, storage and other failures remain global; missing evidence
+    /// fails safe. `runtimeSummaries()` keeps the scoped detail.
+    private func globalAvailabilityProblems(_ merged: Merged) -> [String] {
+        guard let active = merged.active,
+              merged.phases[active] == .active,
+              merged.problems[active] == nil,
+              merged.healthyOwners.contains(active) else {
+            return merged.problems.values.sorted()
+        }
+        return merged.problems.filter { key, _ in
+            guard key != active else { return true }
+            guard merged.phases[key] == .retiring,
+                  merged.unreachableOwners.contains(key) else { return true }
+            return false
+        }.values.sorted()
     }
 
     /// Extends each reachable owner's own history window and every read-only
@@ -1184,19 +1230,37 @@ public actor MultiplexedTerminalHost: TerminalHost {
                 await peer.disconnect()
                 throw TerminalHostError.notRunning
             }
-            // A lazily connecting client reports no info until it has handshaken.
-            _ = await peer.sessions()
+            // Read a lazy client's hello/list result and its exact cause in one
+            // turn. A nil runtimeInfo() alone cannot diagnose a failed hello.
+            let info: HostRuntimeInfo?
+            let failure: (any Error)?
+            if let remote = peer as? RemoteTerminalHost {
+                let result = await remote.readCatalogue()
+                info = result.info
+                failure = result.failure
+            } else {
+                _ = await peer.sessions()
+                guard await self.connectionIsCurrent(epoch) else {
+                    await peer.disconnect()
+                    throw TerminalHostError.notRunning
+                }
+                info = await peer.runtimeInfo()
+                failure = nil
+            }
             guard await self.connectionIsCurrent(epoch) else {
                 await peer.disconnect()
                 throw TerminalHostError.notRunning
             }
-            guard let info = await peer.runtimeInfo() else {
+            guard let info else {
+                let cause: any Error
+                if let failure { cause = failure }
+                else {
+                    let detail = await peer.availabilityProblem() ?? HostLifecycleIssue.unavailable.rawValue
+                    cause = TerminalHostError.launchFailed(detail)
+                }
                 await peer.disconnect()
-                throw TerminalHostError.launchFailed(HostLifecycleIssue.unavailable.rawValue)
-            }
-            guard await self.connectionIsCurrent(epoch) else {
-                await peer.disconnect()
-                throw TerminalHostError.notRunning
+                if Task.isCancelled || cause is CancellationError { throw CancellationError() }
+                throw CatalogueAdmissionFailure(cause: cause)
             }
             // A build hash, bundle path or socket is not identity authority.
             // A newly opened socket is closed on every rejection path.
@@ -1340,12 +1404,19 @@ public actor MultiplexedTerminalHost: TerminalHost {
             return peer
         } catch {
             recordNewWorkFailure(error)
+            if error is CatalogueAdmissionFailure {
+                throw TerminalHostError.launchFailed(Self.describe(error))
+            }
             throw error
         }
     }
 
     func recordNewWorkFailure(_ error: any Error) {
         guard !stopped else { return }
+        if error is CatalogueAdmissionFailure {
+            newWorkBlock = Self.describe(error)
+            return
+        }
         switch Self.lifecycleIssue(error) {
         case .unavailable, .invalidRuntime, .wrongOwner, .incompatibleSchema:
             newWorkBlock = Self.describe(error)
@@ -1697,6 +1768,10 @@ public actor MultiplexedTerminalHost: TerminalHost {
 
     private func computeMerge(snapshot: HostDirectorySnapshot) async -> MergeComputation {
         var computation = MergeComputation()
+        computation.merged.active = snapshot.active
+        for record in snapshot.runtimes {
+            computation.merged.phases[record.key] = record.phase
+        }
         let ordered = snapshot.runtimes.sorted { $0.key.rawValue < $1.key.rawValue }
         var catalogues: [(key: HostBuildKey, hostID: UUID,
                           rows: [TerminalSession], retired: Bool)] = []
@@ -1734,8 +1809,14 @@ public actor MultiplexedTerminalHost: TerminalHost {
             if let problem = outcome.problem {
                 computation.problems[record.key] = problem
                 computation.merged.problems[record.key] = problem
+                if outcome.unreachable {
+                    computation.merged.unreachableOwners.insert(record.key)
+                }
             } else {
                 computation.clearProblems.insert(record.key)
+                if outcome.info != nil {
+                    computation.merged.healthyOwners.insert(record.key)
+                }
                 if let info = outcome.info, info.supportsEndAndForget, let generation = info.generation {
                     capableOwners[record.key] = HostReference(hostID: record.hostID, generation: generation)
                 }
@@ -1787,31 +1868,43 @@ public actor MultiplexedTerminalHost: TerminalHost {
     }
 
     private func readOwner(_ record: HostRuntimeRecord) async
-        -> (rows: [TerminalSession], problem: String?, info: HostRuntimeInfo?) {
+        -> (rows: [TerminalSession], problem: String?, info: HostRuntimeInfo?,
+            unreachable: Bool) {
         do {
             let entry = try await owner(for: record)
             guard !stopped else {
-                return ([], HostLifecycleIssue.unavailable.rawValue, nil)
+                return ([], HostLifecycleIssue.unavailable.rawValue, nil, false)
             }
-            let rows = await entry.peer.sessions()
+            let rows: [TerminalSession]
+            let info: HostRuntimeInfo?
+            if let remote = entry.peer as? RemoteTerminalHost {
+                let result = await remote.readCatalogue()
+                if let error = result.failure {
+                    return (result.rows, Self.describe(error), nil, error is HostEndpointUnavailable)
+                }
+                rows = result.rows
+                info = result.info
+            } else {
+                rows = await entry.peer.sessions()
+                if let problem = await entry.peer.availabilityProblem() {
+                    return (rows, problem, nil, false)
+                }
+                info = await entry.peer.runtimeInfo()
+            }
             guard !stopped else {
-                return (rows, HostLifecycleIssue.unavailable.rawValue, nil)
+                return (rows, HostLifecycleIssue.unavailable.rawValue, nil, false)
             }
-            // `sessions()` reports cached rows instead of throwing on a lost
-            // transport. Reachability is only the explicit availability answer
-            // plus current executing identity, never "no throw".
-            if let problem = await entry.peer.availabilityProblem() {
-                return (rows, problem, nil)
+            guard let info else {
+                return (rows, HostLifecycleIssue.unavailable.rawValue, nil, false)
             }
-            guard let info = await entry.peer.runtimeInfo(),
-                  info.hostID == record.hostID,
-                  info.buildIdentity?.hostBuild?.key == record.key else {
-                return (rows, HostLifecycleIssue.unavailable.rawValue, nil)
-            }
+            do { try Self.validateIdentity(record: record, info: info) }
+            catch { return (rows, Self.describe(error), nil, false) }
             if connected[record.key] != nil { connected[record.key]?.info = info }
-            return (rows, nil, info)
+            return (rows, nil, info, false)
         } catch {
-            return (lastKnown[record.key] ?? [], Self.describe(error), nil)
+            let cause = (error as? CatalogueAdmissionFailure)?.cause ?? error
+            return (lastKnown[record.key] ?? [], Self.describe(cause), nil,
+                    cause is HostEndpointUnavailable)
         }
     }
 
@@ -1906,11 +1999,13 @@ public actor MultiplexedTerminalHost: TerminalHost {
 
     private static func describe(_ error: any Error) -> String {
         if let issue = lifecycleIssue(error) { return issue.rawValue }
-        if case .launchFailed(let reason) = error as? TerminalHostError { return reason }
+        let cause = (error as? CatalogueAdmissionFailure)?.cause ?? error
+        if case .launchFailed(let reason) = cause as? TerminalHostError { return reason }
         return HostLifecycleIssue.unavailable.rawValue
     }
 
     nonisolated static func lifecycleIssue(_ error: any Error) -> HostLifecycleIssue? {
+        let error = (error as? CatalogueAdmissionFailure)?.cause ?? error
         if let issue = error as? HostLifecycleIssue { return issue }
         guard case .launchFailed(let raw) = error as? TerminalHostError else { return nil }
         return HostLifecycleIssue(rawValue: raw)

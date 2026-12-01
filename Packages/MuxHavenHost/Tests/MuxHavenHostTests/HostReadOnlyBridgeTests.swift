@@ -99,7 +99,7 @@ struct HostReadOnlyBridgeTests {
 
 /// Lock owns callback state; accept worker is joined and socket closed before cleanup.
 final class ObservationHostFixture: @unchecked Sendable {
-    enum Mode: Sendable { case normal, changedGeneration, unsupportedVersion, silent, wrongID }
+    enum Mode: Sendable { case normal, changedGeneration, unsupportedVersion, helloRefused, silent, wrongID }
     let paths: HostServicePaths
     let session = TerminalSession(title: "fixture", workingDirectory: "/synthetic", harness: .shell)
     private let listener: Int32
@@ -140,7 +140,11 @@ final class ObservationHostFixture: @unchecked Sendable {
                     switch request.operation {
                     case .hello:
                         tag = "hello"
-                        body = .hello(HostHello(version: mode == .unsupportedVersion ? 2 : 1, hostID: UUID(), generation: generation))
+                        if mode == .helloRefused {
+                            body = .failure(.launchFailed("The app and background Host use incompatible protocols"))
+                        } else {
+                            body = .hello(HostHello(version: mode == .unsupportedVersion ? 2 : 1, hostID: UUID(), generation: generation))
+                        }
                     case .list:
                         tag = "list"; body = .sessions([session], false)
                         if mode == .changedGeneration { responseGeneration = UUID() }
