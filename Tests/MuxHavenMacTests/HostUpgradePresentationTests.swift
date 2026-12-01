@@ -63,17 +63,17 @@ struct HostUpgradePresentationTests {
         #expect(summary.contains(Strings.capabilitySurfaceLifecycle) == (revision == 1))
     }
 
-    @Test func liveUpgradeActionIsInformationalAndNeverPreparesOrEnds() async {
+    @Test func unknownLiveUpgradeActionIsInformationalAndNeverPreparesOrEnds() async {
         let terminal = TerminalSession(
-            title: "Live legacy", workingDirectory: "/tmp", harness: .shell,
+            title: "Unverified owner", workingDirectory: "/tmp", harness: .shell,
             process: .running, recordID: SessionRecordID())
         let host = RecordingRuntimeHost(info: nil, rows: [terminal])
         let model = AppModel(host: host, isDemo: false)
         model.apply([terminal])
 
-        await model.explainHostUpgrade(terminal)
+        model.explainHostUpgrade(terminal)
 
-        #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeContinuesRunning)
+        #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeOwnershipUnknown)
         #expect(model.hostUpgradeNotice?.terminalID == terminal.id)
         #expect(model.hostUpgradePresentation == nil)
         #expect(model.hostUpgradeProgress == nil)
@@ -81,10 +81,45 @@ struct HostUpgradePresentationTests {
         #expect(await host.recoverCalls == 0)
 
         // Repeated clicks are harmless and do not create a plan or effect.
-        await model.explainHostUpgrade(terminal)
-        #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeContinuesRunning)
+        model.explainHostUpgrade(terminal)
+        #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeOwnershipUnknown)
         #expect(model.hostUpgradePresentation == nil)
         #expect(await host.terminateCalls == 0)
+    }
+
+    @Test func informationalClickDoesNotConnectManagedPeers() async throws {
+        try await withUpgradeFixture { fixture in
+            var source = try await fixture.createSource()
+            source.metadata = nil // Don't enqueue unrelated group initialization in the App.
+            try await fixture.activateTarget()
+            let model = fixture.model()
+            model.apply([source])
+            await model.refreshRuntimeInfo()
+            // Preserve the earlier owner evidence without connecting the facade
+            // to the source, as when a drifting connection needs a fresh probe.
+            model.terminalRuntimeInfo[source.id] = await fixture.sourcePeer.runtimeInfo()
+            #expect(model.canOfferHostUpgrade(source))
+            #expect(fixture.sourceConnectCount == 0)
+
+            model.explainHostUpgrade(source)
+
+            // The facade connector is where production can enter reconciliation,
+            // service start and guarded retirement, even for runtime summaries.
+            #expect(fixture.sourceConnectCount == 0)
+            #expect(await fixture.sourcePeer.endCallCount == 0)
+            #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeContinuesRunning)
+        }
+    }
+
+    @Test func unavailableUpgradeIsUnknownEvenIfTheRowHasRecoveryHistory() {
+        var terminal = retainedConversation()
+        terminal.process = .unavailable
+        let model = AppModel(host: RecordingRuntimeHost(info: nil), isDemo: false)
+        model.apply([terminal])
+
+        model.explainHostUpgrade(terminal)
+
+        #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeOwnershipUnknown)
     }
 
     @Test func endedUpgradeActionPointsToRecoveryInsteadOfRecreating() async {
@@ -93,7 +128,7 @@ struct HostUpgradePresentationTests {
         let model = AppModel(host: host, isDemo: false)
         model.apply([terminal])
 
-        await model.explainHostUpgrade(terminal)
+        model.explainHostUpgrade(terminal)
 
         #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeUseRecovery)
         #expect(model.hostUpgradePresentation == nil)
@@ -102,14 +137,14 @@ struct HostUpgradePresentationTests {
         #expect(await host.recoverCalls == 0)
     }
 
-    @Test func endedUpgradeActionDoesNotInventRecoverability() async {
+    @Test func endedUpgradeActionDoesNotInventRecoverability() {
         var terminal = retainedConversation()
         terminal.retentionReason = nil
         let host = RecordingRuntimeHost(info: nil, rows: [terminal])
         let model = AppModel(host: host, isDemo: false)
         model.apply([terminal])
 
-        await model.explainHostUpgrade(terminal)
+        model.explainHostUpgrade(terminal)
 
         #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeEnded)
         #expect(model.hostUpgradeNotice?.text != Strings.hostUpgradeUseRecovery)
@@ -119,7 +154,8 @@ struct HostUpgradePresentationTests {
         let terminal = TerminalSession(
             title: "Live legacy", workingDirectory: "/tmp", harness: .shell,
             process: .running, recordID: SessionRecordID())
-        let host = RecordingRuntimeHost(info: nil, rows: [terminal])
+        let legacy = HostRuntimeInfo(buildIdentity: nil, generation: UUID())
+        let host = RecordingRuntimeHost(info: legacy, rows: [terminal])
         let model = AppModel(host: host, isDemo: false)
         model.apply([terminal])
         model.hostAdoptionPresentation = .legacyWaiting(
@@ -127,14 +163,16 @@ struct HostUpgradePresentationTests {
             socket: URL(fileURLWithPath: "/private/tmp/mh-socket"),
             catalogue: URL(fileURLWithPath: "/private/tmp/mh-catalogue"))
 
-        await model.explainHostUpgrade(terminal)
+        await model.refreshRuntimeInfo()
+        await model.refreshTerminalRuntimeInfo(for: terminal.id)
+        model.explainHostUpgrade(terminal)
 
         #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeLegacyContinuesRunning)
         #expect(model.hostUpgradePresentation == nil)
         #expect(await host.terminateCalls == 0)
     }
 
-    @Test func legacyWaitingNeverPromisesAnEndedTerminalKeepsRunning() async {
+    @Test func legacyWaitingNeverPromisesAnEndedTerminalKeepsRunning() {
         var terminal = retainedConversation()
         terminal.retentionReason = .interrupted
         let host = RecordingRuntimeHost(info: nil, rows: [terminal])
@@ -145,7 +183,7 @@ struct HostUpgradePresentationTests {
             socket: URL(fileURLWithPath: "/private/tmp/mh-socket"),
             catalogue: URL(fileURLWithPath: "/private/tmp/mh-catalogue"))
 
-        await model.explainHostUpgrade(terminal)
+        model.explainHostUpgrade(terminal)
 
         // The ended row wins over the legacy selection: it points at its own
         // eligible recovery and never claims the old service keeps it running.
@@ -172,6 +210,26 @@ struct HostUpgradePresentationTests {
             await model.refreshTerminalRuntimeInfo(for: source.id)
             // The positively different owner is now draining behind the target.
             #expect(model.canOfferHostUpgrade(source))
+
+            model.explainHostUpgrade(source)
+            #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeContinuesRunning)
+
+            // Connectivity evidence can be lost between menu construction and
+            // click, without the loaded terminal row having caught up yet.
+            model.terminalRuntimeInfo[source.id] = nil
+            #expect(!model.canOfferHostUpgrade(source))
+            model.explainHostUpgrade(source)
+            #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeOwnershipUnknown)
+
+            // The same record can now name a different lifetime. Even on Home
+            // the prior informational feedback must not outlive that row.
+            let replacement = TerminalSession(title: "Replacement", workingDirectory: "/tmp",
+                                              harness: .shell, recordID: source.recordID)
+            model.apply([replacement])
+            #expect(model.hostUpgradeNotice == nil)
+            model.explainHostUpgrade(source)
+            #expect(model.hostUpgradeNotice?.text == Strings.hostUpgradeOwnershipUnknown)
+            #expect(model.hostUpgradeNotice?.terminalID == source.id)
         }
     }
 
@@ -184,7 +242,7 @@ struct HostUpgradePresentationTests {
                 recordID: recordID, restoration: .shell(directory: "/tmp"))
             try await fixture.directory.reserveUpgrade(plan)
             let model = fixture.model()
-            model.apply(await fixture.facade.sessions())
+            #expect(model.sessions.isEmpty)
 
             await model.refreshHostUpgradeDiagnostics()
             let retained = try #require(model.hostRetainedUpgrades.first {
@@ -226,7 +284,6 @@ struct HostUpgradePresentationTests {
                 recordID: recordID, restoration: .shell(directory: "/tmp"))
             try await fixture.directory.reserveUpgrade(plan)
             let model = fixture.model()
-            model.apply(await fixture.facade.sessions())
             await model.refreshHostUpgradeDiagnostics()
             #expect(model.hostRetainedUpgrades.first {
                 $0.operationID == plan.id
@@ -937,6 +994,39 @@ struct HostUpgradePresentationTests {
             socket: paths.socket, catalogue: legacyCatalogue))
         #expect(model.hostRuntimeSettings.selected == nil)
         #expect(await controller.lastReconciliation() == nil)
+    }
+
+    @Test func selectionChangeReplacesLegacyEvidenceWithoutOpeningSettings() async throws {
+        let fixture = try await CandidateActivationFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let model = AppModel(host: DesktopOnlyUpdateHost(runtimeInfo: nil), isDemo: false,
+                             hostLifecycle: fixture.controller)
+        await model.start()
+        do {
+            let initialDeadline = ContinuousClock.now + .seconds(2)
+            while model.hostAdoptionPresentation == .unavailable, ContinuousClock.now < initialDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard case .legacyWaiting = model.hostAdoptionPresentation else {
+                Issue.record("The initial legacy selection was not observed")
+                try await model.prepareToQuit(ending: nil)
+                return
+            }
+            #expect(try await fixture.controller.adoptLegacyAfterSafeStop() == .adopted)
+            try await fixture.activateSource()
+            #expect(await fixture.controller.activateBundledCandidate() == .activated(fixture.targetKey))
+
+            let adoptedDeadline = ContinuousClock.now + .seconds(2)
+            while model.hostAdoptionPresentation != .adopted, ContinuousClock.now < adoptedDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(model.hostAdoptionPresentation == .adopted)
+            #expect(model.hostUpgradeReceiverID == fixture.targetPeer.info.hostID)
+        } catch {
+            try await model.prepareToQuit(ending: nil)
+            throw error
+        }
+        try await model.prepareToQuit(ending: nil)
     }
 
     @Test func normalConnectionActivatesNewerCandidateAndKeepsOldRoutesUsable() async throws {

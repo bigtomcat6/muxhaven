@@ -481,7 +481,7 @@ enum Strings {
         String(localized: "This terminal has ended. Recover it from its session page; Upgrade does not recreate it.", bundle: bundle)
     }
     static var hostUpgradeOwnershipUnknown: String {
-        String(localized: "This terminal's ownership is unknown. Upgrade will not recreate it; use the session's own recovery action if it is available.", bundle: bundle)
+        String(localized: "This terminal's status or Host ownership is unknown. Upgrade will not recreate it; use the session's own recovery action if it is available.", bundle: bundle)
     }
     static var hostRetainedUpgrades: String { String(localized: "Retained terminal operations", bundle: bundle) }
     static var hostRetainedUpgradesHelp: String {

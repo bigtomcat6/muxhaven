@@ -30,6 +30,7 @@ struct HostUpgradeNoticeOverlay: View {
             // VoiceOver hears each new result without a focus move. Reusing the
             // same notice identity does not repeat the announcement.
             .task(id: notice.id) {
+                guard !Task.isCancelled, self.notice?.id == notice.id else { return }
                 AccessibilityNotification.Announcement(notice.text).post()
             }
         }

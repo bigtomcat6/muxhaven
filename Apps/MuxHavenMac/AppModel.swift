@@ -38,6 +38,9 @@ final class AppModel {
     var hiddenRetiredSessionProblem: String?
     var hostNewWorkProblem: String?
     var hostAdoptionPresentation: HostAdoptionPresentation = .unavailable
+    var hostUpgradeReceiverID: UUID?
+    @ObservationIgnored var hostSelectionRefresh = UUID()
+    @ObservationIgnored private var hostSelectionTask: Task<Void, Never>?
     var hostAdoptionProblem: String?
     var hostAdoptionInProgress = false
     var hostReconciliationReport: HostLifecycleReconciliation?
@@ -319,6 +322,7 @@ final class AppModel {
     deinit {
         catalogueTask?.cancel()
         healthTask?.cancel()
+        hostSelectionTask?.cancel()
         selectedRuntimeInfoTask?.cancel()
         branchRefreshTask?.cancel()
     }
@@ -398,6 +402,20 @@ final class AppModel {
         // The bootstrap placeholder cannot own the catalogue and health tasks.
         guard !started, !(host is UnavailableTerminalHost) else { return }
         started = true
+        if let hostLifecycle {
+            hostSelectionTask = Task { [weak self] in
+                let (updates, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                // Treat callbacks as wakeups, not as cached answers. Register
+                // first so a transition during the initial read isn't missed.
+                let observer = await hostLifecycle.addSelectionObserver { _ in signal.yield(()) }
+                signal.yield(())
+                for await _ in updates {
+                    guard let self, !Task.isCancelled else { break }
+                    await refreshHostSelectionPresentation()
+                }
+                await hostLifecycle.removeSelectionObserver(observer)
+            }
+        }
         catalogueTask = Task { [weak self, host] in
             guard let appearance = self?.terminalProfile.appearance else { return }
             await host.setAppearance(appearance)
@@ -436,11 +454,6 @@ final class AppModel {
                 }
                 if case .session(let id) = self?.route {
                     await self?.refreshTerminalRuntimeInfo(for: id)
-                }
-                // Populate the read-only selection once so the informational
-                // terminal action does not depend on Settings having loaded it.
-                if self?.hostLifecycle != nil, self?.hostAdoptionPresentation == .unavailable {
-                    await self?.refreshHostSelectionView()
                 }
                 self?.offerRecoveryIfNeeded()
                 do { try await healthSleep() } catch { return }
@@ -568,13 +581,17 @@ final class AppModel {
         selectedRuntimeInfoTask = nil
         terminalRuntimeInfoRequests.removeAll()
         terminalRuntimeInfo.removeAll()
-        catalogueTask?.cancel(); healthTask?.cancel()
+        catalogueTask?.cancel(); healthTask?.cancel(); hostSelectionTask?.cancel()
         started = false
         cancelBranchRefresh()
         await branchRefreshTask?.value
         await catalogueTask?.value
         await healthTask?.value
+        await hostSelectionTask?.value
         catalogueTask = nil; healthTask = nil
+        hostSelectionTask = nil
+        hostAdoptionPresentation = .unavailable
+        hostUpgradeReceiverID = nil
     }
 
     var sections: [GroupSection] {
@@ -966,11 +983,23 @@ final class AppModel {
         let publishable = update.sessions.filter { !isHiddenRetiredSession($0, retired: update.retired) }
         let known = Set(publishable.map(\.id))
         let previous = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        if let notice = hostUpgradeNotice, let old = previous[notice.terminalID],
+           !publishable.contains(where: {
+               $0.id == old.id && $0.recordID == old.recordID && $0.process == old.process
+           }) {
+            hostUpgradeNotice = nil
+        }
         let baselines = Dictionary(uniqueKeysWithValues: publishable.compactMap { session in
             attentionPredecessor(for: session, in: previous).map { (session.id, $0) }
         })
         let now = Date()
         for session in publishable {
+            if let old = previous[session.id],
+               old.recordID != session.recordID || old.surface != session.surface
+                || old.process.isLive != session.process.isLive {
+                terminalRuntimeInfo[session.id] = nil
+                terminalRuntimeInfoRequests[session.id] = nil
+            }
             // A surface replacement keeps the same durable record but a new terminal
             // lifetime. Carry the app-side read/name/pin presentation across before
             // registering the new ID, never replaying a notification for it.
