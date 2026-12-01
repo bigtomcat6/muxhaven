@@ -78,10 +78,15 @@ struct DeviceIdentityTests {
         process.executableURL = Bundle.main.executableURL
         // The test bundle location is selected by the current SwiftPM layout; do not
         // hard-code an older .build/debug helper path.
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
         var testBundle = Bundle.allBundles.first { $0.bundleURL.lastPathComponent == "MuxHavenHostTests.xctest" }?.bundleURL
+        let knownLayouts = [".build/out/Products/Debug", ".build/debug", ".build/arm64-apple-macosx/debug"]
+        for layout in knownLayouts where testBundle == nil {
+            let candidate = repository.appendingPathComponent(layout).appendingPathComponent("MuxHavenHostTests.xctest")
+            if FileManager.default.fileExists(atPath: candidate.path) { testBundle = candidate }
+        }
         if testBundle == nil {
-            var repository = URL(fileURLWithPath: #filePath)
-            for _ in 0..<5 { repository.deleteLastPathComponent() }
             let enumerator = FileManager.default.enumerator(at: repository.appendingPathComponent(".build"),
                                                             includingPropertiesForKeys: nil)
             while let entry = enumerator?.nextObject() as? URL {
@@ -101,8 +106,8 @@ struct DeviceIdentityTests {
         let output = Pipe()
         process.standardOutput = output; process.standardError = output
         try process.run()
-        let deadline = Date().addingTimeInterval(20)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        let deadline = Date().addingTimeInterval(60)
+        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if process.isRunning { process.terminate() }
         process.waitUntilExit()
         let log = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)

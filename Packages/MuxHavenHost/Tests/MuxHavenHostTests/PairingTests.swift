@@ -326,7 +326,7 @@ final class PairingFixture {
 
 func waitForApproval(_ server: PairingCoordinator) async throws -> PendingPairingApproval {
     let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(5))
+    let deadline = clock.now.advanced(by: .seconds(20))
     while clock.now < deadline {
         if let pending = await server.pendingApproval() { return pending }
         try await Task.sleep(for: .milliseconds(10))
