@@ -121,6 +121,30 @@ struct HookExecutableTests {
         var value: ContinuousClock.Instant? { lock.withLock { instant } }
     }
 
+    /// Captures a `Process` termination exactly when Foundation reports it, so
+    /// assertions never read `terminationStatus` from a still-running process.
+    /// All access to the recorded result is protected by the lock.
+    private final class ProcessTermination: @unchecked Sendable {
+        typealias Result = (observedAt: DispatchTime, reason: Process.TerminationReason, status: Int32)
+        private let lock = NSLock()
+        private var recorded: Result?
+        private let done = DispatchSemaphore(value: 0)
+
+        func record(_ process: Process) {
+            let value = (DispatchTime.now(), process.terminationReason, process.terminationStatus)
+            lock.withLock { recorded = value }
+            done.signal()
+        }
+
+        func wait(until timeout: DispatchTime) -> Bool {
+            done.wait(timeout: timeout) == .success
+        }
+
+        var value: Result? {
+            lock.withLock { recorded }
+        }
+    }
+
     private func syntheticChild(_ arguments: [String], home: URL) -> Process {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -488,7 +512,7 @@ struct HookExecutableTests {
         #expect(result.output.isEmpty)
     }
 
-    @Test func startupArgvCannotBlockOnAnUnreadOutputPipe() async throws {
+    @Test func startupArgvCannotBlockOnAnUnreadOutputPipe() throws {
         let dir = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let child = Process(), output = Pipe()
@@ -511,19 +535,39 @@ struct HookExecutableTests {
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
-        let start = ContinuousClock.now
+        let termination = ProcessTermination()
+        child.terminationHandler = { termination.record($0) }
         try child.run()
-        try output.fileHandleForWriting.close()
-        while child.isRunning && start.duration(to: .now) < .milliseconds(400) { try await Task.sleep(for: .milliseconds(5)) }
-        let exited = !child.isRunning
-        if !exited {
-            kill(child.processIdentifier, SIGKILL)
-            let deadline = ContinuousClock.now + .seconds(1)
-            while child.isRunning && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let livenessDeadline = DispatchTime.now() + .milliseconds(900)
+        // Kill and confirm termination on every exit path, including a thrown
+        // require. Reading `terminationStatus` or the read end is only safe
+        // after the handler has observed termination.
+        defer {
+            if termination.value == nil {
+                _ = kill(child.processIdentifier, SIGKILL)
+                _ = termination.wait(until: .now() + .seconds(2))
+            }
         }
-        #expect(exited, "An unread stdout pipe must not defeat the hook's 250 ms budget")
-        #expect(child.terminationReason == .exit)
-        #expect(child.terminationStatus == 1)
+        try output.fileHandleForWriting.close()
+        // The helper's 250 ms watchdog starts only after launch. A normal query
+        // is separately covered by `launchArgsPrintsPortThenArguments` (<250 ms);
+        // this fixture proves an unread output pipe cannot defeat the watchdog.
+        // Allow 650 ms beyond the watchdog for hosted launch and scheduling while
+        // still failing a watchdog delayed past one second.
+        guard termination.wait(until: livenessDeadline) else {
+            _ = kill(child.processIdentifier, SIGKILL)
+            let reaped = termination.wait(until: .now() + .seconds(2))
+            Issue.record(reaped
+                ? "The hook exited only after the 900 ms liveness bound"
+                : "The hook did not exit within the 900 ms liveness bound")
+            return
+        }
+        let result = try #require(termination.value)
+        // An already-signaled semaphore can succeed even after the deadline.
+        #expect(result.observedAt <= livenessDeadline,
+                "The hook's termination was observed after the 900 ms liveness bound")
+        #expect(result.reason == .exit)
+        #expect(result.status == 1)
         #expect(try output.fileHandleForReading.readToEnd()?.count == filled)
     }
 

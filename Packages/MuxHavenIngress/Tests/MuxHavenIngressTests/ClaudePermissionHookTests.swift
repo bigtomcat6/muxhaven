@@ -261,6 +261,16 @@ struct ClaudePermissionHookTests {
                 "In-process work must leave launch room inside the 250 ms Claude budget")
     }
 
+    /// Slow stdin cannot consume a harness's request forever: the helper arms
+    /// its admission deadline before it reads stdin and exits fail-open when
+    /// stdin never reaches EOF. The status listener stays unread, so no partial
+    /// request may be forwarded. This is deterministic because the fixture never
+    /// releases EOF: the helper's own deadline decides the outcome, not the
+    /// parent/child scheduling race that made a timed EOF release flaky.
+    ///
+    /// The send side of the same shared budget is covered at its seam by
+    /// `StatusIngressTests.clientWriteToNonReadingPeerHasWholeDeadline`; the
+    /// helper's watchdog keeps the whole attempt inside the admission window.
     @Test func slowStdinAndUnreadStatusSocketShareTheFailOpenBudget() throws {
         let runtime = try makeRuntime()
         defer { cleanup(runtime) }
@@ -273,17 +283,59 @@ struct ClaudePermissionHookTests {
         let payload = Data((#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":""#
             + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
 
+        // The payload arrives, but EOF is withheld for the whole admission
+        // window. No bytes may be forwarded before EOF, and the helper must end
+        // the wait at its own deadline rather than wait for more stdin.
         let start = ContinuousClock.now
-        let child = try startHook(input: payload, environment: environment, stdinEOFDelay: 0.15)
+        let child = try startHook(input: payload, environment: environment, leaveStdinOpen: true)
+        // The child is reaped by finishHook; this only releases the parent's
+        // write end if the test fails before that point.
+        defer { if let stdinWriter = child.stdinWriter { close(stdinWriter) } }
         defer { if child.isRunning { child.terminate() } }
         let result = try finishHook(child)
         let elapsed = start.duration(to: .now)
-        #expect(result.status == 0 && result.output.isEmpty && result.error.isEmpty)
-        #expect(SocketSandbox.hasPendingConnection(statusListener), "The helper must attempt status forwarding")
-        // Generous wall-clock bounds: launch and scheduling grow under test load.
-        // `admissionBudgetReservesMeasuredProcessLaunch` guards the budget margin;
-        // this stays an end-to-end sanity check, not a load-sensitive stopwatch.
-        #expect(elapsed >= .milliseconds(220) && elapsed < .milliseconds(350))
+        #expect(result.status == 0, "Unfinished stdin must stay fail-open")
+        #expect(result.output.isEmpty, "Unfinished stdin must not invent a decision")
+        #expect(result.error.isEmpty, "Unfinished stdin must stay silent")
+        #expect(!SocketSandbox.hasPendingConnection(statusListener),
+                "Unfinished stdin must not forward a partial request")
+        // Launch is outside the helper's clock; this only rejects an unbounded
+        // stdin wait or a fresh user-visible budget, not normal scheduling.
+        #expect(elapsed < .seconds(1), "The admission deadline must end an unfinished stdin wait")
+        #expect(elapsed >= ClaudePermissionIngress.admissionWorkTimeout,
+                "An unfinished stdin must consume the admission deadline, not return early")
+    }
+
+    /// A large stdin delivered with an immediate EOF must still be forwarded
+    /// whole to the legacy status socket before failing open. EOF is queued with
+    /// the payload, so this fixture does not race the helper's monotonic
+    /// admission clock or depend on the watchdog.
+    @Test func largeStdinForwardsTheWholeEnvelopeBeforeFailOpen() throws {
+        let runtime = try makeRuntime()
+        defer { cleanup(runtime) }
+        let statusSocket = runtime.appendingPathComponent("status.sock")
+        let statusListener = try SocketSandbox.listen(at: statusSocket)
+        defer { close(statusListener) }
+        let terminalID = TerminalSessionID()
+        let environment = [MuxHavenEnvironment.terminalID: terminalID.rawValue.uuidString,
+                           MuxHavenEnvironment.statusSocket: statusSocket.path]
+        let payload = Data((#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":""#
+            + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
+
+        let child = try startHook(input: payload, environment: environment)
+        defer { if child.isRunning { child.terminate() } }
+        let statusPeer = try SocketSandbox.accept(statusListener, until: .now + .seconds(2))
+        defer { close(statusPeer) }
+        // Reading the peer completes the forwarding send, so this assertion does
+        // not depend on the unread-socket deadline.
+        let statusBytes = try SocketSandbox.readAll(statusPeer, until: .now + .seconds(2))
+        let forwarded = try JSONDecoder().decode(StatusIngressMessage.self, from: statusBytes)
+        #expect(forwarded.terminalID == terminalID)
+        #expect(forwarded.payload == payload, "The helper must forward the whole stdin payload")
+        let result = try finishHook(child)
+        #expect(result.status == 0, "A missing Host must stay fail-open")
+        #expect(result.output.isEmpty, "A missing Host must not invent a decision")
+        #expect(result.error.isEmpty, "A missing Host must stay silent")
     }
 
     enum IdentityFailure: String, Sendable, CaseIterable {
@@ -624,6 +676,9 @@ struct ClaudePermissionHookTests {
         let pid: pid_t
         let output: Int32
         let error: Int32
+        /// The parent's stdin write end when the fixture intentionally keeps
+        /// stdin open; nil otherwise.
+        let stdinWriter: Int32?
         var isRunning: Bool { kill(pid, 0) == 0 }
         func terminate() {
             _ = kill(pid, SIGTERM)
@@ -640,7 +695,8 @@ struct ClaudePermissionHookTests {
 
     /// Uses `posix_spawn` rather than Foundation `Process`: many short-lived helpers
     /// in one test process can otherwise hit a `waitUntilExit` run-loop deadlock.
-    private func startHook(input: Data, environment: [String: String], stdinEOFDelay: TimeInterval = 0) throws -> HookProcess {
+    private func startHook(input: Data, environment: [String: String],
+                           leaveStdinOpen: Bool = false) throws -> HookProcess {
         try #require(FileManager.default.isExecutableFile(atPath: Self.executable.path),
                      "Build muxhaven-hook before executable tests")
         var inputPair: [Int32] = [-1, -1], outputPipe: [Int32] = [-1, -1], errorPipe: [Int32] = [-1, -1]
@@ -694,8 +750,16 @@ struct ClaudePermissionHookTests {
         var one: Int32 = 1
         _ = setsockopt(inputPair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
         do {
+            // Deliver the request before deciding about EOF: a fixture that keeps
+            // stdin open still exercises a real unanswered payload, not an idle one.
             try SocketSandbox.writeAll(input, to: inputPair[0])
-            if stdinEOFDelay > 0 { Thread.sleep(forTimeInterval: stdinEOFDelay) }
+            if leaveStdinOpen {
+                // The fixture keeps stdin open so the helper's admission deadline,
+                // not a parent/child scheduling race, decides the outcome. The
+                // caller owns this fd and must close it on failure paths.
+                return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0],
+                                   stdinWriter: inputPair[0])
+            }
             close(inputPair[0])
         } catch {
             close(inputPair[0])
@@ -706,7 +770,7 @@ struct ClaudePermissionHookTests {
             close(errorPipe[0])
             throw error
         }
-        return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0])
+        return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0], stdinWriter: nil)
     }
 
     private func finishHook(_ hook: HookProcess) throws -> HookResult {

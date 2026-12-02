@@ -198,7 +198,20 @@ extension PersistentTerminalHost {
     }
 
     public nonisolated static func validateNativeRecovery(_ target: OpenCodeResumeContext, _ configuration: OpenCodeConfigurationReference?) async throws {
-        let executable = try await recoveryExecutable(target)
+        try await validateNativeRecovery(
+            target, configuration, shell: accountRecoveryShell(target),
+            baseEnvironment: ProcessInfo.processInfo.environment)
+    }
+
+    /// The same lookup and validation with an explicit shell and ambient
+    /// environment. Fixtures use this so their provider discovery does not
+    /// depend on the test account's login shell or startup files.
+    nonisolated static func validateNativeRecovery(
+        _ target: OpenCodeResumeContext, _ configuration: OpenCodeConfigurationReference?,
+        shell: String, baseEnvironment: [String: String]
+    ) async throws {
+        let executable = try await recoveryExecutable(
+            target, shell: shell, baseEnvironment: baseEnvironment)
         try await OpenCodeRecovery.validate(target, executable: executable, configuration: configuration)
     }
 
@@ -207,17 +220,23 @@ extension PersistentTerminalHost {
     }
 
     public nonisolated static func proposeNativeRecovery(_ target: OpenCodeResumeContext, _ configuration: OpenCodeConfigurationReference?) async throws -> OpenCodeRecoveryProposal {
-        let executable = try await recoveryExecutable(target)
+        let executable = try await recoveryExecutable(
+            target, shell: accountRecoveryShell(target),
+            baseEnvironment: ProcessInfo.processInfo.environment)
         return try await OpenCodeRecovery.proposal(target, executable: executable, configuration: configuration)
     }
 
-    private nonisolated static func recoveryExecutable(_ target: OpenCodeResumeContext) async throws -> URL {
-        let spec = TerminalLaunchSpec.loginShell(workingDirectory: target.launch.workingDirectory)
-        var environment = AgentMessagingOperatorPolicy.removingPeerAnswers(
-            from: ProcessInfo.processInfo.environment)
+    private nonisolated static func accountRecoveryShell(_ target: OpenCodeResumeContext) -> String {
+        TerminalLaunchSpec.loginShell(workingDirectory: target.launch.workingDirectory).executable
+    }
+
+    private nonisolated static func recoveryExecutable(
+        _ target: OpenCodeResumeContext, shell: String, baseEnvironment: [String: String]
+    ) async throws -> URL {
+        var environment = AgentMessagingOperatorPolicy.removingPeerAnswers(from: baseEnvironment)
         environment.merge(target.launch.environment) { _, new in new }
         for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] { environment[key] = target.launch.environment[key] ?? "" }
-        let locator = HarnessLocator(shell: spec.executable, environment: environment)
+        let locator = HarnessLocator(shell: shell, environment: environment)
         let resolution = await locator.resolution(for: .opencode)
         try Task.checkCancellation()
         switch resolution {
