@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import MuxHavenCore
 
 /// The client side of one attachment, shared by every client view.
@@ -24,6 +25,10 @@ public final class TerminalConnection: Sendable {
 
     /// - Parameter onInputSent: receives only the accepted input byte count, never the bytes.
     ///   It runs after the Host accepts the input so failed delivery is not reported as sent.
+    /// - Parameter onAttachment: receives the synchronized attachment identity, or nil after
+    ///   synchronization loss while the stream stays open.
+    /// - Parameter onStreamClosed: receives the unexpected end of the attachment's update
+    ///   stream. Synchronization loss keeps the stream open and is reported through `onAttachment`.
     /// - Parameter onUpdate: receives the attachment's presentation updates, in order, on the main actor.
     public init(
         host: any TerminalHost,
@@ -33,10 +38,14 @@ public final class TerminalConnection: Sendable {
         onAttached: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
         onInputSent: (@Sendable (Int) -> Void)? = nil,
         onAttachment: @escaping @MainActor @Sendable (UUID?) -> Void = { _ in },
+        onStreamClosed: @escaping @MainActor @Sendable () -> Void = {},
         onUpdate: @escaping @MainActor @Sendable (PresentationUpdate) -> Void
     ) {
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         events = continuation
+        // A client-initiated close cancels the receiving task, which also ends its
+        // stream iteration. Only an end before close is an unexpected disconnection.
+        let closing = TerminalConnectionClosing()
         let claudePermissions = ClaudePermissionBridge(host: host, terminalID: terminalID)
         self.claudePermissions = claudePermissions
         Task {
@@ -56,6 +65,12 @@ public final class TerminalConnection: Sendable {
                         await onUpdate(update)
                         if case .bytes = update, !synchronized { synchronized = true; await onAttachment(attachment.id) }
                     }
+                    // The stream ended without an explicit close. Synchronization loss
+                    // keeps the stream open and is reported through onAttachment(nil);
+                    // reaching here means the transport itself closed.
+                    if !closing.isClosing {
+                        await onStreamClosed()
+                    }
                     await onAttachment(nil)
                 }
             }
@@ -70,6 +85,8 @@ public final class TerminalConnection: Sendable {
                 case .message(.focus(let focused)):
                     if let attachment { await host.setFocus(attachment.id, focused: focused) }
                 case .close:
+                    closing.close()
+                    continuation.finish()
                     break delivery
                 }
             }
@@ -109,6 +126,18 @@ public final class TerminalConnection: Sendable {
                                        decision: ClaudePermissionDecision) async {
         await claudePermissions.answer(requestID, decision: decision)
     }
+}
+
+/// A Sendable reference to the close flag shared by the connection's two tasks.
+///
+/// Swift 6.2 rejects capturing the noncopyable `Atomic` in the receiving task
+/// while the delivery task can also write it. A Mutex-backed reference keeps the
+/// flag shared and Sendable without an isolation escape.
+private final class TerminalConnectionClosing: Sendable {
+    private let closed = Mutex(false)
+
+    func close() { closed.withLock { $0 = true } }
+    var isClosing: Bool { closed.withLock { $0 } }
 }
 
 /// Serializes the attachment identity shared by the connection's main delivery

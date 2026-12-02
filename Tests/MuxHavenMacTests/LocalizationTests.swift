@@ -61,6 +61,16 @@ struct LocalizationTests {
         }
     }
 
+    @Test func disconnectedTerminalScreenHasADistinctLocalizedStatus() throws {
+        for locale in ["en", "zh-Hans"] {
+            let url = Self.appDirectory.appending(path: "Resources/\(locale).lproj/Localizable.strings")
+            let table = try #require(NSDictionary(contentsOf: url) as? [String: String])
+            let disconnected = try #require(table["Terminal screen disconnected."])
+            #expect(!disconnected.isEmpty)
+            #expect(disconnected != table["The terminal screen could not be connected."])
+        }
+    }
+
     @Test func conversationSurfaceKeysResolveInBothLocales() throws {
         let key = "Native conversation"
         let tui = "Terminal TUI"
