@@ -93,11 +93,19 @@ public actor PersistentTerminalHost: TerminalHost {
     private var lanSharingClosed = false
 
     /// Called only by the authenticated managed serve path after publication.
+    /// Refuses once a stop has committed its fence, so idle stop and retirement
+    /// cannot race a new LAN start.
     package func startLANSharing(ownership: HostServiceOwnership, directory: URL) async {
         guard policy != nil, !stopped, !lanSharingClosed, lanSharing == nil else { return }
         let service = LANSharingService(host: self, ownership: ownership, directory: directory)
         lanSharing = service
         await service.start()
+        // A stop that committed its fence while start was suspended wins: tear down
+        // whatever this start opened instead of leaving authority behind it.
+        if stopped || lanSharingClosed {
+            await service.stop()
+            if lanSharing === service { lanSharing = nil }
+        }
     }
 
     package func stopLANSharing() async {
@@ -105,6 +113,40 @@ public actor PersistentTerminalHost: TerminalHost {
         await lanSharing?.stop()
         lanSharing = nil
     }
+
+    /// Committed-stop fence. A caller that has irreversibly committed to stopping
+    /// calls this before its first awaited teardown: startup is closed, the
+    /// coordinator's remote-view gate is flipped, and the opened store's inbound
+    /// admission is closed, all without suspending.
+    func fenceLANAuthority() {
+        lanSharingClosed = true
+        accessCoordinator.fenceRemoteAdmission()
+        lanSharing?.fenceInboundAdmission()
+    }
+
+    /// Test-only attach with an explicit owner authorization so the lifecycle fence can
+    /// be exercised end to end. Production has no such caller and stays dormant.
+    func startLANSharingForTesting(ownership: HostServiceOwnership, directory: URL,
+                                   authorization: LANSharingAuthorization,
+                                   identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity) async {
+        guard policy != nil, !stopped, !lanSharingClosed, lanSharing == nil else { return }
+        let service = LANSharingService(host: self, ownership: ownership, directory: directory,
+                                        authorization: authorization,
+                                        identityProvider: identityProvider)
+        lanSharing = service
+        await service.start()
+        if stopped || lanSharingClosed {
+            await service.stop()
+            if lanSharing === service { lanSharing = nil }
+        }
+    }
+
+    /// Test observation of the committed LAN startup fence. It is set synchronously
+    /// before the awaited teardown and never cleared for this Host lifetime.
+    var lanSharingClosedForTesting: Bool { lanSharingClosed }
+    /// Test observation of the attached service so a lifecycle test can inspect the
+    /// exact tenure the Host owns. Production code never reads it.
+    var lanSharingForTesting: LANSharingService? { lanSharing }
     #endif
     /// Non-nil only for a managed runtime that enforces directory ownership.
     public nonisolated let policy: ManagedHostPolicy?
@@ -229,6 +271,9 @@ public actor PersistentTerminalHost: TerminalHost {
     private var managedFinalizationBarrier: (@Sendable (TerminalSessionID) async -> Void)?
     private var managedFinalizationWriteBarrier: (@Sendable () async -> Void)?
     private var shutdownBarrierForTesting: (@Sendable () async -> Void)?
+    /// Controlled interleaving seam between a committed stop's LAN fence and its
+    /// awaited local teardown. It is inert unless a test installs it.
+    var lanFenceBarrierForTesting: (@Sendable () async -> Void)?
     private var managedPublicationBarrier: (@Sendable () async -> Void)?
     private var managedPublicationCompletionBarrier: (@Sendable () async -> Void)?
     /// Controlled interleaving seam between a stale publication's live-owner
@@ -456,6 +501,12 @@ public actor PersistentTerminalHost: TerminalHost {
     /// and before the local teardown. It is inert unless a test installs it.
     func setManagedRetirementPostReceiptBarrierForTesting(_ barrier: (@Sendable () async throws -> Void)?) {
         managedRetirementPostReceiptBarrier = barrier
+    }
+
+    /// Controlled interleaving seam between a committed stop's LAN fence and the
+    /// awaited local teardown, so a test can prove the fence landed first.
+    func setLANFenceBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
+        lanFenceBarrierForTesting = barrier
     }
 
     func hasSourceEndFenceForTesting() -> Bool { sourceEndFence != nil }
@@ -1702,7 +1753,19 @@ public actor PersistentTerminalHost: TerminalHost {
     public func stopIfIdle() async throws {
         guard sourceEndFence == nil else { throw TerminalHostError.stillRunning }
         guard recovering.isEmpty else { throw TerminalHostError.stillRunning }
+        #if os(macOS)
+        // Local admission is reversible until it returns; a refusal there must leave
+        // the live LAN authority untouched. Once it succeeds, flip the coordinator's
+        // remote-view gate synchronously (no await) so no peer can start a read or
+        // write between the commit and the awaited teardown, then close the store's
+        // inbound admission and finish the local stop.
+        try await local.admitIdleStop()
+        fenceLANAuthority()
+        if let barrier = lanFenceBarrierForTesting { await barrier() }
+        await local.stopAfterIdleAdmission()
+        #else
         try await local.stopIfIdle()
+        #endif
         await shutdown()
     }
     public func shutdown() async {

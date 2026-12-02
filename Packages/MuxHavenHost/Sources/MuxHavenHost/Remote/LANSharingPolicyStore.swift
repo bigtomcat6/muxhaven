@@ -29,9 +29,20 @@ final class LANSharingPolicyStore {
     private let namespace: String
     private let name = "lan-sharing.json"
 
-    init(directory: URL, namespace: String) throws {
-        self.directory = try IngressDirectory(directory, create: true)
+    init(directory: URL, namespace: String, create: Bool = true) throws {
+        self.directory = try IngressDirectory(directory, create: create)
         self.namespace = namespace
+    }
+
+    /// Read the existing policy without creating the namespace directory or file.
+    /// A Host that is not explicitly opted in must not turn a mere status read into
+    /// a durable namespace mutation.
+    static func readExisting(directory: URL, namespace: String) throws -> LANSharingPolicy {
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            return LANSharingPolicy(namespace: namespace)
+        }
+        return try LANSharingPolicyStore(directory: directory, namespace: namespace,
+                                         create: false).read()
     }
 
     private func validateDirectory() throws {

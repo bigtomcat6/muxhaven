@@ -274,6 +274,15 @@ actor HostAccessCoordinator {
 
     func disableRemoteSharing() { applySharing(false) }
 
+    /// Synchronous authority fence for a committed Host stop. This is the same
+    /// Mutex that every remote admission and outbound frame write already reads,
+    /// so one flip refuses new work and new bytes for every peer without an
+    /// actor hop. Peer disconnection and pending-request cleanup still belong to
+    /// `disableRemoteSharing()`, which the caller awaits afterwards.
+    nonisolated func fenceRemoteAdmission() {
+        remoteViewEnabled.withLock { $0 = false }
+    }
+
     func status(owner: LocalOwnerContext) throws -> RemoteControlStatus {
         try validateOwner(owner)
         expirePending()

@@ -1434,8 +1434,21 @@ extension PersistentTerminalHost: HostLifecyclePeer {
         if obstruction != nil { throw lifecycleFailure(.cleanupIncomplete) }
         if try retirementHostObstruction() { throw lifecycleFailure(.cleanupIncomplete) }
         if let barrier = managedRetirementPostReceiptBarrier { try await barrier() }
+        #if os(macOS)
+        // The receipt is durable, so retirement is committed; the local stop can
+        // still refuse, and that refusal must leave LAN untouched. Only after local
+        // admission commits do we fence: flip the remote-view gate synchronously,
+        // before the awaited local teardown, so no peer can read, stop, end or
+        // recreate a terminal that this generation is retiring.
+        do { try await local.admitIdleStop() }
+        catch { throw lifecycleFailure(.cleanupIncomplete) }
+        fenceLANAuthority()
+        if let barrier = lanFenceBarrierForTesting { await barrier() }
+        await local.stopAfterIdleAdmission()
+        #else
         do { try await local.stopIfIdle() }
         catch { throw lifecycleFailure(.cleanupIncomplete) }
+        #endif
         #if os(macOS)
         await stopLANSharing()
         #endif

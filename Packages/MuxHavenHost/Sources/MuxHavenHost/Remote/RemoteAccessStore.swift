@@ -541,7 +541,15 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
     /// Writes the one-use clean-shutdown checkpoint and permanently closes this handle.
     /// The owner must already have stopped the listener and closed connections/leases.
     /// The host identity binds the checkpoint so another Host cannot consume it silently.
-    public func cleanShutdown(hostID: UUID) throws {
+    ///
+    /// `revalidateAuthority` runs synchronously after this handle's transition lock and
+    /// the enrollment file lock are held, immediately before the clean record is
+    /// written. The caller must use it to re-prove the exact live owner lock (and any
+    /// generation/publication evidence) that authorized this tenure; a sample taken
+    /// before acquiring these locks is stale and must not be trusted. A throwing
+    /// revalidation leaves the tenure failed/dirty, never clean.
+    public func cleanShutdown(hostID: UUID,
+                              revalidateAuthority: () throws -> Void = {}) throws {
         try withFileLock {
             lock.lock(); defer { lock.unlock() }
             guard !closed else { throw RemoteAccessStoreError.accessDisabled }
@@ -556,6 +564,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
             do {
                 try validateFiles()
                 try verifyAuthority()
+                try revalidateAuthority()
                 let current = try readLifecycle()
                 guard case .record(let record) = current.content else { throw RemoteAccessStoreError.staleTenure }
                 let clean = RemoteAccessLifecycleRecord(state: .clean, generation: record.generation &+ 1,

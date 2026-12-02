@@ -902,16 +902,14 @@ struct LANHostGatewayTests {
         let fixture = try await GatewayFixture.make()
         defer { fixture.finish() }
         let channel = SyntheticGatewayChannel(deviceID: fixture.deviceID)
+        let deadline = fixture.clock.now() + .seconds(Int64(RemoteProtocolLimits.heartbeatInterval))
         await fixture.gateway.accept(channel)
-        // The deadline task may not have registered its clock waiter yet. Advance in
-        // one-second steps with yields; whichever step it registers in, it fires within
-        // the five-second budget.
-        for _ in 0..<12 {
-            fixture.clock.advance(by: .seconds(1))
-            await Task.yield()
-            if await channel.isClosed { break }
-        }
-        let closed = await channel.isClosed
+        // Registering the timer is asynchronous. Advance only after the exact waiter
+        // exists; advancing first can leave the task to install a deadline that no
+        // later clock step reaches.
+        #expect(await waitForClockWaiter(fixture.clock, until: deadline))
+        fixture.clock.advance(by: .seconds(Int64(RemoteProtocolLimits.heartbeatInterval)))
+        let closed = await waitForClosed(channel)
         #expect(closed)
         let reply = try await channel.nextMessageOrNil()
         #expect(reply == nil)
@@ -2598,16 +2596,13 @@ struct LANHostGatewayTests {
         let identity = try DeviceTLSIdentity(deviceID: DeviceCertificate.deviceID(certificateDER: der),
                                              certificateDER: der, identity: secIdentity)
         let device = try DeviceID(spkiSHA256: Data(repeating: 23, count: 32))
-        let enrolled = Mutex<RemoteAccessStore?>(nil)
-        let fixture = try LANSharingServiceTests.Fixture { _, trust in
-            try trust.commitPairing(attemptID: UUID(), peer: device, label: "Synthetic viewer")
-            enrolled.withLock { $0 = trust }
-            return identity
-        }
+        let fixture = try LANSharingServiceTests.Fixture(authorize: true, identityProvider: { _ in identity })
         try await fixture.publish()
+        try fixture.enablePolicy()
         await fixture.service.start()
         let gateway = try #require(await fixture.service.gateway)
-        let trust = try #require(enrolled.withLock { $0 })
+        let trust = try #require(await fixture.service.trustForTesting())
+        try trust.commitPairing(attemptID: UUID(), peer: device, label: "Synthetic viewer")
         let local = try GatewayLocalPeer()
         defer { local.finish() }
         let context = try local.peer.localOwner()

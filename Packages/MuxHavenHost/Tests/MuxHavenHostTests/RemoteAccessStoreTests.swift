@@ -146,6 +146,39 @@ struct RemoteAccessStoreTests {
         #expect(try store.isCurrentlyTrusted(peer))
     }
 
+    @Test func cleanShutdownRevalidationFailureLeavesTenureDirty() throws {
+        struct RefusedAuthority: Error {}
+        let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let host = UUID()
+        let store = try RemoteAccessStore(directory: root, expectedHostID: host)
+        let peer = try capacityPeer(0)
+        try store.commitPairing(attemptID: UUID(), peer: peer, label: "Synthetic viewer")
+        #expect(throws: RefusedAuthority.self) {
+            try store.cleanShutdown(hostID: host) { throw RefusedAuthority() }
+        }
+        #expect(store.requiresRecovery)
+        #expect(!store.isShutDown)
+        let reopened = try RemoteAccessStore(directory: root, expectedHostID: host)
+        #expect(reopened.requiresRecovery)
+        // The refused checkpoint did not claim or clear the durable roster.
+        let roster = try reopened.inboundDevices()
+        #expect(roster.first { $0.id == peer }?.trusted == true)
+    }
+
+    @Test func cleanShutdownWritesTheOneUseCleanRecord() throws {
+        let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let host = UUID()
+        let store = try RemoteAccessStore(directory: root, expectedHostID: host)
+        let peer = try capacityPeer(0)
+        try store.commitPairing(attemptID: UUID(), peer: peer, label: "Synthetic viewer")
+        try store.cleanShutdown(hostID: host) {}
+        #expect(store.isShutDown)
+        #expect(!store.requiresRecovery)
+        let reopened = try RemoteAccessStore(directory: root, expectedHostID: host)
+        #expect(!reopened.requiresRecovery)
+        #expect(try reopened.isTrustedInbound(peer))
+    }
+
     @Test func lastPairingSlotSurvivesReadAndReopen() throws {
         let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let store = try RemoteAccessStore(directory: root)

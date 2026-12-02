@@ -3021,7 +3021,11 @@ public actor LocalTerminalHost: TerminalHost {
     func openCodeBrokerForTesting() -> OpenCodeServiceServer? { openCodeBroker }
     #endif
 
-    func stopIfIdle() async throws {
+    /// First, reversible half of an idle stop. Local admission stays closed after
+    /// this returns, and that return is the commit point: nothing destructive has
+    /// happened yet, so a throw leaves the live local owner and every LAN-held view
+    /// untouched. Callers must complete with `stopAfterIdleAdmission()`.
+    func admitIdleStop() async throws {
         guard !stoppingIfIdle, pendingLaunches == 0,
               conversations.isEmpty,
               records.values.allSatisfy({ !$0.process.isLive }),
@@ -3030,10 +3034,22 @@ public actor LocalTerminalHost: TerminalHost {
             throw TerminalHostError.stillRunning
         }
         stoppingIfIdle = true
-        defer { stoppingIfIdle = false }
         do { try await repositoryService.prepareForIdleStop() }
-        catch RepositoryProblem.busy { throw TerminalHostError.stillRunning }
+        catch RepositoryProblem.busy { stoppingIfIdle = false; throw TerminalHostError.stillRunning }
+        catch { stoppingIfIdle = false; throw error }
+    }
+
+    /// Completes a committed idle stop. Only call after `admitIdleStop()` returned.
+    /// `stoppingIfIdle` stays closed through the shutdown, exactly as the previous
+    /// single-function form's `defer` did, so a late launch cannot slip into teardown.
+    func stopAfterIdleAdmission() async {
+        defer { stoppingIfIdle = false }
         await shutdown()
+    }
+
+    func stopIfIdle() async throws {
+        try await admitIdleStop()
+        await stopAfterIdleAdmission()
     }
 
     /// Releases terminal owners (which retain their safe process reapers) and the instance runtime.
