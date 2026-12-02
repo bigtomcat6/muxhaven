@@ -34,25 +34,52 @@ struct MuxHavenMacApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
-                Button(Strings.newSessionMenu) { appDelegate.model.showLaunchPanel() }
-                    .keyboardShortcut("n", modifiers: .command)
-                Button(Strings.newShell) { Task { await appDelegate.model.newShell() } }
-                    .keyboardShortcut("t", modifiers: .command)
-                Button(Strings.newShellInFolder) { Task { await appDelegate.model.newShellInFolder() } }
-                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                Button(Strings.newSessionMenu) {
+                    appDelegate.model.performLocalWorkspaceCommand { appDelegate.model.showLaunchPanel() }
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
+                Button(Strings.newShell) {
+                    appDelegate.model.performLocalWorkspaceCommand {
+                        await appDelegate.model.newShell()
+                    }
+                }
+                .keyboardShortcut("t", modifiers: .command)
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
+                Button(Strings.newShellInFolder) {
+                    appDelegate.model.performLocalWorkspaceCommand {
+                        await appDelegate.model.newShellInFolder()
+                    }
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
                 Divider()
                 Button(Strings.observationTitle) { openWindow(id: "ssh-observation") }
                 Button(Strings.newWorkspaceMenu) {
-                    appDelegate.model.workspaceNamePrompt = WorkspaceNamePrompt(purpose: .create)
+                    appDelegate.model.performLocalWorkspaceCommand {
+                        appDelegate.model.workspaceNamePrompt = WorkspaceNamePrompt(purpose: .create)
+                    }
                 }
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
             }
             CommandMenu(Strings.sessionMenu) {
-                Button(Strings.quickSwitchTitle) { appDelegate.model.openQuickSwitch() }
-                    .keyboardShortcut("p", modifiers: [.command, .shift])
-                Button(Strings.home) { appDelegate.model.goHome() }
-                    .keyboardShortcut("0", modifiers: .command)
-                Button(Strings.openNextNeedingYou) { appDelegate.model.openNextNeedingYou() }
-                    .keyboardShortcut("j", modifiers: .command)
+                Button(Strings.quickSwitchTitle) {
+                    appDelegate.model.performLocalWorkspaceCommand {
+                        _ = appDelegate.model.openQuickSwitch()
+                    }
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
+                Button(Strings.home) {
+                    appDelegate.model.performLocalWorkspaceCommand { appDelegate.model.goHome() }
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
+                Button(Strings.openNextNeedingYou) {
+                    appDelegate.model.performLocalWorkspaceCommand { appDelegate.model.openNextNeedingYou() }
+                }
+                .keyboardShortcut("j", modifiers: .command)
+                .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
             }
             CommandMenu(Strings.automationsMenu) {
                 Button(Strings.openAutomations) { openWindow(id: "automations") }

@@ -57,10 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                   event.charactersIgnoringModifiers == "w" else { return event }
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard let self, self.model.route != .home,
-                      self.model.windowIsKey,
-                      let window = NSApp.keyWindow, event.window === window,
-                      window.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+                guard let self, self.model.localWorkspaceCommandsFocused,
+                      self.model.route != .home,
+                      let window = NSApp.keyWindow, event.window === window else { return false }
                 self.model.goHome()
                 return true
             }

@@ -225,6 +225,117 @@ struct RemoteDeviceWindowModelTests {
         #expect(factory.requested.isEmpty)
     }
 
+    @Test func closeInvalidatesAPendingFactoryOpenBeforeItCanPublishOrPresent() async throws {
+        let factory = SuspendedWindowFactory()
+        let windows = RemoteDeviceWindowModel(factory: factory)
+        var shownWindows: [DeviceID] = []
+        windows.showWindow = { shownWindows.append($0) }
+        let desk = try savedDevice(seed: 22, label: "Desk")
+
+        let firstPresentation = Task { await windows.present(desk) }
+        try await settle { factory.requested.count == 1 }
+        // A coalesced presentation must stay safe too: it joins the same factory
+        // request and cannot show a window after the first request is closed.
+        let coalescedPresentation = Task { await windows.present(desk) }
+        await coalescedPresentation.value
+        #expect(factory.requested.count == 1)
+
+        await windows.close(desk.deviceID)
+        factory.resolve(0)
+        await firstPresentation.value
+
+        #expect(windows.models.isEmpty)
+        #expect(shownWindows.isEmpty)
+        #expect(windows.failure(for: desk.deviceID) == nil)
+        let lateClient = try #require(factory.client(at: 0))
+        #expect(await lateClient.disconnections == 1)
+    }
+
+    @Test func closeAllInvalidatesEveryPendingFactoryOpenDuringQuit() async throws {
+        let factory = SuspendedWindowFactory()
+        let windows = RemoteDeviceWindowModel(factory: factory)
+        var shownWindows: [DeviceID] = []
+        windows.showWindow = { shownWindows.append($0) }
+        let desk = try savedDevice(seed: 24, label: "Desk")
+        let studio = try savedDevice(seed: 25, label: "Studio")
+
+        let deskPresentation = Task { await windows.present(desk) }
+        let studioPresentation = Task { await windows.present(studio) }
+        try await settle { factory.requested.count == 2 }
+
+        await windows.closeAll()
+        factory.resolve(0)
+        factory.resolve(1)
+        await deskPresentation.value
+        await studioPresentation.value
+
+        #expect(windows.models.isEmpty)
+        #expect(windows.failures.isEmpty)
+        #expect(shownWindows.isEmpty)
+        // Quit path: a presentation request that arrives after closeAll must not
+        // create a factory request, open a client, or publish a window.
+        let retiredPresentation = Task { await windows.present(desk) }
+        await Task.yield()
+        #expect(factory.requested.count == 2)
+        #expect(windows.models.isEmpty)
+        if factory.requested.count > 2 {
+            factory.resolve(2)
+        }
+        await retiredPresentation.value
+        let firstClient = try #require(factory.client(at: 0))
+        let secondClient = try #require(factory.client(at: 1))
+        #expect(await firstClient.disconnections == 1)
+        #expect(await secondClient.disconnections == 1)
+    }
+
+    @Test func aLateClosedFactoryOpenCannotAffectANewerGeneration() async throws {
+        let factory = SuspendedWindowFactory()
+        let windows = RemoteDeviceWindowModel(factory: factory)
+        var shownWindows: [DeviceID] = []
+        windows.showWindow = { shownWindows.append($0) }
+        let desk = try savedDevice(seed: 26, label: "Desk")
+
+        let firstPresentation = Task { await windows.present(desk) }
+        try await settle { factory.requested.count == 1 }
+        await windows.close(desk.deviceID)
+
+        let secondPresentation = Task { await windows.present(desk) }
+        try await settle { factory.requested.count == 2 }
+        #expect(factory.requested.count == 2)
+        guard factory.requested.count == 2 else { return }
+
+        // Publish the newer generation first, then let the closed generation
+        // finish late. The late model may only close itself.
+        factory.resolve(1)
+        try await settle { windows.models[desk.deviceID] != nil }
+        let current = try #require(windows.models[desk.deviceID])
+        factory.resolve(0)
+        await firstPresentation.value
+        await secondPresentation.value
+
+        #expect(windows.models[desk.deviceID] === current)
+        #expect(shownWindows == [desk.deviceID])
+        let lateClient = try #require(factory.client(at: 0))
+        let currentClient = try #require(factory.client(at: 1))
+        #expect(await lateClient.disconnections == 1)
+        #expect(await currentClient.disconnections == 0)
+    }
+
+    @Test func aClosedPendingFactoryFailureIsNotPublished() async throws {
+        let factory = SuspendedWindowFactory()
+        let windows = RemoteDeviceWindowModel(factory: factory)
+        let desk = try savedDevice(seed: 27, label: "Desk")
+
+        let presentation = Task { await windows.open(desk) }
+        try await settle { factory.requested.count == 1 }
+        await windows.close(desk.deviceID)
+        factory.fail(0, with: .identityChanged)
+        await presentation.value
+
+        #expect(windows.failure(for: desk.deviceID) == nil)
+        #expect(windows.models.isEmpty)
+    }
+
     private func savedDevice(seed: UInt8, label: String,
                              state: SavedDeviceState = .paired) throws -> SavedDevice {
         try SavedDevice(
@@ -269,5 +380,40 @@ private final class RecordingWindowFactory: RemoteDeviceWindowFactory {
     }
 
     func client(for id: DeviceID) -> WorkspaceClientFixture? { clients[id] }
+}
+
+/// Test-only factory whose device-specific creates stay suspended until the
+/// test resolves them. A late model is connected so its exact release is
+/// observable through the synthetic client.
+@MainActor
+private final class SuspendedWindowFactory: RemoteDeviceWindowFactory {
+    let unavailableReason: String? = nil
+    private(set) var requested: [SavedDevice] = []
+    private(set) var clients: [WorkspaceClientFixture] = []
+    private(set) var models: [RemoteWorkspaceModel] = []
+    private var continuations: [CheckedContinuation<RemoteWorkspaceModel, Error>] = []
+
+    func makeModel(for device: SavedDevice) async throws -> RemoteWorkspaceModel {
+        requested.append(device)
+        let client = WorkspaceClientFixture()
+        let model = RemoteWorkspaceModel(deviceID: device.deviceID, client: client)
+        clients.append(client)
+        models.append(model)
+        let resolved = try await withCheckedThrowingContinuation { continuation in
+            continuations.append(continuation)
+        }
+        await model.connect()
+        return resolved
+    }
+
+    func resolve(_ index: Int) {
+        continuations[index].resume(returning: models[index])
+    }
+
+    func fail(_ index: Int, with failure: RemoteConnectionFailure) {
+        continuations[index].resume(throwing: failure)
+    }
+
+    func client(at index: Int) -> WorkspaceClientFixture? { clients[index] }
 }
 #endif

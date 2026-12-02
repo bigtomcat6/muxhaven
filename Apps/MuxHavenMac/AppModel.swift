@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import Foundation
 import MuxHavenCore
 import MuxHavenHost
@@ -76,6 +77,10 @@ final class AppModel {
     var windowIsKey = false {
         didSet { markShownSessionRead() }
     }
+    /// The exact NSWindow hosting this local workspace, reported by ContentView's
+    /// window observer. App commands compare it with the live key window so a
+    /// remote device window or an unknown window can never route local mutations.
+    @ObservationIgnored weak var localWorkspaceWindow: NSWindow?
     /// Whether any part of the main window can be seen; continuous status effects pause otherwise.
     var windowIsVisible = true {
         didSet {

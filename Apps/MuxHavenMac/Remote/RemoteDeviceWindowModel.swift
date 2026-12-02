@@ -20,9 +20,14 @@ final class RemoteDeviceWindowModel {
     /// error cannot masquerade as another device's state.
     private(set) var failures: [DeviceID: String] = [:]
     let factory: any RemoteDeviceWindowFactory
-    /// A window can appear before its async factory finishes. Track that in-flight
-    /// identity so a second open cannot create a second client for the same device.
-    @ObservationIgnored private var opening: Set<DeviceID> = []
+    /// A window can appear before its async factory finishes. Each in-flight
+    /// factory call owns a token so a second open cannot create a second client
+    /// for the same device, while `close`/`closeAll` can invalidate exactly the
+    /// generation they superseded.
+    @ObservationIgnored private var opening: [DeviceID: UUID] = [:]
+    /// Set by `closeAll`, which is the quit path. A presentation request that
+    /// arrives while AppKit is terminating must not open a fresh client or window.
+    @ObservationIgnored private var retired = false
     /// Installed by the app scene to open/focus a value-identified window. Tests
     /// inject a recorder; production leave it nil until a saved-device entry exists.
     @ObservationIgnored var showWindow: (@MainActor (DeviceID) -> Void)?
@@ -50,42 +55,70 @@ final class RemoteDeviceWindowModel {
     /// factory call surfaces as a visible error; no fallback identity or route is
     /// attempted. The returned model is owned here and released when its window
     /// closes through `close(_:)`.
-    func open(_ device: SavedDevice) async {
-        guard models[device.deviceID] == nil, !opening.contains(device.deviceID) else { return }
-        opening.insert(device.deviceID)
-        defer { opening.remove(device.deviceID) }
+    ///
+    /// Returns the current model this call observed or published. A coalesced
+    /// open, a failed composition and an open invalidated by `close`/`closeAll`
+    /// return nil; a caller must compare the returned instance with `models` at
+    /// use time so a stale request never presents a newer generation.
+    @discardableResult
+    func open(_ device: SavedDevice) async -> RemoteWorkspaceModel? {
+        guard !retired else { return nil }
+        let deviceID = device.deviceID
+        if let model = models[deviceID] { return model }
+        guard opening[deviceID] == nil else { return nil }
+        let token = UUID()
+        opening[deviceID] = token
+        defer { if opening[deviceID] == token { opening[deviceID] = nil } }
         do {
             let model = try await factory.makeModel(for: device)
+            // The window can close (or every remote can retire on quit) while
+            // the factory is suspended. A stale result must release its exact
+            // model and never publish into the closed window.
+            guard opening[deviceID] == token else {
+                await model.close()
+                return nil
+            }
             // The factory must bind the exact saved identity. A model for another
             // device is closed and refused rather than stored under this window.
-            guard model.deviceID == device.deviceID else {
+            guard model.deviceID == deviceID else {
                 await model.close()
-                failures[device.deviceID] = Strings.remoteIdentityChanged
-                return
+                // Closing the refused model can suspend, so revalidate before
+                // publishing a failure that a close may have already cleared.
+                guard opening[deviceID] == token else { return nil }
+                failures[deviceID] = Strings.remoteIdentityChanged
+                return nil
             }
             model.label = device.label
-            models[device.deviceID] = model
-            failures[device.deviceID] = nil
+            models[deviceID] = model
+            failures[deviceID] = nil
+            return model
         } catch {
             // A composition that is intentionally unavailable must explain why;
             // an available factory's typed connection failure is shown instead.
-            failures[device.deviceID] = factory.unavailableReason
+            guard opening[deviceID] == token else { return nil }
+            failures[deviceID] = factory.unavailableReason
                 ?? Strings.remoteFailure(error as? RemoteConnectionFailure ?? .localUnavailable)
+            return nil
         }
     }
 
     /// Opens the exact saved device's window after the factory produced a model.
     /// A failed/unavailable composition requests no window, so the app never
-    /// presents an empty remote window as if a device had been connected.
+    /// presents an empty remote window as if a device had been connected. Only
+    /// the exact model this call observed or published may be presented: a late
+    /// old request must not surface a newer generation's window.
     func present(_ device: SavedDevice) async {
-        await open(device)
-        guard models[device.deviceID] != nil else { return }
+        guard let model = await open(device) else { return }
+        guard models[device.deviceID] === model else { return }
         showWindow?(device.deviceID)
     }
 
     /// Tears down one remote workspace and releases its client. Other devices
-    /// remain connected; local Host state is untouched.
+    /// remain connected; local Host state is untouched. Invalidating the pending
+    /// token first keeps a factory result that returns later from reopening the
+    /// closed window, while a newer explicit open can still use its own token.
     func close(_ deviceID: DeviceID) async {
+        opening[deviceID] = nil
         failures[deviceID] = nil
         guard let model = models.removeValue(forKey: deviceID) else { return }
         await model.close()
@@ -93,8 +126,11 @@ final class RemoteDeviceWindowModel {
 
     /// Disconnects every active remote workspace. Used on quit so remote clients
     /// release their attachments and grants before the process exits. Local
-    /// terminals keep running under their own Host lifecycle.
+    /// terminals keep running under their own Host lifecycle. In-flight factory
+    /// opens are invalidated before their windows can publish or present.
     func closeAll() async {
+        retired = true
+        opening.removeAll()
         let active = models
         models.removeAll()
         failures.removeAll()

@@ -66,11 +66,14 @@ struct ContentView: View {
                                theme: model.preferences.appearance)
                 .ignoresSafeArea()
         }
-        .background(WindowStateObserver { isKey, isVisible in
+        .background(WindowStateObserver(onChange: { isKey, isVisible in
             model.windowIsKey = isKey
             // AppModel pauses only branch display reads; Host health remains independent.
             if model.windowIsVisible != isVisible { model.windowIsVisible = isVisible }
-        })
+        }, onWindow: { window in
+            // App commands compare this exact window with the live key window.
+            model.localWorkspaceWindow = window
+        }))
         .onAppear {
             model.showWindow = { [openWindow] in openWindow(id: "main") }
             model.openAutomationsWindow = { [openWindow] in openWindow(id: "automations") }
@@ -386,16 +389,20 @@ struct WindowTranslucency: NSViewRepresentable {
 /// and whether it is visible at all, so status effects stop while it is covered or miniaturized.
 struct WindowStateObserver: NSViewRepresentable {
     let onChange: (_ isKey: Bool, _ isVisible: Bool) -> Void
+    var onWindow: ((NSWindow?) -> Void)?
 
-    func makeNSView(context: Context) -> Hook { Hook(onChange: onChange) }
+    func makeNSView(context: Context) -> Hook { Hook(onChange: onChange, onWindow: onWindow) }
     func updateNSView(_ view: Hook, context: Context) {}
 
     final class Hook: NSView {
         private let onChange: (_ isKey: Bool, _ isVisible: Bool) -> Void
+        private let onWindow: ((NSWindow?) -> Void)?
         private var observers: [NSObjectProtocol] = []
 
-        init(onChange: @escaping (_ isKey: Bool, _ isVisible: Bool) -> Void) {
+        init(onChange: @escaping (_ isKey: Bool, _ isVisible: Bool) -> Void,
+             onWindow: ((NSWindow?) -> Void)? = nil) {
             self.onChange = onChange
+            self.onWindow = onWindow
             super.init(frame: .zero)
         }
 
@@ -406,7 +413,12 @@ struct WindowStateObserver: NSViewRepresentable {
             super.viewDidMoveToWindow()
             for observer in observers { NotificationCenter.default.removeObserver(observer) }
             observers = []
-            guard let window else { return }
+            onWindow?(window)
+            guard let window else {
+                // A detached workspace must not retain key or visible authority.
+                onChange(false, false)
+                return
+            }
             let windowNames = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                                NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                                NSWindow.didDeminiaturizeNotification]
