@@ -869,3 +869,27 @@
 "Prompt intervals must be at least one minute." = "提示词的间隔必须至少一分钟。";
 "No automations in the current list" = "当前列表中没有自动化";
 "The global list omits disabled folders. Use the /automation draft in the service folder to check." = "全局列表会省略已禁用文件夹。请在该服务文件夹中使用 /automation 草稿进行检查。";
+
+/* Remote device access */
+"Control released or lost" = "控制已释放或丢失";
+"Input was not sent. Review control status before trying again." = "输入未发送。请先检查控制状态，再重试。";
+"This request changed or expired. Review the current request." = "此请求已变更或过期。请查看当前请求。";
+"Device operation failed. Check the selected interface, port and identity, then retry." = "设备操作失败。请检查所选接口、端口和身份，然后重试。";
+"The running Host does not support device access. Use the explicit Background Host update when ready." = "正在运行的 Host 不支持设备访问。准备就绪后，请使用显式的后台 Host 更新。";
+"Select a remote session" = "选择远程会话";
+"Remote workspace" = "远程工作区";
+"Request control" = "请求控制";
+"Release control" = "释放控制";
+"Waiting for approval" = "等待批准";
+"Controlling" = "正在控制";
+"Read-only" = "只读";
+"Connecting on local network" = "正在通过本地网络连接";
+"Connected on local network" = "已通过本地网络连接";
+"Disconnected" = "已断开";
+"Identity changed" = "身份已变更";
+"Access denied or approval expired" = "访问被拒绝或批准已过期";
+"Incompatible Host" = "Host 不兼容";
+"Synchronizing terminal" = "正在同步终端";
+"Remote mouse and terminal resize are unavailable until exact Host grid sync is supported." = "远程鼠标操作和调整大小需等待支持精确的主机终端网格同步。";
+"Remote device is unreachable. Check its address and network connection." = "无法连接远程设备。请检查其地址和网络连接。";
+"Remote connection timed out. Try again." = "远程连接超时。请重试。";

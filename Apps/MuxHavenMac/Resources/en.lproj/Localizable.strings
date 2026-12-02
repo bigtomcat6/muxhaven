@@ -718,3 +718,27 @@
 "Prompt intervals must be at least one minute." = "Prompt intervals must be at least one minute.";
 "No automations in the current list" = "No automations in the current list";
 "The global list omits disabled folders. Use the /automation draft in the service folder to check." = "The global list omits disabled folders. Use the /automation draft in the service folder to check.";
+
+/* Remote device access */
+"Control released or lost" = "Control released or lost";
+"Input was not sent. Review control status before trying again." = "Input was not sent. Review control status before trying again.";
+"This request changed or expired. Review the current request." = "This request changed or expired. Review the current request.";
+"Device operation failed. Check the selected interface, port and identity, then retry." = "Device operation failed. Check the selected interface, port and identity, then retry.";
+"The running Host does not support device access. Use the explicit Background Host update when ready." = "The running Host does not support device access. Use the explicit Background Host update when ready.";
+"Select a remote session" = "Select a remote session";
+"Remote workspace" = "Remote workspace";
+"Request control" = "Request control";
+"Release control" = "Release control";
+"Waiting for approval" = "Waiting for approval";
+"Controlling" = "Controlling";
+"Read-only" = "Read-only";
+"Connecting on local network" = "Connecting on local network";
+"Connected on local network" = "Connected on local network";
+"Disconnected" = "Disconnected";
+"Identity changed" = "Identity changed";
+"Access denied or approval expired" = "Access denied or approval expired";
+"Incompatible Host" = "Incompatible Host";
+"Synchronizing terminal" = "Synchronizing terminal";
+"Remote mouse and terminal resize are unavailable until exact Host grid sync is supported." = "Remote mouse and terminal resize are unavailable until exact Host grid sync is supported.";
+"Remote device is unreachable. Check its address and network connection." = "Remote device is unreachable. Check its address and network connection.";
+"Remote connection timed out. Try again." = "Remote connection timed out. Try again.";

@@ -13,6 +13,7 @@
 		06FC5ABCC9F35DA0181403F3 /* muxhaven-hook in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = D9C8B24A1A5DC6569FF90DC6 /* muxhaven-hook */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		086D51BF6F243B1AF7543166 /* ConversationMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4B3E1C54B7E31DF23BC0C53 /* ConversationMarkdown.swift */; };
 		0BF5AC970BA9604F8AC3AD08 /* Lucide-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 4C745A122E96E7B84B6FC5AE /* Lucide-LICENSE.txt */; };
+		0BFD0F7E8B706B0D7CD9F2F6 /* DeviceAccessModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A56FD35AC6C541F89BDD411 /* DeviceAccessModel.swift */; };
 		0CB61851D8671EC86167F020 /* AppModel+RepositoryReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ECCC9A4AC77886F6B2E5FE9 /* AppModel+RepositoryReview.swift */; };
 		0FCFF88D0E2A56BDFF493375 /* AppModel+SessionOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4D9AB5FFA39A3622505AF56 /* AppModel+SessionOrder.swift */; };
 		15AB49F550DFBE728FEA5132 /* LaunchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC1430B241C29A12A5E281D /* LaunchPanel.swift */; };
@@ -59,6 +60,7 @@
 		7955BE99B3A69AA86A00EF68 /* SessionPresentationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F55CA12E2CC8ACD2F3084F5A /* SessionPresentationStore.swift */; };
 		7A542D3B5C272E42E4848431 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 536981FB58AAC83B16EB8FBB /* AppModel.swift */; };
 		7DD0CC2E8EB9AE855115D5B3 /* SessionVisuals.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E787A3C545FB52D53585B49 /* SessionVisuals.swift */; };
+		85E6A110EDEB942872902FC5 /* RemoteWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12444393C1C7F178A1A14F7D /* RemoteWorkspaceView.swift */; };
 		866EBA9739F0B39F73E74EC2 /* AppModel+Conversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5526DEE3B2B9DC8D7CBA5DE /* AppModel+Conversation.swift */; };
 		8DAAA7548E7779C68F46A392 /* TerminalPerformanceTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 545B7AD87A286AE7A3328A97 /* TerminalPerformanceTrace.swift */; };
 		8EBDCD6B4EF001371A08A925 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85BDB66B8311604D16FD014A /* AppDelegate.swift */; };
@@ -68,6 +70,7 @@
 		9F3F7F56AF6120E48AF5399C /* MuxHavenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26C8637970D1CDDDC4EA394 /* MuxHavenMacApp.swift */; };
 		9FEA5D4E400E990E1F3952BA /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 00185763A8AC28490930886B /* Localizable.strings */; };
 		A1C1D82BF5A7EDFF646CB781 /* AppModel+WorktreeLaunch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85554F31C1B2ADCBE424D13 /* AppModel+WorktreeLaunch.swift */; };
+		A2AED70B69AD8FD462F16B84 /* RemoteWorkspaceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F68406ECC9B2736548C8BDF /* RemoteWorkspaceModel.swift */; };
 		A2C4DB3FFF7871F6643BE5E9 /* SidebarProjectHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20FCC2A4E3C6441DA3531F8F /* SidebarProjectHeader.swift */; };
 		A4BF8817590E7B1E0A4C7A55 /* MuxHavenCore in Frameworks */ = {isa = PBXBuildFile; productRef = A5F2C0BB29BAA9A3F0236CF9 /* MuxHavenCore */; };
 		A4E02D81CE69DBD431918D36 /* RecoveryForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = EADBA5EAF48940535B22F77D /* RecoveryForm.swift */; };
@@ -200,11 +203,13 @@
 		0CD7EF4F2928CF120E51B429 /* RepositoryReviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryReviewModel.swift; sourceTree = "<group>"; };
 		0CFF95EDD2CEC4F2B0C05F9E /* SidebarTitlebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarTitlebar.swift; sourceTree = "<group>"; };
 		1231C9AE1AA97DFB88070E9C /* OpenCodeNativeTabStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeNativeTabStrip.swift; sourceTree = "<group>"; };
+		12444393C1C7F178A1A14F7D /* RemoteWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteWorkspaceView.swift; sourceTree = "<group>"; };
 		16B3C261B8DAA05F63FEFF5C /* BackgroundHostService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundHostService.swift; sourceTree = "<group>"; };
 		20FCC2A4E3C6441DA3531F8F /* SidebarProjectHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarProjectHeader.swift; sourceTree = "<group>"; };
 		236CF7F5CB69A62F8BB1B0D0 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		23771406C36295203FBA2424 /* MainWindowToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowToolbar.swift; sourceTree = "<group>"; };
 		2A1AC9D063B36653A8279014 /* MuxHavenHostService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuxHavenHostService.swift; sourceTree = "<group>"; };
+		2A56FD35AC6C541F89BDD411 /* DeviceAccessModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAccessModel.swift; sourceTree = "<group>"; };
 		2EF48E3818F3DD8D900E8091 /* HostUpgradeReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostUpgradeReview.swift; sourceTree = "<group>"; };
 		35AC3825C47145F3C6779640 /* AttentionNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionNotifier.swift; sourceTree = "<group>"; };
 		385208C4E7F28A402E725790 /* ConversationPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationPage.swift; sourceTree = "<group>"; };
@@ -218,6 +223,7 @@
 		4A08FE928B5237493407902C /* SessionOrderDrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionOrderDrop.swift; sourceTree = "<group>"; };
 		4C745A122E96E7B84B6FC5AE /* Lucide-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Lucide-LICENSE.txt"; sourceTree = "<group>"; };
 		4ECCC9A4AC77886F6B2E5FE9 /* AppModel+RepositoryReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppModel+RepositoryReview.swift"; sourceTree = "<group>"; };
+		4F68406ECC9B2736548C8BDF /* RemoteWorkspaceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteWorkspaceModel.swift; sourceTree = "<group>"; };
 		536981FB58AAC83B16EB8FBB /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		544BF8D3C1F0FBF52125D8D0 /* TerminalAttachmentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalAttachmentView.swift; sourceTree = "<group>"; };
 		545B7AD87A286AE7A3328A97 /* TerminalPerformanceTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalPerformanceTrace.swift; sourceTree = "<group>"; };
@@ -492,6 +498,7 @@
 				B0B26DFFEF4C3D3E69F765E1 /* Conversation */,
 				700BA4D520838922AD9A0246 /* Demo */,
 				40276AC6AFC2718A00D94E66 /* Notifications */,
+				C9BA28F80B1D55C1B23806BA /* Remote */,
 				02445CBB18E4371AF9D64F80 /* Terminal */,
 				62DFD49C364B3D582C9CD586 /* Views */,
 			);
@@ -522,6 +529,16 @@
 				5CD405D2F6E2F235382D76F7 /* ConversationTimelineView.swift */,
 			);
 			path = Conversation;
+			sourceTree = "<group>";
+		};
+		C9BA28F80B1D55C1B23806BA /* Remote */ = {
+			isa = PBXGroup;
+			children = (
+				2A56FD35AC6C541F89BDD411 /* DeviceAccessModel.swift */,
+				4F68406ECC9B2736548C8BDF /* RemoteWorkspaceModel.swift */,
+				12444393C1C7F178A1A14F7D /* RemoteWorkspaceView.swift */,
+			);
+			path = Remote;
 			sourceTree = "<group>";
 		};
 		E7A5F4D620718E36540908FE = {
@@ -891,6 +908,9 @@
 				A568B5ECDB2DC9ECC72E578A /* StatusIndicatorSpec.swift in Sources */,
 				B2B407238660E128618BF296 /* StatusSymbol.swift in Sources */,
 				781C3F4DF098A2154C66FC83 /* Strings.swift in Sources */,
+				A2AED70B69AD8FD462F16B84 /* RemoteWorkspaceModel.swift in Sources */,
+				85E6A110EDEB942872902FC5 /* RemoteWorkspaceView.swift in Sources */,
+				0BFD0F7E8B706B0D7CD9F2F6 /* DeviceAccessModel.swift in Sources */,
 				AB0000000000000000000002 /* AppModel+Automations.swift in Sources */,
 				AB0000000000000000000003 /* AutomationsPresentation.swift in Sources */,
 				AB0000000000000000000004 /* AutomationsEditorModel.swift in Sources */,
