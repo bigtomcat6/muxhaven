@@ -11,26 +11,26 @@ import MuxHavenCore
 struct LocalWorkspaceFocus {
     var appIsActive: Bool
     var appIsHidden: Bool
-    var keyWindow: NSWindow?
-    var localWindow: NSWindow?
+    var keyWindowID: ObjectIdentifier?
+    var localWindowID: ObjectIdentifier?
     var hasAttachedSheet: Bool
     var hasApplicationModal: Bool
 
     var isFocused: Bool {
         guard appIsActive, !appIsHidden,
-              let localWindow, let keyWindow, keyWindow === localWindow,
+              let localWindowID, keyWindowID == localWindowID,
               !hasAttachedSheet, !hasApplicationModal else { return false }
         return true
     }
 
     static func current(for model: AppModel) -> LocalWorkspaceFocus {
-        let keyWindow = NSApp.keyWindow
+        let localWindow = model.localWorkspaceWindow
         return LocalWorkspaceFocus(
             appIsActive: NSApp.isActive,
             appIsHidden: NSApp.isHidden,
-            keyWindow: keyWindow,
-            localWindow: model.localWorkspaceWindow,
-            hasAttachedSheet: model.localWorkspaceWindow?.attachedSheet != nil,
+            keyWindowID: NSApp.keyWindow.map(ObjectIdentifier.init),
+            localWindowID: localWindow.map(ObjectIdentifier.init),
+            hasAttachedSheet: localWindow?.attachedSheet != nil,
             hasApplicationModal: NSApp.modalWindow != nil)
     }
 }

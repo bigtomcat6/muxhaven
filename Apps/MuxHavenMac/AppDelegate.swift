@@ -95,22 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if remoteWindows.isQuitting { return .terminateLater }
         let live = model.sessions.filter { $0.process.isLive }.map(\.id)
         if live.isEmpty {
-            Task {
-                do {
-                    try await model.prepareToQuit(ending: nil)
-                    // Remote clients own no local PTY. Release their attachments and grants
-                    // before exiting; the local Host lifecycle remains authoritative for its
-                    // own terminals.
-                    await remoteWindows.closeAll()
-                    NSApp.reply(toApplicationShouldTerminate: true)
-                } catch {
-                    model.launchError = Strings.quitFailed
-                    NSApp.reply(toApplicationShouldTerminate: false)
-                }
-            }
-            return .terminateLater
+            return acceptQuit(ending: nil, sender: sender)
         }
         let alert = NSAlert()
         alert.messageText = Strings.quitTitle
@@ -121,14 +109,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let response = alert.runModal()
         let end = !live.isEmpty && response == .alertSecondButtonReturn
         guard response == .alertFirstButtonReturn || end else { return .terminateCancel }
+        return acceptQuit(ending: end ? live : nil, sender: sender)
+    }
+
+    private func acceptQuit(ending ids: [TerminalSessionID]?, sender: NSApplication) -> NSApplication.TerminateReply {
+        Self.acceptQuit(remoteWindows: remoteWindows, prepareLocal: {
+            try await self.model.prepareToQuit(ending: ids)
+        }, reply: { accepted in
+            if !accepted { self.model.launchError = Strings.quitFailed }
+            sender.reply(toApplicationShouldTerminate: accepted)
+        })
+    }
+
+    static func acceptQuit(
+        remoteWindows: RemoteDeviceWindowModel,
+        prepareLocal: @escaping @MainActor () async throws -> Void,
+        reply: @escaping @MainActor (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        guard let quit = remoteWindows.beginQuit() else { return .terminateLater }
         Task {
             do {
-                try await model.prepareToQuit(ending: end ? live : nil)
-                await remoteWindows.closeAll()
-                NSApp.reply(toApplicationShouldTerminate: true)
+                try await prepareLocal()
+                // Remote clients own no local PTY; release their attachments and grants on exit.
+                guard await remoteWindows.finishQuit(quit) else { return }
+                reply(true)
             } catch {
-                model.launchError = Strings.quitFailed
-                NSApp.reply(toApplicationShouldTerminate: false)
+                guard remoteWindows.cancelQuit(quit) else { return }
+                reply(false)
             }
         }
         return .terminateLater

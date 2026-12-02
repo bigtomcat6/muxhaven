@@ -823,8 +823,13 @@ final class AppModel {
     }
 
     /// Asks for a folder, then starts a shell there; its group follows from that folder.
-    func newShellInFolder() async {
-        guard let directory = await FolderPicker.chooseDirectory(startingAt: suggestedDirectory) else { return }
+    func newShellInFolder(
+        chooseDirectory: @MainActor (URL) async -> URL? = { await FolderPicker.chooseDirectory(startingAt: $0) },
+        currentFocus: @MainActor (AppModel) -> LocalWorkspaceFocus = LocalWorkspaceFocus.current(for:)
+    ) async {
+        guard currentFocus(self).isFocused,
+              let directory = await chooseDirectory(suggestedDirectory),
+              currentFocus(self).isFocused else { return }
         await launchShell(in: directory)
     }
 

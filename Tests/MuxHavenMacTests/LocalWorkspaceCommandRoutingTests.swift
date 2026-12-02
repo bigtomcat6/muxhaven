@@ -10,11 +10,8 @@ import MuxHavenHost
 /// physical device.
 @MainActor @Suite(.serialized)
 struct LocalWorkspaceCommandRoutingTests {
-    init() { _ = NSApplication.shared }
-
     @Test func onlyTheExactFocusedLocalWorkspaceAllowsLocalCommands() {
-        let local = window(), remote = window()
-        defer { local.close(); remote.close() }
+        let local = NSObject(), remote = NSObject()
 
         #expect(focus(keyWindow: local, localWindow: local).isFocused)
         #expect(!focus(keyWindow: remote, localWindow: local).isFocused)
@@ -29,9 +26,7 @@ struct LocalWorkspaceCommandRoutingTests {
     @Test func remoteOrUnknownKeyWindowCannotReachLocalMutations() async {
         let model = AppModel(host: UnavailableTerminalHost(reason: Strings.hostAuthenticating),
                              isDemo: false)
-        let local = window(), remote = window(), unknown = window()
-        defer { local.close(); remote.close(); unknown.close() }
-        model.localWorkspaceWindow = local
+        let local = NSObject(), remote = NSObject(), unknown = NSObject()
         model.route = .settings
         let remoteFocus = focus(keyWindow: remote, localWindow: local)
         let unknownFocus = focus(keyWindow: unknown, localWindow: local)
@@ -62,11 +57,10 @@ struct LocalWorkspaceCommandRoutingTests {
     }
 
     @Test func focusedLocalWindowKeepsLegitimateLocalCommands() async throws {
+        _ = NSApplication.shared // Quick Switch captures the AppKit first responder.
         let model = AppModel(host: UnavailableTerminalHost(reason: Strings.hostAuthenticating),
                              isDemo: false)
-        let local = window()
-        defer { local.close() }
-        model.localWorkspaceWindow = local
+        let local = NSObject()
         let localFocus = focus(keyWindow: local, localWindow: local)
 
         #expect(model.performLocalWorkspaceCommand(localFocus) { model.showLaunchPanel() })
@@ -93,22 +87,42 @@ struct LocalWorkspaceCommandRoutingTests {
         try await settle { ran }
     }
 
+    @Test(arguments: [true, false])
+    func folderShellRequiresLocalFocusAfterPickerReturns(keepsLocalFocus: Bool) async {
+        let reason = "Synthetic launch refused"
+        let model = AppModel(host: UnavailableTerminalHost(reason: reason), isDemo: false)
+        let local = NSObject(), remote = NSObject()
+        var liveFocus = focus(keyWindow: local, localWindow: local)
+        let pickerStarted = AsyncStream<Void>.makeStream()
+        let pickedDirectory = AsyncStream<URL>.makeStream()
+        let command = Task {
+            await model.newShellInFolder(chooseDirectory: { _ in
+                pickerStarted.continuation.yield()
+                var selection = pickedDirectory.stream.makeAsyncIterator()
+                return await selection.next()
+            }, currentFocus: { _ in liveFocus })
+        }
+
+        var started = pickerStarted.stream.makeAsyncIterator()
+        _ = await started.next()
+        if !keepsLocalFocus { liveFocus = focus(keyWindow: remote, localWindow: local) }
+        pickedDirectory.continuation.yield(URL(fileURLWithPath: "/synthetic-folder"))
+        pickedDirectory.continuation.finish()
+        await command.value
+
+        // The inert Host reports this reason only if shell creation was attempted.
+        #expect(model.launchError == (keepsLocalFocus ? reason : nil))
+    }
+
     private func focus(appIsActive: Bool = true, appIsHidden: Bool = false,
-                       keyWindow: NSWindow?, localWindow: NSWindow?,
+                       keyWindow: NSObject?, localWindow: NSObject?,
                        hasAttachedSheet: Bool = false,
                        hasApplicationModal: Bool = false) -> LocalWorkspaceFocus {
         LocalWorkspaceFocus(appIsActive: appIsActive, appIsHidden: appIsHidden,
-                            keyWindow: keyWindow, localWindow: localWindow,
+                            keyWindowID: keyWindow.map(ObjectIdentifier.init),
+                            localWindowID: localWindow.map(ObjectIdentifier.init),
                             hasAttachedSheet: hasAttachedSheet,
                             hasApplicationModal: hasApplicationModal)
-    }
-
-    private func window() -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
-                              styleMask: [.titled, .closable, .resizable],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        return window
     }
 
     private func settle(_ condition: () async -> Bool) async throws {

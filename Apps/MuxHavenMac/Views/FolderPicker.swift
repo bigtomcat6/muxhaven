@@ -19,6 +19,8 @@ enum FolderPicker {
         let response: NSApplication.ModalResponse
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             response = await panel.beginSheetModal(for: window)
+            // AppKit can call completion while the panel is still on screen.
+            panel.orderOut(nil)
         } else {
             response = panel.runModal()
         }

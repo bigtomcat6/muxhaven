@@ -178,7 +178,8 @@ struct RemoteDeviceWindowModelTests {
         await windows.models[desk.deviceID]?.connect()
         await windows.models[studio.deviceID]?.connect()
 
-        await windows.closeAll()
+        let quit = try #require(windows.beginQuit())
+        #expect(await windows.finishQuit(quit))
 
         #expect(windows.models.isEmpty)
         #expect(await deskClient.disconnections == 1)
@@ -251,8 +252,8 @@ struct RemoteDeviceWindowModelTests {
         #expect(await lateClient.disconnections == 1)
     }
 
-    @Test func closeAllInvalidatesEveryPendingFactoryOpenDuringQuit() async throws {
-        let factory = SuspendedWindowFactory()
+    @Test func finishingQuitLeavesAllPendingFactoryOpensInvalidated() async throws {
+        let factory = SuspendedWindowFactory(suspendFirst: 2)
         let windows = RemoteDeviceWindowModel(factory: factory)
         var shownWindows: [DeviceID] = []
         windows.showWindow = { shownWindows.append($0) }
@@ -263,7 +264,8 @@ struct RemoteDeviceWindowModelTests {
         let studioPresentation = Task { await windows.present(studio) }
         try await settle { factory.requested.count == 2 }
 
-        await windows.closeAll()
+        let quit = try #require(windows.beginQuit())
+        #expect(await windows.finishQuit(quit))
         factory.resolve(0)
         factory.resolve(1)
         await deskPresentation.value
@@ -272,20 +274,102 @@ struct RemoteDeviceWindowModelTests {
         #expect(windows.models.isEmpty)
         #expect(windows.failures.isEmpty)
         #expect(shownWindows.isEmpty)
-        // Quit path: a presentation request that arrives after closeAll must not
-        // create a factory request, open a client, or publish a window.
-        let retiredPresentation = Task { await windows.present(desk) }
-        await Task.yield()
+        // The admission fence stays up after successful preparation.
+        await windows.present(desk)
         #expect(factory.requested.count == 2)
         #expect(windows.models.isEmpty)
-        if factory.requested.count > 2 {
-            factory.resolve(2)
-        }
-        await retiredPresentation.value
+        #expect(shownWindows.isEmpty)
         let firstClient = try #require(factory.client(at: 0))
         let secondClient = try #require(factory.client(at: 1))
         #expect(await firstClient.disconnections == 1)
         #expect(await secondClient.disconnections == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func acceptedQuitFencesWindowsWhileLocalPreparationWaits(localPreparationFails: Bool) async throws {
+        let factory = SuspendedWindowFactory(suspendFirst: 1)
+        let windows = RemoteDeviceWindowModel(factory: factory)
+        var shownWindows: [DeviceID] = []
+        windows.showWindow = { shownWindows.append($0) }
+        let desk = try savedDevice(seed: 28, label: "Pending")
+        let studio = try savedDevice(seed: 29, label: "Active")
+        let other = try savedDevice(seed: 30, label: "Not opened")
+        let pending = Task { await windows.present(desk) }
+        var started = factory.suspendedRequests.stream.makeAsyncIterator()
+        _ = await started.next()
+        await windows.open(studio)
+        let active = try #require(windows.models[studio.deviceID])
+        let activeClient = try #require(factory.client(at: 1))
+        await active.connect()
+
+        let preparing = AsyncStream<Void>.makeStream()
+        let finishPreparation = AsyncStream<Void>.makeStream()
+        let replies = AsyncStream<Bool>.makeStream()
+        let response = AppDelegate.acceptQuit(remoteWindows: windows, prepareLocal: {
+            preparing.continuation.yield()
+            var finish = finishPreparation.stream.makeAsyncIterator()
+            _ = await finish.next()
+            if localPreparationFails { throw CancellationError() }
+        }, reply: { replies.continuation.yield($0) })
+        #expect(response == .terminateLater)
+        var preparationStarted = preparing.stream.makeAsyncIterator()
+        _ = await preparationStarted.next()
+
+        await windows.present(studio)
+        await windows.present(other)
+        #expect(shownWindows.isEmpty)
+        #expect(factory.requested.map(\.deviceID) == [desk.deviceID, studio.deviceID])
+        #expect(windows.models[studio.deviceID] === active)
+        #expect(await activeClient.disconnections == 0)
+
+        if !localPreparationFails {
+            factory.resolve(0)
+            await pending.value
+            #expect(windows.models[desk.deviceID] == nil)
+            #expect(shownWindows.isEmpty)
+        }
+        finishPreparation.continuation.finish()
+        var reply = replies.stream.makeAsyncIterator()
+        let accepted = await reply.next()
+        #expect(accepted == !localPreparationFails)
+
+        if localPreparationFails {
+            await windows.present(desk)
+            let fresh = windows.models[desk.deviceID]
+            #expect(fresh != nil)
+            factory.resolve(0)
+            await pending.value
+            #expect(windows.models[desk.deviceID] === fresh)
+            #expect(windows.models[studio.deviceID] === active)
+            #expect(shownWindows == [desk.deviceID])
+            #expect(await activeClient.disconnections == 0)
+        } else {
+            #expect(windows.models.isEmpty)
+            #expect(await activeClient.disconnections == 1)
+        }
+        let lateClient = try #require(factory.client(at: 0))
+        #expect(await lateClient.disconnections == 1)
+    }
+
+    @Test func anOldQuitTokenCannotReopenOrCloseWindowsDuringANewerQuit() async throws {
+        let windows = RemoteDeviceWindowModel(factory: RecordingWindowFactory())
+        let desk = try savedDevice(seed: 31, label: "Current")
+        var shownWindows: [DeviceID] = []
+        windows.showWindow = { shownWindows.append($0) }
+
+        let first = try #require(windows.beginQuit())
+        #expect(windows.cancelQuit(first))
+        let active = try #require(await windows.open(desk))
+        let second = try #require(windows.beginQuit())
+
+        #expect(windows.beginQuit() == nil)
+        #expect(!windows.cancelQuit(first))
+        #expect(!(await windows.finishQuit(first)))
+        await windows.present(desk)
+        #expect(shownWindows.isEmpty)
+        #expect(windows.models[desk.deviceID] === active)
+        #expect(await windows.finishQuit(second))
+        #expect(windows.models.isEmpty)
     }
 
     @Test func aLateClosedFactoryOpenCannotAffectANewerGeneration() async throws {
@@ -330,7 +414,7 @@ struct RemoteDeviceWindowModelTests {
         try await settle { factory.requested.count == 1 }
         await windows.close(desk.deviceID)
         factory.fail(0, with: .identityChanged)
-        await presentation.value
+        #expect(await presentation.value == nil)
 
         #expect(windows.failure(for: desk.deviceID) == nil)
         #expect(windows.models.isEmpty)
@@ -388,10 +472,14 @@ private final class RecordingWindowFactory: RemoteDeviceWindowFactory {
 @MainActor
 private final class SuspendedWindowFactory: RemoteDeviceWindowFactory {
     let unavailableReason: String? = nil
+    let suspendedRequests = AsyncStream<Void>.makeStream()
+    private let suspendFirst: Int
     private(set) var requested: [SavedDevice] = []
     private(set) var clients: [WorkspaceClientFixture] = []
     private(set) var models: [RemoteWorkspaceModel] = []
     private var continuations: [CheckedContinuation<RemoteWorkspaceModel, Error>] = []
+
+    init(suspendFirst: Int = .max) { self.suspendFirst = suspendFirst }
 
     func makeModel(for device: SavedDevice) async throws -> RemoteWorkspaceModel {
         requested.append(device)
@@ -399,8 +487,10 @@ private final class SuspendedWindowFactory: RemoteDeviceWindowFactory {
         let model = RemoteWorkspaceModel(deviceID: device.deviceID, client: client)
         clients.append(client)
         models.append(model)
+        guard requested.count <= suspendFirst else { return model }
         let resolved = try await withCheckedThrowingContinuation { continuation in
             continuations.append(continuation)
+            suspendedRequests.continuation.yield()
         }
         await model.connect()
         return resolved

@@ -22,12 +22,13 @@ final class RemoteDeviceWindowModel {
     let factory: any RemoteDeviceWindowFactory
     /// A window can appear before its async factory finishes. Each in-flight
     /// factory call owns a token so a second open cannot create a second client
-    /// for the same device, while `close`/`closeAll` can invalidate exactly the
+    /// for the same device, while closing a window or quitting invalidates the
     /// generation they superseded.
     @ObservationIgnored private var opening: [DeviceID: UUID] = [:]
-    /// Set by `closeAll`, which is the quit path. A presentation request that
-    /// arrives while AppKit is terminating must not open a fresh client or window.
-    @ObservationIgnored private var retired = false
+    /// Advance at both quit boundaries so requests from before or during a
+    /// failed quit cannot resume with the authority of a fresh request.
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private(set) var isQuitting = false
     /// Installed by the app scene to open/focus a value-identified window. Tests
     /// inject a recorder; production leave it nil until a saved-device entry exists.
     @ObservationIgnored var showWindow: (@MainActor (DeviceID) -> Void)?
@@ -57,12 +58,22 @@ final class RemoteDeviceWindowModel {
     /// closes through `close(_:)`.
     ///
     /// Returns the current model this call observed or published. A coalesced
-    /// open, a failed composition and an open invalidated by `close`/`closeAll`
+    /// open, a failed composition and an open invalidated by close or quit
     /// return nil; a caller must compare the returned instance with `models` at
     /// use time so a stale request never presents a newer generation.
     @discardableResult
     func open(_ device: SavedDevice) async -> RemoteWorkspaceModel? {
-        guard !retired else { return nil }
+        let generation = self.generation
+        let model = await open(device, generation: generation)
+        return canOpen(in: generation) ? model : nil
+    }
+
+    private func canOpen(in generation: UUID) -> Bool {
+        !isQuitting && generation == self.generation
+    }
+
+    private func open(_ device: SavedDevice, generation: UUID) async -> RemoteWorkspaceModel? {
+        guard canOpen(in: generation) else { return nil }
         let deviceID = device.deviceID
         if let model = models[deviceID] { return model }
         guard opening[deviceID] == nil else { return nil }
@@ -108,8 +119,9 @@ final class RemoteDeviceWindowModel {
     /// the exact model this call observed or published may be presented: a late
     /// old request must not surface a newer generation's window.
     func present(_ device: SavedDevice) async {
-        guard let model = await open(device) else { return }
-        guard models[device.deviceID] === model else { return }
+        let generation = self.generation
+        guard let model = await open(device, generation: generation),
+              canOpen(in: generation), models[device.deviceID] === model else { return }
         showWindow?(device.deviceID)
     }
 
@@ -124,17 +136,32 @@ final class RemoteDeviceWindowModel {
         await model.close()
     }
 
-    /// Disconnects every active remote workspace. Used on quit so remote clients
-    /// release their attachments and grants before the process exits. Local
-    /// terminals keep running under their own Host lifecycle. In-flight factory
-    /// opens are invalidated before their windows can publish or present.
-    func closeAll() async {
-        retired = true
+    /// Fence requests synchronously when AppKit accepts quit, even while local
+    /// preparation is pending. Leave already open workspaces intact until success.
+    func beginQuit() -> UUID? {
+        guard !isQuitting else { return nil }
+        isQuitting = true
+        generation = UUID()
         opening.removeAll()
+        return generation
+    }
+
+    func cancelQuit(_ token: UUID) -> Bool {
+        guard isQuitting, generation == token else { return false }
+        generation = UUID()
+        isQuitting = false
+        return true
+    }
+
+    /// Release remote attachments and grants before replying to AppKit. Local
+    /// terminals keep running under their own Host lifecycle.
+    func finishQuit(_ token: UUID) async -> Bool {
+        guard isQuitting, generation == token else { return false }
         let active = models
         models.removeAll()
         failures.removeAll()
         for (_, model) in active { await model.close() }
+        return isQuitting && generation == token
     }
 }
 #endif
