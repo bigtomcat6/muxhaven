@@ -110,6 +110,17 @@ enum AgentMessagingSenderIssue: String, Error, Equatable, Sendable {
     case invalidCredential
 }
 
+/// Fixed content-free wait text. It names the waiting terminal and route but
+/// never carries the question, permission or request ID.
+enum AgentMessagingWaitNoticeText {
+    static func message(for waiting: AgentMessagingCatalogueEntry) -> String {
+        "\(waiting.peer.name) (\(waiting.peer.shortID)) is waiting for your answer. "
+            + "First run `muxhaven-hook agents list --json`, then use "
+            + "`muxhaven-hook agents answer \(waiting.peer.shortID) <request ID> ...` "
+            + "to respond. This notice contains no request details."
+    }
+}
+
 enum AgentMessagingCatalogue {
     static func shortID(_ id: TerminalSessionID) -> String {
         AgentMessagingTarget.shortID(for: id.rawValue.uuidString)

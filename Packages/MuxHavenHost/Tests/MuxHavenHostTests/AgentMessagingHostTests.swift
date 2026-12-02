@@ -235,29 +235,6 @@ struct AgentMessagingHostTests {
         try await eventually { terminal.liveSourceEndState().processEndObserved }
     }
 
-    @Test func hostLaunchPeerAnswersOptInNeverReachesAChildPTY() async throws {
-        let directory = try PrivateRuntimeDirectory.prepare(
-            at: URL(fileURLWithPath: "/tmp/am-optin-env-" + UUID().uuidString.prefix(8)))
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let key = AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey
-        let terminal = try HostedTerminal(
-            spec: .init(executable: "/bin/sh",
-                        arguments: ["-c", #"printf '%s=%s\n' KEEP "$KEEP"; printf '%s=%s\n' OPTIN "$MUXHAVEN_AGENT_MESSAGING_PEER_ANSWERS"; exec /bin/sleep 30"#],
-                        environment: [key: "1", "ENV": "", "BASH_ENV": ""],
-                        workingDirectory: directory.path, title: "optin", harness: .shell),
-            baseEnvironment: [key: "1", "KEEP": "yes", "PATH": "/usr/bin:/bin"])
-        do {
-            try await eventually {
-                terminal.preview(lines: 100).contains("KEEP=yes")
-            }
-            let lines = terminal.preview(lines: 100)
-            #expect(lines.contains("OPTIN="))
-            #expect(!lines.contains { $0.contains(key) })
-        }
-        try terminal.terminate()
-        try await eventually { terminal.liveSourceEndState().processEndObserved }
-    }
-
     @Test func localHostIssuesOneCredentialPerLifetimeAndRevokesItWithTheSession() async throws {
         let base = try PrivateRuntimeDirectory.prepare(
             at: URL(fileURLWithPath: "/tmp/am-host-" + UUID().uuidString.prefix(8)))

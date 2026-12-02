@@ -604,6 +604,15 @@ actor OpenCodeServiceRegistry {
         agentMessageRootLookupBarrierForTesting = barrier
     }
 
+    /// Test-only pause after the answer's provider preflight and before its
+    /// last synchronous dispatch admission. It lets a test revoke the live
+    /// permission preference while the answer is in flight.
+    private var agentMessageAnswerPreflightBarrierForTesting: (@Sendable () async -> Void)?
+
+    func setAgentMessageAnswerPreflightBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
+        agentMessageAnswerPreflightBarrierForTesting = barrier
+    }
+
     private func submitAgentMessage(_ prepared: OpenCodeServicePreparedRequest, to target: OpenCodeAgentMessageTarget,
                                     attributedTo source: OpenCodeAgentMessageTarget?,
                                     admission: @Sendable () async -> OpenCodeAgentMessageAdmission,
@@ -705,7 +714,8 @@ actor OpenCodeServiceRegistry {
     /// dispatch without a provider status is an unknown outcome.
     func answerAgentMessage(_ answer: OpenCodeAgentMessageAnswer,
                             to target: OpenCodeAgentMessageTarget,
-                            admission: @Sendable () async -> OpenCodeAgentMessageAdmission,
+                            admission: (@Sendable () async -> OpenCodeAgentMessageAdmission)? = nil,
+                            permissionAnswersEnabled: @Sendable () -> Bool = { false },
                             until deadline: ContinuousClock.Instant)
         async throws -> OpenCodeAgentMessageAcceptance {
         guard ContinuousClock.now < deadline else { throw OpenCodeServiceError.startupTimedOut }
@@ -759,14 +769,10 @@ actor OpenCodeServiceRegistry {
         }
         defer { prepared.cancel() }
 
-        guard await admission() == .open else { throw OpenCodeAgentAnswerError.notPending }
-        try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else { throw OpenCodeAgentAnswerError.notPending }
-
-        // Final synchronous lease/generation/root/membership check. The pending
-        // membership was read just above; the provider remains the final
-        // settlement authority and is never retried.
+        if let admission, await admission() != .open { throw OpenCodeAgentAnswerError.notPending }
+        await agentMessageAnswerPreflightBarrierForTesting?()
         let bound = await live.events.boundRoot(target.ticket)
+        try Task.checkCancellation()
         guard bound == .some(.init(session: target.root, directory: target.directory)),
               !stopping,
               tuiRoots[target.ticket.launch.terminalID]?.session == target.root,
@@ -779,15 +785,24 @@ actor OpenCodeServiceRegistry {
             throw OpenCodeAgentAnswerError.notPending
         }
 
-        // Atomic with the POST: the actor cannot re-enter between this check,
-        // the claim insertion and the synchronous submit. A concurrent second
-        // attempt observes `.dispatching` and fails closed.
-        if let existing = existingAnswerClaimError(claimKey) { throw existing }
-        guard peerAnswerClaims.count < Self.maximumPeerAnswerClaims else {
-            throw OpenCodeAgentAnswerError.outcomeUnknown
+        // Hold the exact root incarnation through the live policy read and
+        // POST. There is no await between the read and claiming the one code.
+        guard try target.lifetime.whileLive({
+            if let existing = existingAnswerClaimError(claimKey) { throw existing }
+            guard peerAnswerClaims.count < Self.maximumPeerAnswerClaims else {
+                throw OpenCodeAgentAnswerError.outcomeUnknown
+            }
+            if case .permission = answer, !permissionAnswersEnabled() {
+                throw OpenCodeAgentAnswerError.permissionDisabled
+            }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw OpenCodeAgentAnswerError.notPending }
+            peerAnswerClaims[claimKey] = .dispatching
+            prepared.submit()
+            return true
+        }) == true else {
+            throw OpenCodeAgentAnswerError.notPending
         }
-        peerAnswerClaims[claimKey] = .dispatching
-        prepared.submit()
         do {
             _ = try await prepared.response()
             guard ContinuousClock.now < deadline else {

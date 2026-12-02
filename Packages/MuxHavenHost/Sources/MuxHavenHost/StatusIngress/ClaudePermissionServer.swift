@@ -50,6 +50,11 @@ final class ClaudePermissionServer: @unchecked Sendable {
         lock.withLock { worker }?.stop()
     }
 
+    /// Read-only proof for agent discovery; never admits or extends a wait.
+    func isWaiting(_ requestID: UUID, attempt: UUID) -> Bool {
+        lock.withLock { worker }?.isWaiting(requestID, attempt: attempt) == true
+    }
+
     /// Claims and writes the first verdict. Returns true only after the complete
     /// reply is on the socket; callers must not clear status on false.
     @discardableResult
@@ -167,6 +172,15 @@ private final class PermissionIngressWorker: @unchecked Sendable {
     func stop() {
         lock.withLock { stopping = true }
         if DispatchQueue.getSpecific(key: key) != true { group.wait() }
+    }
+
+    func isWaiting(_ requestID: UUID, attempt: UUID) -> Bool {
+        lock.withLock {
+            guard !stopping, let peer = pending[requestID], peer.attempt == attempt,
+                  peer.decision == nil, let deadline = peer.decisionDeadline,
+                  ContinuousClock.now < deadline else { return false }
+            return peerIsWaiting(peer.fd)
+        }
     }
 
     /// Called by the GUI answer path. The complete frame is written while the

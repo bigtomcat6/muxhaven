@@ -539,6 +539,8 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                 path=self.path.split('?')[0]
                 parts=[p for p in path.split('/') if p]
                 record('interrupt:'+self.path)
+                if len(parts)>=4 and parts[:2]==['api','session'] and parts[3]=='synthetic':
+                    record('peer-body:'+path+':'+request_body.decode('utf-8','replace'))
                 if len(parts)>=6 and parts[:2]==['api','session'] and parts[3] in ('form','permission'):
                     record('reply-body:'+path+':'+request_body.decode('utf-8','replace'))
                 diagnose('POST:entry')

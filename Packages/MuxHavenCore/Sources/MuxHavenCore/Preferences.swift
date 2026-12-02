@@ -189,6 +189,21 @@ public struct PreferencesStore: Sendable {
     /// doesn't mistake an error for a missing preference.
     public func loadResult() -> LoadResult { read(quarantineInvalid: false) }
 
+    /// Read the operator's separate file so even an in-flight desktop save
+    /// cannot overwrite a toggle. Any missing, unsafe or malformed input is off.
+    package func loadAgentMessagingPeerAnswers() -> Bool {
+        #if canImport(Darwin)
+        do {
+            let folder = try PreferencesDirectory(directory, create: false)
+            let setting = try folder.readFile("agent-messaging-peer-answers", maximumBytes: 6) {
+                $0 == Data("true\n".utf8)
+            }
+            if case .valid(true, _) = setting { return true }
+        } catch { return false }
+        #endif
+        return false
+    }
+
     private func read(quarantineInvalid: Bool) -> LoadResult {
         #if canImport(Darwin)
         let folder: PreferencesDirectory
@@ -325,25 +340,31 @@ private final class PreferencesDirectory {
               a.st_dev == b.st_dev, a.st_ino == b.st_ino else { throw PreferencesError.unsafeEntry }
     }
 
-    enum Contents {
-        case missing, valid(Preferences, stat), invalid(stat)
+    enum Contents<Value> {
+        case missing, valid(Value, stat), invalid(stat)
     }
 
-    func readPreferences() throws -> Contents {
-        guard let before = try info(Self.filename) else { return .missing }
+    func readPreferences() throws -> Contents<Preferences> {
+        try readFile(Self.filename, maximumBytes: Self.maximumBytes) {
+            try? JSONDecoder().decode(Preferences.self, from: $0)
+        }
+    }
+
+    func readFile<Value>(_ name: String, maximumBytes: Int, decode: (Data) -> Value?) throws -> Contents<Value> {
+        guard let before = try info(name) else { return .missing }
         guard before.st_mode & S_IFMT == S_IFREG, before.st_uid == geteuid(), before.st_nlink == 1,
               before.st_mode & 0o7077 == 0 else { throw PreferencesError.unsafeEntry }
         guard before.st_mode & 0o7777 == 0o600, before.st_size >= 0,
-              before.st_size <= Self.maximumBytes else { return .invalid(before) }
-        let input = openat(fd, Self.filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+              before.st_size <= maximumBytes else { return .invalid(before) }
+        let input = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard input >= 0 else { return .invalid(before) }
         defer { close(input) }
         var opened = stat()
         guard fstat(input, &opened) == 0, sameFile(before, opened) else { throw PreferencesError.unsafeEntry }
         var bytes = Data()
-        var buffer = [UInt8](repeating: 0, count: 8_192)
-        while bytes.count <= Self.maximumBytes {
-            let count = Darwin.read(input, &buffer, min(buffer.count, Self.maximumBytes + 1 - bytes.count))
+        var buffer = [UInt8](repeating: 0, count: min(8_192, maximumBytes + 1))
+        while bytes.count <= maximumBytes {
+            let count = Darwin.read(input, &buffer, min(buffer.count, maximumBytes + 1 - bytes.count))
             if count < 0 && errno == EINTR { continue }
             guard count >= 0 else { return .invalid(before) }
             if count == 0 { break }
@@ -351,11 +372,10 @@ private final class PreferencesDirectory {
         }
         var after = stat()
         guard fstat(input, &after) == 0, sameFile(before, after),
-              let entry = try info(Self.filename), sameFile(before, entry) else { throw PreferencesError.unsafeEntry }
-        guard bytes.count <= Self.maximumBytes,
-              let preferences = try? JSONDecoder().decode(Preferences.self, from: bytes) else { return .invalid(before) }
+              let entry = try info(name), sameFile(before, entry) else { throw PreferencesError.unsafeEntry }
+        guard bytes.count <= maximumBytes, let value = decode(bytes) else { return .invalid(before) }
         try validateIdentity()
-        return .valid(preferences, before)
+        return .valid(value, before)
     }
 
     func write(_ bytes: Data, replacing previous: stat?) throws {

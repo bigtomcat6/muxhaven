@@ -645,10 +645,6 @@ final class HostedTerminal: @unchecked Sendable {
                 self.statusRouter.ingressLost()
             })
             do {
-                // Child PTYs never inherit the Host launch's peer-answer
-                // opt-in, including a value supplied by a saved launch spec.
-                environment.removeValue(
-                    forKey: AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey)
                 try Self.validateLaunch(launchSpec)
                 if managedClaudeLaunch {
                     // Claude's configured transcript root is the only place an
