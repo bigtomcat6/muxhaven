@@ -27,9 +27,9 @@ public struct OpenCodeConversationAttachment: Sendable {
 /// into. Both are captured together on the terminal's serial queue, so a viewer never has to
 /// pair snapshot bytes with a separately sampled grid. A delta applies only to the reset
 /// immediately before it. `sequence` starts at 1 for each attachment and advances for every
-/// event the producer attempts to deliver; a consumer must reject a delta that is not exactly
-/// one past the last applied event, and may accept a forward-jumping reset because it replaces
-/// the entire screen. A producer that cannot deliver an event schedules a new complete reset.
+/// event the producer attempts to deliver; a consumer must reject any event (reset or delta)
+/// that is not exactly one past the last applied event. A producer that cannot deliver an
+/// event retires the attachment rather than scheduling a replacement reset.
 public enum PassivePresentationUpdate: Equatable, Sendable {
     case reset(sequence: UInt64, grid: TerminalGrid, bytes: [UInt8])
     case delta(sequence: UInt64, bytes: [UInt8])

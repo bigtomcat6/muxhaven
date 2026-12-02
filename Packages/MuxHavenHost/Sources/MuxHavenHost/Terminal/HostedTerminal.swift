@@ -893,10 +893,7 @@ final class HostedTerminal: @unchecked Sendable {
             attachment.admitted = true
             attachments[id] = attachment
             switch continuation.yield(.passive(.reset(sequence: sequence, grid: grid, bytes: bytes))) {
-            case .dropped:
-                attachments[id]?.needsResync = true
-                scheduleEncode()
-            case .terminated:
+            case .dropped, .terminated:
                 detach(id)
             default:
                 break
@@ -1706,10 +1703,9 @@ final class HostedTerminal: @unchecked Sendable {
         private func yield(_ update: PresentationUpdate, to id: UUID, fullResync: Bool) {
             guard var attachment = attachments[id], attachment.admitted else { return }
             // Passive attachments carry their own monotonic sequence. A dropped event
-            // advances it without delivering bytes so the next attempted delivery is a
-            // reset; a consumer can never mistake a post-loss delta for a contiguous
-            // update. The producer schedules a fresh encode rather than replaying the
-            // lost frame.
+            // advances it so a consumer can never mistake a post-loss delta for a
+            // contiguous update, and the attachment is then retired: the producer never
+            // replays the lost frame.
             if attachment.passive, case .passive(let event) = update {
                 let nextSequence = attachment.passiveSequence + 1
                 attachment.passiveSequence = nextSequence
@@ -1721,11 +1717,15 @@ final class HostedTerminal: @unchecked Sendable {
                 case .delta(_, let bytes):
                     sequenced = .delta(sequence: nextSequence, bytes: bytes)
                 }
+                // The one-slot passive buffer reports `.dropped` only when the viewer is
+                // genuinely behind by at least one event: true detected loss. Retire this
+                // attachment at once instead of scheduling an unbounded stream of
+                // full-screen resyncs that would keep rebuilding on the terminal's own
+                // queue. Detaching releases this viewer's authority and pending approval;
+                // local/Unix attachments and their input ordering are untouched.
                 switch attachment.continuation.yield(.passive(sequenced)) {
-                case .dropped:
-                    attachments[id]?.needsResync = true
-                    scheduleEncode()
-                case .terminated: detach(id)
+                case .dropped, .terminated:
+                    detach(id)
                 default: break
                 }
                 return

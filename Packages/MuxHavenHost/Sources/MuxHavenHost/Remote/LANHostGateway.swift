@@ -871,15 +871,19 @@ public actor LANHostGateway {
     }
 
     /// Applies one passive event without ever pairing a grid with unrelated bytes.
-    /// The producer resets carry their own captured grid; deltas are admitted only
-    /// immediately after the reset they extend. A reset may skip forward after a
-    /// producer-side loss because it replaces the entire screen.
+    /// Continuity is exact: a reset replaces the whole screen but must still be the next
+    /// producer event. A gap means an event was lost and the grid cannot be proven to pair
+    /// with the bytes, so this attachment fails closed before any replacement data leaves
+    /// the connection. Old framing must never be treated as proof to allow input during a
+    /// reset.
     private func handleUpdate(_ state: ConnectionState, attachmentID: UUID,
                               update: PresentationUpdate) async throws {
         guard let attachment = state.attachments[attachmentID] else { return }
         switch update {
         case .passive(.reset(let sequence, let grid, let bytes)):
-            guard sequence > attachment.passiveSequence else { throw LANGatewayError.invalidMessage }
+            // First event must be sequence 1 (passiveSequence starts at 0); any forward
+            // jump is a lost event, not a permitted resync. Fail this attachment closed.
+            guard sequence == attachment.passiveSequence + 1 else { throw LANGatewayError.invalidMessage }
             try await snapshot(state, attachmentID: attachmentID,
                                session: attachment.session, bytes: bytes, grid: grid)
             state.attachments[attachmentID]?.passiveSequence = sequence

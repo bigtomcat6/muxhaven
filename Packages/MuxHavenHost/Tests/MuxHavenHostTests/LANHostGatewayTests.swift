@@ -391,12 +391,14 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     let readGate = GatewayReadGate()
     private let defaultGrid: TerminalGrid
     private let initialBytes: [UInt8]
+    private let initialResetSequence: UInt64
     private let terminal: HostedTerminal?
 
     init(sessions: [TerminalSession], grid: TerminalGrid, initialBytes: [UInt8] = [0x41],
-         terminal: HostedTerminal? = nil) {
+         initialResetSequence: UInt64 = 1, terminal: HostedTerminal? = nil) {
         self.defaultGrid = grid
         self.initialBytes = initialBytes
+        self.initialResetSequence = initialResetSequence
         self.terminal = terminal
         state = Mutex(State(sessions: sessions, grids: sessions.reduce(into: [:]) { result, session in
             result[session.id] = grid
@@ -454,7 +456,7 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
             value.attachCount += 1
         }
         // Production attach awaits admission, so the first update is already a full reset.
-        pair.continuation.yield(.passive(.reset(sequence: 1, grid: grid, bytes: initialBytes)))
+        pair.continuation.yield(.passive(.reset(sequence: initialResetSequence, grid: grid, bytes: initialBytes)))
         let attachment = TerminalAttachment(id: attachmentID, terminalID: id,
                                             updates: pair.stream, controlling: false)
         return LANHostAttachment(attachment: attachment, control: target, grid: grid,
@@ -499,6 +501,13 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     func setGrid(_ id: TerminalSessionID, columns: Int, rows: Int) throws {
         let grid = try TerminalGrid(columns: columns, rows: rows)
         state.withLock { $0.grids[id] = grid }
+    }
+
+    /// Delivers an arbitrary passive event without maintaining the source's own linear
+    /// sequence bookkeeping, so a test can inject a deliberate continuity gap.
+    func emitPassive(attachmentID: UUID, update: PassivePresentationUpdate) {
+        let continuation = state.withLock { $0.streams[attachmentID] }
+        continuation?.yield(.passive(update))
     }
 
     func currentGrid(_ id: TerminalSessionID) -> TerminalGrid? {
@@ -593,7 +602,7 @@ private struct GatewayFixture {
     let grid: TerminalGrid
 
     static func make(disabled: Bool = false, terminal: HostedTerminal? = nil,
-                     controlClock: GatewayTestClock? = nil) async throws -> GatewayFixture {
+                     controlClock: GatewayTestClock? = nil, initialResetSequence: UInt64 = 1) async throws -> GatewayFixture {
         let local = try GatewayLocalPeer()
         let clock = GatewayTestClock()
         let owner = HostReference(hostID: UUID(), generation: UUID())
@@ -604,7 +613,8 @@ private struct GatewayFixture {
                                      harness: .shell, process: .running)
         let relaxed = TerminalSession(title: "beta terminal", workingDirectory: "/tmp/beta",
                                       harness: .shell, process: .running)
-        let source = GatewaySource(sessions: [strict, relaxed], grid: grid, terminal: terminal)
+        let source = GatewaySource(sessions: [strict, relaxed], grid: grid,
+                                   initialResetSequence: initialResetSequence, terminal: terminal)
         let coordinator = HostAccessCoordinator(owner: owner,
                                                 now: { (controlClock ?? clock).now() })
         let gateway = LANHostGateway(owner: owner, trust: trust, coordinator: coordinator,
@@ -2009,6 +2019,108 @@ struct LANHostGatewayTests {
         }
         await gateway.stop()
         await fixture.gateway.stop()
+    }
+
+    /// A skipped passive reset sequence closes the connection rather than preserving
+    /// pending approvals or control grants. The producer sequence must be exact (delta = +1,
+    /// reset = +1) to maintain continuity; any gap is fatal to this attachment and its
+    /// connection because the old framing cannot prove its grid was captured with the new bytes.
+    @Test func skippedResetSequenceClosesConnectionAndInvalidatesPendingWork() async throws {
+        let fixture = try await GatewayFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        #expect(attached.synchronized)
+
+        // Request control to establish a pending approval.
+        _ = try client.requestControl(
+            session: session, attachmentID: attached.attachment.attachmentID,
+            deviceID: fixture.deviceID)
+        _ = try await waitForPending(fixture, channel: channel)
+
+        // Simulate a producer-side loss: skip sequence 2 and 3, inject a reset at sequence 4
+        // via the source stream. The gateway must reject this gap and close the connection.
+        // The pending approval and any grant must not survive this discontinuity.
+        fixture.source.emitPassive(
+            attachmentID: attached.attachment.attachmentID,
+            update: .reset(sequence: 4, grid: fixture.grid, bytes: [0x42]))
+
+        // Expect access denied and connection close.
+        try await expectAccessDeniedOrClosed(channel)
+        #expect(await waitForClosed(channel))
+
+        // The pending approval must be gone (the connection closed).
+        let status = try await fixture.coordinator.status(owner: try fixture.local.peer.localOwner())
+        #expect(status.pendingControl.isEmpty)
+        #expect(status.activeControllers.isEmpty)
+    }
+
+    /// An initial passive reset with a sequence other than 1 is rejected.
+    @Test func initialResetMustStartAtSequenceOne() async throws {
+        // The source is configured to yield reset(5) instead of reset(1) on first attach.
+        let fixture = try await GatewayFixture.make(initialResetSequence: 5)
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+
+        // The pump reads the initial reset(5); handleUpdate must reject because
+        // passiveSequence starts at 0 and requires exactly 1.
+        // The client sees an error and the connection closes; no attachment is established.
+        try await expectAccessDeniedOrClosed(channel)
+        #expect(await waitForClosed(channel))
+    }
+
+    /// A passive delta that jumps more than +1 past the last applied event closes the
+    /// connection. The delta sequence must be exactly passiveSequence + 1.
+    @Test func passiveDeltaMustBeExactlyNextSequence() async throws {
+        let fixture = try await GatewayFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        #expect(attached.synchronized)
+
+        // Source emitted sequence 1. Next expected is 2. Inject delta(4) via source.
+        fixture.source.emitPassive(
+            attachmentID: attached.attachment.attachmentID,
+            update: .delta(sequence: 4, bytes: [0x42]))
+
+        // Must be rejected and connection closed.
+        try await expectAccessDeniedOrClosed(channel)
+        #expect(await waitForClosed(channel))
+    }
+
+    /// A passive reset that jumps more than +1 past the last applied event closes the
+    /// connection. The reset sequence must be exactly passiveSequence + 1.
+    @Test func passiveResetMustBeExactlyNextSequence() async throws {
+        let fixture = try await GatewayFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        #expect(attached.synchronized)
+
+        // Sequence 1 applied. Next expected reset is 2. Inject reset(4) via source.
+        fixture.source.emitPassive(
+            attachmentID: attached.attachment.attachmentID,
+            update: .reset(sequence: 4, grid: fixture.grid, bytes: [0x42]))
+
+        // Must be rejected and connection closed.
+        try await expectAccessDeniedOrClosed(channel)
+        #expect(await waitForClosed(channel))
     }
 
     /// Production construction must prove the durable store belongs to this exact stable
