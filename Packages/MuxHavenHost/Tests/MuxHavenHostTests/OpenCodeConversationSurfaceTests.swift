@@ -2081,7 +2081,9 @@ struct OpenCodeConversationSurfaceTests {
     /// The Host-side recovery probe resolves OpenCode through the account login
     /// shell, outside the fixture's Local environment. A private wrapper keeps
     /// that probe on the same fixture version and storage without touching the
-    /// user's PATH.
+    /// user's PATH. The account shell differs between a local Mac and the
+    /// hosted runner, so the provider startup must cover every shell the fixture
+    /// can select; a zsh-only `.zshenv` hides it from a bash account shell.
     private func makeRecoveryProvider(_ fixture: OpenCodeServiceFixture) throws {
         let bin = fixture.root.appendingPathComponent("recovery-bin")
         try FileManager.default.createDirectory(
@@ -2099,8 +2101,8 @@ struct OpenCodeConversationSurfaceTests {
         try Data(source.utf8).write(to: executable)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o700], ofItemAtPath: executable.path)
-        try Data("export PATH=\"\(bin.path):$PATH\"\n".utf8)
-            .write(to: fixture.root.appendingPathComponent(".zshenv"))
+        try installLoginShellStartup(
+            "export PATH=\"\(bin.path):$PATH\"\n", in: fixture.root)
     }
 
     /// A real SQLite session row for the same-Host child recovery preflight.
