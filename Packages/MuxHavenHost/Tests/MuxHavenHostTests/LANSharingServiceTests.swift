@@ -615,6 +615,65 @@ struct LANSharingServiceTests {
         await f.finish()
     }
 
+    @Test func originalOwnerInvalidatedDuringIdentityReadDoesNotClaimTenure() async throws {
+        let identity = try Self.syntheticIdentity()
+        let f = try Fixture(validateBinding: Fixture.loopbackBinding)
+        try await f.publish()
+        try f.enablePolicy()
+        let lock = f.ownership.paths.directory.appendingPathComponent("l")
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               identityProvider: { _ in
+            try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: lock.path)
+            return identity
+        }, validateBinding: Fixture.loopbackBinding)
+        let service = try #require(await f.host.lanSharingForTesting)
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await service.authorize(.init(interface: "lo0", address: "127.0.0.1"),
+                                            owner: f.authorization.owner)
+        }
+        #expect(!f.hasNamespaceStore)
+        #expect(await service.gateway == nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lock.path)
+        await f.finish()
+    }
+
+    @Test func addressUnavailableUnderEnrollmentLockLeavesCheckpointAndAllowsRetry() async throws {
+        let identity = try Self.syntheticIdentity()
+        let f = try Fixture()
+        try await f.publish()
+        try f.enablePolicy()
+        let enrolled = try RemoteAccessStore(directory: f.remote, expectedHostID: f.host.hostID)
+        try enrolled.cleanShutdown(hostID: f.host.hostID)
+        let checkpoint = f.remote.appendingPathComponent("remote-access.lifecycle")
+        let before = try Data(contentsOf: checkpoint)
+        let marker = f.remote.appendingPathComponent("remote-access.enrolled")
+        let availableThroughout = Mutex(false)
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               identityProvider: { _ in identity }, validateBinding: { policy in
+            try Fixture.loopbackBinding(policy)
+            guard !availableThroughout.withLock({ $0 }) else { return }
+            // Synthetic interface loss at the locked enrollment boundary, not during preflight.
+            let probe = open(marker.path, O_RDONLY | O_CLOEXEC)
+            guard probe >= 0 else { throw LANTLSError.interfaceUnavailable }
+            defer { close(probe) }
+            guard flock(probe, LOCK_SH | LOCK_NB) == 0 else { throw LANTLSError.interfaceUnavailable }
+        })
+        let service = try #require(await f.host.lanSharingForTesting)
+        let selection = LANSharingSelection(interface: "lo0", address: "127.0.0.1")
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await service.authorize(selection, owner: f.authorization.owner)
+        }
+        #expect(try Data(contentsOf: checkpoint) == before)
+        #expect(await service.gateway == nil)
+
+        availableThroughout.withLock { $0 = true }
+        let result = try? await service.authorize(selection, owner: f.authorization.owner)
+        #expect(result?.deviceID == identity.deviceID)
+        #expect(await service.gateway != nil)
+        #expect(try Data(contentsOf: checkpoint) != before)
+        await f.finish()
+    }
+
     /// The interface disappears while identity work is suspended. The preflight
     /// proof no longer holds, so admission must not open the namespace store.
     @Test func changedLiveBindingAfterPreflightWritesNoStore() async throws {
@@ -673,11 +732,8 @@ struct LANSharingServiceTests {
         await f.finish()
     }
 
-    /// The identity boundary is synchronous and runs under the same gate mutex
-    /// as the durable stop/retirement commit. A refused commit must leave that
-    /// admission usable, and a committed fence must refuse it before Keychain or
-    /// directory work starts.
-    @Test func identityAdmissionSharesTheDurableStopGate() async throws {
+    /// A refused stop leaves store admission usable; a committed stop does not.
+    @Test func storeAdmissionSharesTheDurableStopGate() async throws {
         let access = HostAccessCoordinator(owner: HostReference(hostID: UUID(), generation: UUID()))
         let gate = LANSharingStopGate(access: access)
         let mutations = Mutex(0)
@@ -692,7 +748,7 @@ struct LANSharingServiceTests {
         }
         #expect(allowed == true)
 
-        // A committed stop is irreversible: identity work is refused, not run
+        // A committed stop is irreversible: store admission is refused, not run
         // under stale ownership.
         gate.closeWhen { true }
         #expect(gate.isClosed)
@@ -704,10 +760,8 @@ struct LANSharingServiceTests {
         #expect(mutations.withLock { $0 } == 1)
     }
 
-    /// The ownership validator runs inside the same gate immediately before the
-    /// identity operation, so a stale original lock refuses renewal instead of
-    /// persisting under it.
-    @Test func identityAdmissionRequiresFreshOwnershipProof() throws {
+    /// An invalid original lock refuses store admission before its operation runs.
+    @Test func storeAdmissionRequiresFreshOwnershipProof() throws {
         let access = HostAccessCoordinator(owner: HostReference(hostID: UUID(), generation: UUID()))
         let gate = LANSharingStopGate(access: access)
         let mutations = Mutex(0)

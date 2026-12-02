@@ -185,13 +185,24 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
 
     /// `expectedHostID` is the stable local Host identity (not a runtime generation).
     /// Supplying it binds activation, recovery and clean shutdown to this Host.
-    public init(directory requested: URL, expectedHostID: UUID? = nil,
-                onChange: @escaping @Sendable (RemoteAccessChange) -> Void = { _ in }) throws {
-        directory = try IngressDirectory(requested, create: true)
+    public convenience init(directory requested: URL, expectedHostID: UUID? = nil,
+                            onChange: @escaping @Sendable (RemoteAccessChange) -> Void = { _ in }) throws {
+        try self.init(directory: requested, expectedHostID: expectedHostID,
+                      validateForLANWrite: nil, onChange: onChange)
+    }
+
+    /// LAN administration refuses contention or uncertain enrollment rather than
+    /// carrying stale ownership/selection across a wait or repairing another tenure.
+    init(directory requested: URL, expectedHostID: UUID?, validateForLANWrite: (() throws -> Void)?,
+         onChange: @escaping @Sendable (RemoteAccessChange) -> Void = { _ in }) throws {
+        let lanAdmission = validateForLANWrite != nil
+        directory = try IngressDirectory(requested, create: !lanAdmission)
         changed = onChange
         // Reserve first enrollment durably before creating SQLite. A later missing or
         // zeroed database is a visible failure, never a new successful empty trust store.
-        let created = openat(directory.fd, marker, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        try validateForLANWrite?()
+        let reserveLock = lanAdmission ? O_EXLOCK : 0
+        let created = openat(directory.fd, marker, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | reserveLock, 0o600)
         let fresh = created >= 0
         if fresh { markerFD = created }
         else {
@@ -204,11 +215,14 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
               markerInfo.st_nlink == 1, markerInfo.st_size == 0 else {
             throw RemoteAccessStoreError.unsafeLocation
         }
-        try withFileLock { try initialize(fresh: fresh, expectedHostID: expectedHostID) }
+        try withFileLock(wait: !lanAdmission) {
+            try initialize(fresh: fresh, expectedHostID: expectedHostID, validateForLANWrite: validateForLANWrite)
+        }
     }
 
     // The fully initialized instance owns the descriptors even if setup below throws.
-    private func initialize(fresh: Bool, expectedHostID: UUID?) throws {
+    private func initialize(fresh: Bool, expectedHostID: UUID?, validateForLANWrite: (() throws -> Void)?) throws {
+        try validateForLANWrite?()
         guard fsync(markerFD) == 0, fsync(directory.fd) == 0 else {
             throw RemoteAccessStoreError.unavailable
         }
@@ -248,14 +262,26 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
             mode = .recovery
         }
 
+        if let validateForLANWrite {
+            guard mode == .activate else { throw RemoteAccessStoreError.recoveryRequired }
+            // Opening an uncertain database read/write can itself replay a journal.
+            for suffix in ["-journal", "-wal", "-shm"] {
+                var info = stat()
+                guard fstatat(directory.fd, file + suffix, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                    throw RemoteAccessStoreError.recoveryRequired
+                }
+            }
+            try validateForLANWrite()
+        }
         fileFD = openat(directory.fd, file, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (fresh ? O_CREAT | O_EXCL : 0), 0o600)
         guard fileFD >= 0 else { throw RemoteAccessStoreError.unsafeLocation }
         try validateFiles()
+        let sqliteCreate = validateForLANWrite == nil ? SQLITE_OPEN_CREATE : 0
         guard sqlite3_open_v2(directory.url.appendingPathComponent(file).path, &database,
-                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK else {
+                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW | sqliteCreate, nil) == SQLITE_OK else {
             throw RemoteAccessStoreError.unavailable
         }
-        sqlite3_busy_timeout(database, 1000)
+        if validateForLANWrite == nil { sqlite3_busy_timeout(database, 1000) }
         sqlite3_limit(database, SQLITE_LIMIT_LENGTH, 16 * 1024)
         try validateFiles()
         let version = try scalar("PRAGMA user_version")
@@ -270,6 +296,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
                 try execute("CREATE TABLE inbound (id TEXT PRIMARY KEY, label TEXT NOT NULL, trusted INTEGER NOT NULL CHECK(trusted IN (0,1)))")
                 try execute("CREATE TABLE consumed (attempt TEXT PRIMARY KEY, peer TEXT NOT NULL)")
                 try execute("PRAGMA user_version=1")
+                try validateForLANWrite?()
             }
         } else {
             guard try scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('outbound','inbound','consumed')") == 3 else { throw RemoteAccessStoreError.incompatibleSchema }
@@ -284,7 +311,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
         switch mode {
         case .activate:
             guard let planned else { throw RemoteAccessStoreError.unavailable }
-            try writeLifecycle(planned)
+            try writeLifecycle(planned, beforeReplace: validateForLANWrite)
             authorityActive = true
             tenureToken = planned.token
             boundHostID = bound
@@ -294,6 +321,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
             boundHostID = bound
             observedLifecycle = snapshot
         }
+        if validateForLANWrite != nil { sqlite3_busy_timeout(database, 1000) }
     }
 
     deinit { if let database { sqlite3_close(database) }; if fileFD >= 0 { close(fileFD) }; if markerFD >= 0 { close(markerFD) } }
@@ -677,11 +705,11 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
     /// Serializes lifecycle read-modify-write and authority checks across store handles
     /// and processes. The enrollment marker's exclusive flock is the existing exact proof
     /// of ownership; it is held only for a transition, never for the whole tenure.
-    private func withFileLock<T>(_ operation: () throws -> T) throws -> T {
+    private func withFileLock<T>(wait: Bool = true, _ operation: () throws -> T) throws -> T {
         transition.lock(); defer { transition.unlock() }
         if transitionDepth == 0 {
             var result: Int32
-            repeat { result = flock(markerFD, LOCK_EX) } while result != 0 && errno == EINTR
+            repeat { result = flock(markerFD, LOCK_EX | (wait ? 0 : LOCK_NB)) } while result != 0 && errno == EINTR
             guard result == 0 else { throw RemoteAccessStoreError.unavailable }
         }
         transitionDepth += 1
@@ -819,7 +847,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
     /// Atomically replaces the checkpoint and fsyncs both the file and directory before
     /// returning. Any interruption leaves either the old record or the fully written new
     /// record, never a partially trusted state.
-    private func writeLifecycle(_ record: RemoteAccessLifecycleRecord) throws {
+    private func writeLifecycle(_ record: RemoteAccessLifecycleRecord, beforeReplace: (() throws -> Void)? = nil) throws {
         try validateEnvelope()
         let data = record.encoded()
         let temporary = ".remote-access.lifecycle-" + UUID().uuidString
@@ -851,6 +879,10 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
         }
         guard fsync(fd) == 0 else { throw RemoteAccessStoreError.unavailable }
         try validateNamedFile(lifecycle, expected: nil, allowMissing: true)
+        if let beforeReplace {
+            try validateFiles()
+            try beforeReplace()
+        }
         guard renameat(directory.fd, temporary, directory.fd, lifecycle) == 0 else { throw RemoteAccessStoreError.unavailable }
         renamed = true
         try directory.validateIdentity()

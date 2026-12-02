@@ -51,17 +51,16 @@ public final class DeviceIdentityStore {
         self.hasPairedRecords = hasPairedRecords
     }
 
-    /// Authenticate the running Host (and refuse Developer ID) before opening the
-    /// default Keychain. All reads and same-key renewal use that one explicit handle.
-    static func loadHostEnrollment(directory: URL, namespace: String,
-                                   hasPairedRecords: @escaping (String) throws -> Bool) throws -> DeviceTLSIdentity {
+    /// The administration path authenticates before opening the default Keychain
+    /// and only reads existing enrollment. An expired certificate needs separate renewal.
+    static func readHostEnrollment(directory: URL, namespace: String) throws -> DeviceTLSIdentity {
         let verifier = SecurityDeviceIdentityCodeVerifier()
         let running = try developmentCode(namespace: namespace, verifier: verifier)
         var handle: SecKeychain?
         let status = SecKeychainCopyDefault(&handle)
         guard status == errSecSuccess, let handle else { throw DeviceIdentityError.security(status) }
-        let store = DeviceIdentityStore(directory: directory, keychain: handle, hasPairedRecords: hasPairedRecords)
-        return try store.load(namespace: namespace, now: Date(), access: .existing(principal(running)))
+        let store = DeviceIdentityStore(directory: directory, keychain: handle, hasPairedRecords: { _ in true })
+        return try store.load(namespace: namespace, now: Date(), access: .readOnly(principal(running)))
     }
 
     init(directory: URL, keychain: any DeviceKeychain,
@@ -124,7 +123,7 @@ public final class DeviceIdentityStore {
     private func load(namespace: String, now: Date, access: IdentityAccess) throws -> DeviceTLSIdentity {
         try Self.validateNamespace(namespace)
         let name = SHA256.hash(data: Data(namespace.utf8)).map { String(format: "%02x", $0) }.joined()
-        let settings = try IdentitySettings(directory: directory, name: name)
+        let settings = try IdentitySettings(directory: directory, name: name, readOnly: access.isReadOnly)
         let enrollment = try settings.read()
         let tag = Data(("com.muxhaven.device-identity." + name).utf8)
         let label = "MuxHaven Device " + name
@@ -139,7 +138,7 @@ public final class DeviceIdentityStore {
                 throw DeviceIdentityError.enrollmentMismatch
             }
             switch access {
-            case .existing(let running):
+            case .existing(let running), .readOnly(let running):
                 guard enrolled.contains(running) else { throw DeviceIdentityError.enrollmentMismatch }
             case .create(let verified, _):
                 guard enrolled == verified else { throw DeviceIdentityError.enrollmentMismatch }
@@ -174,10 +173,11 @@ public final class DeviceIdentityStore {
             let parsed = try DeviceCertificate.parse(existing)
             guard try DeviceCertificate.canonicalSPKI(parsed.publicKey) == spki else { throw DeviceIdentityError.enrollmentMismatch }
             guard try keychain.certificate(label: label, matching: existing) != nil else { throw DeviceIdentityError.certificateMissing }
-            if parsed.notValidAfter.timeIntervalSince(now) <= 30 * 86_400 { der = nil }
+            if !access.isReadOnly && parsed.notValidAfter.timeIntervalSince(now) <= 30 * 86_400 { der = nil }
             else { try DeviceCertificate.validate(certificateDER: existing, now: now) }
         }
         if der == nil {
+            guard !access.isReadOnly else { throw DeviceIdentityError.invalidCertificate }
             let issued = try DeviceCertificate.issue(privateKey: key, now: now)
             guard let certificate = SecCertificateCreateWithData(nil, issued as CFData),
                   SecIdentityCreate(nil, certificate, key) != nil else { throw DeviceIdentityError.invalidCertificate }
@@ -274,8 +274,14 @@ public final class DeviceIdentityStore {
 }
 
 private enum IdentityAccess {
+    case readOnly(EnrollmentPrincipal)
     case existing(EnrollmentPrincipal)
     case create([EnrollmentPrincipal], DeviceIdentityEnrollmentEvidence)
+
+    var isReadOnly: Bool {
+        if case .readOnly = self { return true }
+        return false
+    }
 }
 
 /// Only external Security operations are injectable; enrollment and certificate policy always run unchanged.
@@ -443,13 +449,15 @@ private final class IdentitySettings {
     private let name: String
     private let lock: Int32
 
-    init(directory url: URL, name: String) throws {
-        self.directory = try IngressDirectory(url, create: true)
+    init(directory url: URL, name: String, readOnly: Bool) throws {
+        self.directory = try IngressDirectory(url, create: !readOnly)
         self.name = name + ".json"
-        lock = openat(directory.fd, name + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        let access = readOnly ? O_RDONLY : O_RDWR | O_CREAT
+        lock = openat(directory.fd, name + ".lock", access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw DeviceIdentityError.unsafeSettings }
         var info = stat()
-        guard fstat(lock, &info) == 0, Self.safeFile(info), flock(lock, LOCK_EX) == 0 else {
+        guard fstat(lock, &info) == 0, Self.safeFile(info),
+              flock(lock, readOnly ? LOCK_SH | LOCK_NB : LOCK_EX) == 0 else {
             close(lock); throw DeviceIdentityError.unsafeSettings
         }
     }
