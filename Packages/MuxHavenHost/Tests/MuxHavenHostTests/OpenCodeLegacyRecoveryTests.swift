@@ -45,6 +45,26 @@ struct RecoveryHistoryFixture {
     }
 }
 
+/// Writes the same login shell startup for both bash and zsh. GitHub's
+/// `macos-26` runner changes the account shell to bash, while a local account
+/// may use zsh; writing only one shell's file would make recovery discovery
+/// depend on which machine runs the suite.
+func installLoginShellStartup(_ contents: String, in directory: URL) throws {
+    for name in [".zshrc", ".zprofile", ".bash_profile", ".profile"] {
+        try Data(contents.utf8).write(to: directory.appendingPathComponent(name))
+    }
+}
+
+/// A target-PTY environment tied to the fixture HOME. HOME, ZDOTDIR and PATH
+/// describe the synthetic account so the restored terminal never reaches the
+/// real user's shell startup or providers.
+func fixtureLaunchEnvironment(home: URL) -> [String: String] {
+    ["HOME": home.path, "ZDOTDIR": home.path,
+     "PATH": home.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
+     "BASH_ENV": "", "ENV": "",
+     "TERM": "xterm-256color"]
+}
+
 struct OpenCodeLegacyRecoveryTests {
     private static let family = """
     INSERT INTO session VALUES('ses-child','ses-middle','project','$DIRECTORY');
@@ -225,11 +245,12 @@ struct OpenCodeLegacyRecoveryTests {
         }
     }
 
-    @Test(arguments: [false, true])
+    @Test(RecoveryShellIsolation(), arguments: [false, true])
     func executableDiscoveryFailureHasARecoveryCategory(shellFails: Bool) async throws {
         let fixture = try RecoveryHistoryFixture(""); defer { fixture.remove() }
         // A private login-shell home cannot find a harness, without consulting global settings.
-        try Data((shellFails ? "exit 4\n" : "PATH=/nonexistent\n").utf8).write(to: fixture.directory.appendingPathComponent(".zshrc"))
+        try installLoginShellStartup(shellFails ? "exit 4\n" : "PATH=/nonexistent\n",
+                                     in: fixture.directory)
         let issue: OpenCodeRecoveryIssue = shellFails ? .discoveryUnavailable : .openCodeUnavailable
         await #expect(throws: TerminalHostError.launchFailed(issue.rawValue)) {
             try await PersistentTerminalHost.validateNativeRecovery(fixture.target("ses-root"), nil)
