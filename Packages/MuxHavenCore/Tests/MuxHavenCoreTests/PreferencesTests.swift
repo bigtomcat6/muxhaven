@@ -17,6 +17,58 @@ struct PreferencesTests {
         #expect(!decoded.preventIdleSleep)
     }
 
+    @Test func hostPermissionPreferenceDefaultsOffAndRejectsMalformedOrUnsafeFiles() throws {
+        let root = try fixture(); defer { try? fm.removeItem(at: root) }
+        let store = PreferencesStore(directory: root)
+        let hostFile = root.appendingPathComponent("agent-messaging-peer-answers")
+        let appFile = root.appendingPathComponent("preferences.json")
+        try write(Data(#"{"agentMessagingPeerAnswers":true}"#.utf8), to: appFile)
+        #expect(!store.loadAgentMessagingPeerAnswers(), "Do not migrate or fall back to the draft JSON key")
+        try store.save(store.load())
+        #expect(!fm.fileExists(atPath: hostFile.path))
+
+        for malformed in ["", "true", "true \n", "TRUE\n", "true\nfalse\n"] {
+            try write(Data(malformed.utf8), to: hostFile)
+            #expect(!store.loadAgentMessagingPeerAnswers())
+        }
+        try write(Data("true\n".utf8), to: hostFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: hostFile.path)
+        #expect(!store.loadAgentMessagingPeerAnswers())
+        try fm.removeItem(at: hostFile)
+        let redirected = root.appendingPathComponent("redirected")
+        try write(Data("true\n".utf8), to: redirected)
+        try fm.createSymbolicLink(at: hostFile, withDestinationURL: redirected)
+        #expect(!store.loadAgentMessagingPeerAnswers())
+    }
+
+    @Test func stagedAppSaveCannotEraseOrResurrectHostPermissionPreference() throws {
+        let root = try fixture(); defer { try? fm.removeItem(at: root) }
+        let appFile = root.appendingPathComponent("preferences.json")
+        let hostFile = root.appendingPathComponent("agent-messaging-peer-answers")
+        let store = PreferencesStore(directory: root)
+        try store.save(Preferences())
+        var stale = store.load()
+        stale.shellIntegration = false
+
+        for enabled in [true, false] {
+            // Model an older app's last rename after all of its file checks.
+            // The staged document has the obsolete key with the inverse value.
+            let appBytes = Data("{\"agentMessagingPeerAnswers\":\(!enabled)}".utf8)
+            let staged = root.appendingPathComponent(".staged-preferences")
+            try write(appBytes, to: staged)
+            let hostBytes = Data("\(enabled)\n".utf8)
+            try write(hostBytes, to: hostFile)
+            try #require(rename(staged.path, appFile.path) == 0)
+            #expect(store.loadAgentMessagingPeerAnswers() == enabled)
+
+            // A current app save also cannot write the dedicated file.
+            try store.save(stale)
+            #expect(store.loadAgentMessagingPeerAnswers() == enabled)
+            #expect(!store.load().shellIntegration)
+            #expect(try Data(contentsOf: hostFile) == hostBytes)
+        }
+    }
+
     @Test func loadResultDistinguishesMissingFromFailedReads() throws {
         let root = try fixture(); defer { try? fm.removeItem(at: root) }
         let store = PreferencesStore(directory: root)

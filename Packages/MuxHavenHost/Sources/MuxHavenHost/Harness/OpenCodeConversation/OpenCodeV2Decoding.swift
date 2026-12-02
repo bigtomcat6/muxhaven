@@ -652,10 +652,10 @@ enum OpenCodeV2Decoding {
         return forms
     }
 
-    /// Peer-only permission decoding. Only the exact safe literals are
-    /// answerable; every other pending permission becomes a content-free
-    /// human-only candidate. Provider resources, messages, save scopes, source
-    /// identities and metadata never enter the peer projection.
+    /// Peer-only permission decoding. Every pending permission on the exact
+    /// session root is eligible when the Host's live operator preference is on.
+    /// Provider resources, messages, save scopes, source identities and metadata
+    /// never enter the peer projection.
     static func peerPermissions(_ data: Data, session: HarnessSessionID)
         throws -> [OpenCodeAgentMessagePermissionCandidate] {
         let elements = try peerElements(data)
@@ -666,11 +666,9 @@ enum OpenCodeV2Decoding {
                 throw OpenCodeV2DecodingError.malformedResponse
             }
             let id = try required(request.id, field: "id")
-            guard let safe = safePermission(request) else { return .humanOnly(id: id) }
             let permission = OpenCodeAgentMessagePermission(
                 requestID: id,
-                session: session,
-                safe: safe
+                session: session
             )
             guard permission.pending.isValid else {
                 throw OpenCodeV2DecodingError.malformedResponse
@@ -764,28 +762,6 @@ enum OpenCodeV2Decoding {
         )
         guard form.isValid else { throw OpenCodeV2DecodingError.malformedResponse }
         return form
-    }
-
-    private static func safePermission(_ request: WirePermissionRequest)
-        -> OpenCodeAgentMessageSafePermission? {
-        // A denial message is free text and is never forwarded to a peer. The
-        // provider's `save` scope is only used by `always`; this path never sends
-        // `always`, and it is deliberately not included in the peer projection.
-        guard request.message == nil,
-              request.resources.count == 1,
-              let resource = request.resources.first else { return nil }
-        switch request.action {
-        case "shell":
-            switch resource {
-            case "pwd": return .shellPwd
-            case "git status --short": return .shellGitStatusShort
-            default: return nil
-            }
-        case "read":
-            return resource == "/dev/null" ? .readDevNull : nil
-        default:
-            return nil
-        }
     }
 
     static func toolDetail(_ data: Data, toolID: String) throws -> OpenCodeToolDetail {

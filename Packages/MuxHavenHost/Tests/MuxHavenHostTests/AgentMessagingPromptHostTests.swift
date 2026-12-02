@@ -14,52 +14,8 @@ struct AgentMessagingPromptHostTests {
     private let sessionA = HarnessSessionID("00000000-0000-4000-8000-0000000000a1")
     private let sessionB = HarnessSessionID("00000000-0000-4000-8000-0000000000b2")
 
-    @Test func operatorPolicyIsLaunchScopedAndDefaultOff() {
-        #expect(!AgentMessagingOperatorPolicy.peerAnswersEnabled(environment: [:]))
-        #expect(!AgentMessagingOperatorPolicy.peerAnswersEnabled(
-            environment: [AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey: "0"]))
-        #expect(!AgentMessagingOperatorPolicy.peerAnswersEnabled(
-            environment: [AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey: "true"]))
-        #expect(AgentMessagingOperatorPolicy.peerAnswersEnabled(
-            environment: [AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey: "1"]))
-        #expect(HostConfiguration().agentMessagingPeerAnswers == false)
-        #expect(HostConfiguration(agentMessaging: true).agentMessagingPeerAnswers == false)
-
-        // Consuming the opt-in always strips the key, including a disabled or
-        // malformed value, so a child PTY or nested Host cannot inherit it.
-        for (value, enabled) in [("1", true), ("0", false), ("true", false)] {
-            var environment = [
-                AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey: value,
-                "KEEP": "yes",
-            ]
-            #expect(AgentMessagingOperatorPolicy.consumePeerAnswers(
-                environment: &environment) == enabled)
-            #expect(environment[AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey] == nil)
-            #expect(environment["KEEP"] == "yes")
-        }
-        var absent = ["KEEP": "yes"]
-        #expect(!AgentMessagingOperatorPolicy.consumePeerAnswers(environment: &absent))
-        #expect(absent[AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey] == nil)
-
-        // A saved/shared launch environment can never re-enable the policy or
-        // leak the key into a child.
-        let key = AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey
-        let saved = ["KEEP": "yes", key: "1"]
-        var spec = TerminalLaunchSpec.loginShell(workingDirectory: "/tmp")
-        spec.environment = saved
-        let merged = HarnessLaunchEnvironment.make(spec, base: [key: "1", "BASE": "yes"])
-        #expect(merged[key] == nil)
-        #expect(merged["BASE"] == "yes")
-        #expect(merged["KEEP"] == "yes")
-        let conversation = HarnessLaunchEnvironment.conversation(
-            base: [key: "1", "BASE": "yes"], saved: saved, configuration: nil)
-        #expect(conversation[key] == nil)
-        #expect(conversation["BASE"] == "yes")
-        #expect(conversation["KEEP"] == "yes")
-    }
-
     @Test func guiOnlyPermissionProjectsHumanOnlyWithoutAnActionableID() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -106,26 +62,281 @@ struct AgentMessagingPromptHostTests {
         await fixture.shutdown()
     }
 
-    @Test func disabledPolicyLeavesQuestionsToTheHumanAndRefusesAnswers() async throws {
-        let fixture = try await Fixture(peerAnswers: false)
+    @Test func defaultPreferenceListsAndAnswersQuestionsButKeepsPermissionsHumanOnly() async throws {
+        let fixture = try await Fixture(permissionsEnabled: false)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
                                    ["prompt": "Work", "prompt_id": "p1"])
             try await fixture.waitForClaudeWorking()
+
+            // A question does not depend on the permission-answer preference.
+            let question = try fixture.connectPermission()
+            let questionID = UUID()
+            try fixture.writeQuestion(to: question, requestID: questionID, promptID: "p1",
+                                      credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(question, until: .now + .seconds(2)).kind == .accepted)
+            let pending = try #require(try await fixture.waitForPending(.question))
+            #expect(pending.requestID == questionID.uuidString)
+            #expect(pending.questions.map(\.question) == ["Which color?", "Which sizes?"])
+            let answers = try #require(AgentMessagingQuestionAnswers(fields: [
+                "0": .text("Blue"), "1": .choices(["Small"]),
+            ]))
+            #expect((await fixture.answer(requestID: questionID.uuidString,
+                                          answer: .question(answers))).receipt?.outcome
+                    == .submitted)
+            #expect(try fixture.readFrame(question, until: .now + .seconds(2)).kind == .allow)
+            close(question)
+
+            // A permission admitted by the ordinary #111 Mac viewer is still
+            // human-only, and a known request ID cannot redeem it.
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Permission", "prompt_id": "p2"])
+            try await fixture.waitForClaudeWorking()
+            let watch = ClaudePermissionWatch(terminal: fixture.claude.id, attachment: UUID())
+            let updates = await fixture.host.watchClaudePermission(watch)
+            #expect(watch.activate())
+            let permission = try fixture.connectPermission()
+            let permissionID = UUID()
+            try fixture.writePermission(to: permission, requestID: permissionID, promptID: "p2",
+                                        tool: "Bash", input: ["command": "ls", "description": "list"],
+                                        credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(permission, until: .now + .seconds(2)).kind == .accepted)
+            let humanOnly = try #require(try await fixture.waitForHumanOnlyPending())
+            #expect(humanOnly == .humanOnlyPermission)
+            #expect(humanOnly.requestID == nil)
+            #expect(humanOnly.tool == nil)
+            #expect(humanOnly.summary == nil)
+            #expect(!String(describing: humanOnly).contains("ls"))
+            let refused = await fixture.answer(requestID: permissionID.uuidString,
+                                               answer: .deny)
+            #expect(refused.receipt?.outcome == .refused)
+            #expect(refused.receipt?.explanation
+                    == AgentMessagingReceiptText.refusal(.answerHumanOnly))
+            watch.cancel()
+            await fixture.host.removePermissionWatcher(watch)
+            close(permission)
+            withExtendedLifetime(updates) {}
+
+            // Without a Mac viewer or the permission preference, a peer-only
+            // permission is not admitted at all and never mints a pending ID.
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Peer permission", "prompt_id": "p3"])
+            try await fixture.waitForClaudeWorking()
+            let peerOnly = try fixture.connectPermission()
+            try fixture.writePermission(to: peerOnly, requestID: UUID(), promptID: "p3",
+                                        tool: "Read", input: ["file_path": "/dev/null"],
+                                        credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(peerOnly, until: .now + .seconds(2)).kind
+                    == .unavailable)
+            close(peerOnly)
+            await fixture.waitForNoPending()
+            #expect((await fixture.list()).first?.pending == nil)
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func enabledPreferenceAnswersAnyParsedBashOrReadPermission() async throws {
+        let fixture = try await Fixture(permissionsEnabled: true)
+        do {
+            try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Work", "prompt_id": "p1"])
+            try await fixture.waitForClaudeWorking()
+
+            // Any Bash input that the #111 parser accepts is peer-answerable,
+            // not just the previous literal allowlist.
+            let bash = try fixture.connectPermission()
+            let bashID = UUID()
+            try fixture.writePermission(to: bash, requestID: bashID, promptID: "p1",
+                                        tool: "Bash", input: [
+                                            "command": "ls -la", "description": "list files",
+                                        ], credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(bash, until: .now + .seconds(2)).kind == .accepted)
+            let bashPending = try #require(try await fixture.waitForPending(.permission))
+            #expect(bashPending.requestID == bashID.uuidString)
+            // The peer sees exactly the #111 tool and summary, not the
+            // description or raw tool input.
+            #expect(bashPending.tool == "Bash")
+            #expect(bashPending.summary == "ls -la")
+            #expect(!String(describing: bashPending).contains("list files"))
+            // A question answer is not a permission decision.
+            let wrongKind = try #require(AgentMessagingQuestionAnswers(fields: ["0": .text("Blue")]))
+            #expect((await fixture.answer(requestID: bashID.uuidString,
+                                          answer: .question(wrongKind))).receipt?.outcome
+                    == .refused)
+            #expect((await fixture.list()).first?.pending?.requestID == bashID.uuidString)
+            #expect((await fixture.answer(requestID: bashID.uuidString,
+                                          answer: .allowOnce)).receipt?.outcome == .submitted)
+            #expect(try fixture.readFrame(bash, until: .now + .seconds(2)).kind == .allow)
+            close(bash)
+
+            // Any Read input, including an arbitrary path and range, is also
+            // answerable. Deny remains an exact once-only decision.
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Read", "prompt_id": "p2"])
+            try await fixture.waitForClaudeWorking()
+            let read = try fixture.connectPermission()
+            let readID = UUID()
+            try fixture.writePermission(to: read, requestID: readID, promptID: "p2",
+                                        tool: "Read", input: [
+                                            "file_path": "/tmp/example.txt", "offset": 4, "limit": 2,
+                                        ], credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(read, until: .now + .seconds(2)).kind == .accepted)
+            let readPending = try #require(try await fixture.waitForPending(.permission))
+            #expect(readPending.tool == "Read")
+            #expect(readPending.summary == "/tmp/example.txt")
+            #expect((await fixture.answer(requestID: try #require(readPending.requestID),
+                                          answer: .deny)).receipt?.outcome == .submitted)
+            #expect(try fixture.readFrame(read, until: .now + .seconds(2)).kind == .deny)
+            close(read)
+
+            // A tool other than Bash/Read is not admitted even when the
+            // preference is on.
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Write", "prompt_id": "p3"])
+            try await fixture.waitForClaudeWorking()
+            let write = try fixture.connectPermission()
+            try fixture.writePermission(to: write, requestID: UUID(), promptID: "p3",
+                                        tool: "Write", input: [
+                                            "file_path": "/tmp/example.txt", "content": "data",
+                                        ], credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(write, until: .now + .seconds(2)).kind == .unavailable)
+            close(write)
+            await fixture.waitForNoPending()
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func livePreferenceOffDeniesListedPermissionAndReenablingRestoresIt() async throws {
+        let fixture = try await Fixture(permissionsEnabled: true)
+        do {
+            try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Work", "prompt_id": "p1"])
+            try await fixture.waitForClaudeWorking()
+            let permission = try fixture.connectPermission()
+            let requestID = UUID()
+            try fixture.writePermission(to: permission, requestID: requestID, promptID: "p1",
+                                        tool: "Bash", input: ["command": "pwd"],
+                                        credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(permission, until: .now + .seconds(2)).kind == .accepted)
+            let pending = try #require(try await fixture.waitForPending(.permission))
+            #expect(pending.requestID == requestID.uuidString)
+
+            // The operator replaces the dedicated preference file. The
+            // running Host must read it for the next listing and
+            // redemption instead of trusting a cached launch value.
+            try fixture.setPermissions(false)
+            let hidden = try #require((await fixture.list()).first?.pending)
+            #expect(hidden == .humanOnlyPermission)
+            #expect(hidden.requestID == nil)
+            let denied = await fixture.answer(requestID: requestID.uuidString,
+                                              answer: .allowOnce)
+            #expect(denied.receipt?.outcome == .refused)
+            #expect(denied.receipt?.explanation
+                    == AgentMessagingReceiptText.refusal(.answerHumanOnly))
+
+            // Turning it back on does not require a Host restart and the same
+            // still-pending request becomes answerable again.
+            try fixture.setPermissions(true)
+            let restored = try #require(try await fixture.waitForPending(.permission))
+            #expect(restored.requestID == requestID.uuidString)
+            #expect((await fixture.answer(requestID: requestID.uuidString,
+                                          answer: .allowOnce)).receipt?.outcome == .submitted)
+            #expect(try fixture.readFrame(permission, until: .now + .seconds(2)).kind == .allow)
+            close(permission)
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func guiAdmittedPermissionStaysBoundWhileOffAndOpensWhenEnabled() async throws {
+        let fixture = try await Fixture(permissionsEnabled: false)
+        do {
+            try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Work", "prompt_id": "p1"])
+            try await fixture.waitForClaudeWorking()
+
+            let watch = ClaudePermissionWatch(terminal: fixture.claude.id,
+                                              attachment: UUID())
+            let updates = await fixture.host.watchClaudePermission(watch)
+            #expect(watch.activate())
             let pair = try fixture.connectPermission()
             defer { close(pair) }
             let requestID = UUID()
-            try fixture.writeQuestion(to: pair, requestID: requestID, promptID: "p1",
-                                      credential: fixture.claudeToken)
-            // No ACK: the helper falls back to Claude's genuine TUI confirmation.
-            #expect(try fixture.readFrame(pair, until: .now + .seconds(2)).kind == .unavailable)
+            try fixture.writePermission(to: pair, requestID: requestID, promptID: "p1",
+                                        tool: "Bash", input: ["command": "pwd"],
+                                        credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(pair, until: .now + .seconds(2)).kind == .accepted)
+
+            // While the preference is off the request projects only the
+            // human-only marker: no request ID, tool or summary.
+            let humanOnly = try #require(try await fixture.waitForHumanOnlyPending())
+            #expect(humanOnly == .humanOnlyPermission)
+            #expect(humanOnly.requestID == nil)
+            #expect(!String(describing: humanOnly).contains("pwd"))
+
+            // Re-enabling the preference does not require a Host restart and
+            // the same still-pending request becomes answerable with its exact
+            // tool and summary.
+            try fixture.setPermissions(true)
+            let restored = try #require(try await fixture.waitForPending(.permission))
+            #expect(restored.requestID == requestID.uuidString)
+            #expect(restored.tool == "Bash")
+            #expect(restored.summary == "pwd")
+
+            #expect((await fixture.answer(requestID: requestID.uuidString,
+                                          answer: .allowOnce)).receipt?.outcome == .submitted)
+            #expect(try fixture.readFrame(pair, until: .now + .seconds(2)).kind == .allow)
+            close(pair)
+
+            watch.cancel()
+            await fixture.host.removePermissionWatcher(watch)
+            withExtendedLifetime(updates) {}
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func guiOnlyHumanOnlyMarkerStopsAfterTheHelperCloses() async throws {
+        let fixture = try await Fixture(permissionsEnabled: true)
+        do {
+            try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Work", "prompt_id": "p1"])
+            try await fixture.waitForClaudeWorking()
+            let watch = ClaudePermissionWatch(terminal: fixture.claude.id,
+                                              attachment: UUID())
+            let updates = await fixture.host.watchClaudePermission(watch)
+            #expect(watch.activate())
+            let pair = try fixture.connectPermission()
+            let permissionID = UUID()
+            try fixture.writePermission(to: pair, requestID: permissionID, promptID: "p1",
+                                        tool: "Read", input: ["file_path": "/tmp/example.txt"])
+            #expect(try fixture.readFrame(pair, until: .now + .seconds(2)).kind == .accepted)
+            _ = try #require(try await fixture.waitForHumanOnlyPending())
+
+            // Closing the #111 helper is the fallback/expiry signal. The
+            // structured wait is gone, so the catalogue must not keep a
+            // terminal-only human-only row visible.
+            close(pair)
             await fixture.waitForNoPending()
-            let refused = await fixture.answer(requestID: requestID.uuidString,
-                                               answer: .allowOnce)
-            #expect(refused.receipt?.outcome == .refused)
-            #expect(refused.receipt?.explanation
-                    == AgentMessagingReceiptText.refusal(.answerDisabled))
+            #expect((await fixture.list()).first?.pending == nil)
+            watch.cancel()
+            await fixture.host.removePermissionWatcher(watch)
+            withExtendedLifetime(updates) {}
         } catch {
             await fixture.shutdown()
             throw error
@@ -134,7 +345,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func peerOnlyQuestionAndSafePermissionRequireTheExactLaunchCredential() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -208,7 +419,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func questionIsListedQueuesMessagesAndAnswersOnceWithOriginalQuestions() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -275,101 +486,8 @@ struct AgentMessagingPromptHostTests {
         await fixture.shutdown()
     }
 
-    @Test func onlyTheExactSafePermissionsAreAnswerable() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
-        do {
-            try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
-            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
-                                   ["prompt": "Work", "prompt_id": "p1"])
-            try await fixture.waitForClaudeWorking()
-
-            let safe = try fixture.connectPermission()
-            defer { close(safe) }
-            let safeID = UUID()
-            try fixture.writePermission(to: safe, requestID: safeID, promptID: "p1",
-                                        tool: "Bash", input: [
-                                            "command": "pwd",
-                                            "description": "print working directory",
-                                        ], credential: fixture.claudeToken)
-            #expect(try fixture.readFrame(safe, until: .now + .seconds(2)).kind == .accepted)
-            let pending = try #require(try await fixture.waitForPending(.permission))
-            #expect(pending.requestID == safeID.uuidString)
-            #expect(pending.questions.isEmpty)
-            #expect(!String(describing: pending).contains("print working directory"))
-            let submitted = await fixture.answer(requestID: try #require(pending.requestID),
-                                                 answer: .allowOnce)
-            #expect(submitted.receipt?.outcome == .submitted)
-            #expect(try fixture.readFrame(safe, until: .now + .seconds(2)).kind == .allow)
-
-            // Deny is also allowed for the exact safe literal.
-            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
-                                   ["prompt": "Again", "prompt_id": "p2"])
-            try await fixture.waitForClaudeWorking()
-            let deny = try fixture.connectPermission()
-            defer { close(deny) }
-            let denyID = UUID()
-            try fixture.writePermission(to: deny, requestID: denyID, promptID: "p2",
-                                        tool: "Bash", input: ["command": "git status --short"],
-                                        credential: fixture.claudeToken)
-            #expect(try fixture.readFrame(deny, until: .now + .seconds(2)).kind == .accepted)
-            let denyPending = try #require(try await fixture.waitForPending(.permission))
-            let denied = await fixture.answer(requestID: try #require(denyPending.requestID),
-                                              answer: .deny)
-            #expect(denied.receipt?.outcome == .submitted)
-            #expect(try fixture.readFrame(deny, until: .now + .seconds(2)).kind == .deny)
-
-            // Any other Bash command is never ACKed for the peer and never gets
-            // an actionable request ID.
-            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
-                                   ["prompt": "Third", "prompt_id": "p3"])
-            try await fixture.waitForClaudeWorking()
-            let unsafe = try fixture.connectPermission()
-            defer { close(unsafe) }
-            let unsafeID = UUID()
-            try fixture.writePermission(to: unsafe, requestID: unsafeID, promptID: "p3",
-                                        tool: "Bash", input: ["command": "ls"],
-                                        credential: fixture.claudeToken)
-            #expect(try fixture.readFrame(unsafe, until: .now + .seconds(2)).kind == .unavailable)
-            await fixture.waitForNoPending()
-            #expect((await fixture.list()).first?.pending == nil)
-
-            // Read /dev/null without a range is safe; a range is not.
-            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
-                                   ["prompt": "Fourth", "prompt_id": "p4"])
-            try await fixture.waitForClaudeWorking()
-            let read = try fixture.connectPermission()
-            defer { close(read) }
-            let readID = UUID()
-            try fixture.writePermission(to: read, requestID: readID, promptID: "p4",
-                                        tool: "Read", input: ["file_path": "/dev/null"],
-                                        credential: fixture.claudeToken)
-            #expect(try fixture.readFrame(read, until: .now + .seconds(2)).kind == .accepted)
-            let readPending = try #require(try await fixture.waitForPending(.permission))
-            #expect(readPending.requestID == readID.uuidString)
-            #expect((await fixture.answer(requestID: try #require(readPending.requestID),
-                                          answer: .allowOnce)).receipt?.outcome == .submitted)
-            #expect(try fixture.readFrame(read, until: .now + .seconds(2)).kind == .allow)
-
-            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
-                                   ["prompt": "Fifth", "prompt_id": "p5"])
-            try await fixture.waitForClaudeWorking()
-            let ranged = try fixture.connectPermission()
-            defer { close(ranged) }
-            try fixture.writePermission(to: ranged, requestID: UUID(), promptID: "p5",
-                                        tool: "Read", input: [
-                                            "file_path": "/dev/null", "offset": 0, "limit": 1,
-                                        ], credential: fixture.claudeToken)
-            #expect(try fixture.readFrame(ranged, until: .now + .seconds(2)).kind == .unavailable)
-            await fixture.waitForNoPending()
-        } catch {
-            await fixture.shutdown()
-            throw error
-        }
-        await fixture.shutdown()
-    }
-
     @Test func selfWrongAndStaleAnswersAreRefusedWithoutReplay() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -404,7 +522,7 @@ struct AgentMessagingPromptHostTests {
             // released, and a late answer is unavailable rather than retried.
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
                                    ["prompt": "Next", "prompt_id": "p2"])
-            try await fixture.waitForNoPending()
+            await fixture.waitForNoPending()
             // The superseded helper is released with its exact stored attempt
             // instead of lingering for the full human wait.
             #expect(try fixture.readFrame(pair, until: .now + .seconds(2)).kind == .unavailable)
@@ -423,7 +541,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func peerOnlyHelperCloseRetiresTheExactRouterWait() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -468,7 +586,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func resolvingStopBeforeStatusRetiresTheWaitAndDeliversOneQueuedItem() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -505,7 +623,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func resolvingStopAfterStatusRetiresTheWaitAndDeliversOneQueuedItem() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -543,7 +661,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func staleStopNeverRetiresAnUnrelatedWaitOrDropsItsQueue() async throws {
-        let fixture = try await Fixture(peerAnswers: true)
+        let fixture = try await Fixture(permissionsEnabled: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -589,7 +707,7 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func successfulAnswerQueuesOneContentFreeNoticeToTheTarget() async throws {
-        let fixture = try await Fixture(peerAnswers: true, senderIsClaude: true)
+        let fixture = try await Fixture(permissionsEnabled: true, senderIsClaude: true)
         do {
             // Both terminals are managed Claude conversations with distinct
             // launch/session bindings.
@@ -650,7 +768,8 @@ struct AgentMessagingPromptHostTests {
     }
 
     @Test func waitStartNoticeGoesOnceOnlyToTheLastAuthenticatedSender() async throws {
-        let fixture = try await Fixture(peerAnswers: true, senderIsClaude: true)
+        // The question wait notice does not depend on the permission preference.
+        let fixture = try await Fixture(permissionsEnabled: false, senderIsClaude: true)
         do {
             try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
             try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
@@ -685,12 +804,59 @@ struct AgentMessagingPromptHostTests {
                 else { try await Task.sleep(for: .milliseconds(25)) }
             }
             let reason = try #require(notice?.continuation?.reason)
-            #expect(reason.contains("A terminal you messaged is waiting for a response"))
+            let waitingID = AgentMessagingCatalogue.shortID(fixture.claude.id)
+            #expect(reason.contains("waiting"))
+            #expect(reason.contains("Target work"))
+            #expect(reason.contains(waitingID))
+            #expect(reason.contains("agents list --json"))
+            #expect(reason.contains("agents answer \(waitingID)"))
             #expect(!reason.contains("Which color"))
             #expect(!reason.contains("Which sizes"))
             #expect(try fixture.stopContinuation(
                 terminalID: fixture.sender.id, session: fixture.sessionB,
                 promptID: "sp1", credential: fixture.senderToken).kind == .unavailable)
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func permissionWaitNoticeIsNotSentWhenPreferenceIsOff() async throws {
+        let fixture = try await Fixture(permissionsEnabled: false, senderIsClaude: true)
+        do {
+            try fixture.sendStatus(fixture.sessionA, "SessionStart", ["source": "startup"])
+            try fixture.sendStatus(fixture.sessionA, "UserPromptSubmit",
+                                   ["prompt": "Target work", "prompt_id": "p1"])
+            try fixture.sendStatus(fixture.sessionB, "SessionStart", ["source": "startup"],
+                                   terminalID: fixture.sender.id)
+            try fixture.sendStatus(fixture.sessionB, "UserPromptSubmit",
+                                   ["prompt": "Sender work", "prompt_id": "sp1"],
+                                   terminalID: fixture.sender.id)
+            try await fixture.waitForClaudeWorking()
+            try await fixture.waitForClaudeWorking(terminalID: fixture.sender.id)
+            #expect((await fixture.send("please check this")).receipt?.outcome == .queued)
+
+            let watch = ClaudePermissionWatch(terminal: fixture.claude.id, attachment: UUID())
+            let updates = await fixture.host.watchClaudePermission(watch)
+            #expect(watch.activate())
+            let pair = try fixture.connectPermission()
+            try fixture.writePermission(to: pair, requestID: UUID(), promptID: "p1",
+                                        tool: "Bash", input: ["command": "ls"],
+                                        credential: fixture.claudeToken)
+            #expect(try fixture.readFrame(pair, until: .now + .seconds(2)).kind == .accepted)
+            _ = try #require(try await fixture.waitForHumanOnlyPending())
+            close(pair)
+
+            // A permission wait is not advertised while permission answers are
+            // off, so the sender receives no wait notice to act on.
+            try await Task.sleep(for: .milliseconds(250))
+            #expect(try fixture.stopContinuation(
+                terminalID: fixture.sender.id, session: fixture.sessionB,
+                promptID: "sp1", credential: fixture.senderToken).kind == .unavailable)
+            watch.cancel()
+            await fixture.host.removePermissionWatcher(watch)
+            withExtendedLifetime(updates) {}
         } catch {
             await fixture.shutdown()
             throw error
@@ -713,8 +879,10 @@ struct AgentMessagingPromptHostTests {
         let senderIdentity: AgentMessagingIdentity
         let sessionA: HarnessSessionID
         let sessionB: HarnessSessionID
+        let preferencesDirectory: URL
+        let preferencesStore: PreferencesStore
 
-        init(peerAnswers: Bool, senderIsClaude: Bool = false) async throws {
+        init(permissionsEnabled: Bool, senderIsClaude: Bool = false) async throws {
             let root = URL(fileURLWithPath: "/private/tmp")
                 .appendingPathComponent("amp-" + UUID().uuidString.prefix(8))
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
@@ -735,10 +903,13 @@ struct AgentMessagingPromptHostTests {
             let environment = ["HOME": work.path,
                                "PATH": work.path + ":/usr/bin:/bin:/usr/sbin:/sbin",
                                "TERM": "xterm-256color"]
+            preferencesDirectory = root.appendingPathComponent("preferences")
+            preferencesStore = PreferencesStore(directory: preferencesDirectory)
+            try Self.writeExternalPermissions(permissionsEnabled, to: preferencesDirectory)
             host = LocalTerminalHost(configuration: HostConfiguration(
-                hookExecutable: hook, agentMessaging: true,
-                agentMessagingPeerAnswers: peerAnswers, runtimeBase: root),
-                monitorSession: .shared, environment: environment)
+                hookExecutable: hook, agentMessaging: true, runtimeBase: root),
+                monitorSession: .shared, environment: environment,
+                preferences: preferencesStore)
             sessionA = HarnessSessionID("00000000-0000-4000-8000-0000000000a1")
             sessionB = HarnessSessionID("00000000-0000-4000-8000-0000000000b2")
             var target = TerminalLaunchSpec(executable: "/bin/sh", environment: environment,
@@ -770,6 +941,19 @@ struct AgentMessagingPromptHostTests {
             _ = try? await host.terminate(sender.id)
             await host.shutdown()
             try? FileManager.default.removeItem(at: base)
+        }
+
+        /// Replaces the operator's file while the Host keeps running.
+        func setPermissions(_ enabled: Bool) throws {
+            try Self.writeExternalPermissions(enabled, to: preferencesDirectory)
+        }
+
+        private static func writeExternalPermissions(_ enabled: Bool, to directory: URL) throws {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let file = directory.appendingPathComponent("agent-messaging-peer-answers")
+            try Data("\(enabled)\n".utf8).write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
 
         func sendStatus(_ session: HarnessSessionID, _ event: String,

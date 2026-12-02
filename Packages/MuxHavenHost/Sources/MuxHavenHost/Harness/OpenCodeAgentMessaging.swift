@@ -115,27 +115,17 @@ enum OpenCodeAgentMessageSocket {
 import Foundation
 import MuxHavenCore
 
-/// The exact OpenCode permission shapes the operator may allow a peer to
-/// decide. Unlike the native conversation UI, the peer path deliberately drops
-/// provider resources it cannot prove are non-secret.
-enum OpenCodeAgentMessageSafePermission: String, Equatable, Sendable {
-    case shellPwd = "pwd"
-    case shellGitStatusShort = "git status --short"
-    case readDevNull = "/dev/null"
-
-    var summary: String { rawValue }
-}
-
+/// One exact pending permission on the target root. Provider action, resources,
+/// messages and save scopes stay outside the peer projection; the Host still
+/// redeems the provider-owned opaque ID. Any OpenCode permission is eligible
+/// when the operator preference is on.
 struct OpenCodeAgentMessagePermission: Equatable, Sendable {
     let requestID: String
     let session: HarnessSessionID
-    let safe: OpenCodeAgentMessageSafePermission
 
     var pending: AgentMessagingPending {
         .answerablePermission(requestID: requestID)
     }
-
-    var summary: String { safe.summary }
 }
 
 /// One permission encountered on the target root. `humanOnly` intentionally
@@ -155,13 +145,6 @@ enum OpenCodeAgentMessagePermissionCandidate: Equatable, Sendable {
     var requestID: String? {
         switch self {
         case .answerable(let permission): permission.requestID
-        case .humanOnly: nil
-        }
-    }
-
-    var summary: String? {
-        switch self {
-        case .answerable(let permission): permission.summary
         case .humanOnly: nil
         }
     }
@@ -307,14 +290,6 @@ enum OpenCodeAgentMessagePending: Equatable, Sendable {
         }
     }
 
-    var summary: String? {
-        switch self {
-        case .question: nil
-        case .permission(let permission): permission.summary
-        case .humanOnlyPermission: nil
-        }
-    }
-
     // Internal de-duplication only. Never enters the peer projection.
     var noticeID: String? {
         if case .humanOnlyPermission(let id) = self { return id }
@@ -342,6 +317,8 @@ enum OpenCodeAgentAnswerError: Error, Equatable, Sendable {
     /// The request is not pending, is a different request, or has already been
     /// settled by the provider/TUI. This is a definite refusal, never a retry.
     case notPending
+    /// The operator revoked permission peer answers before dispatch.
+    case permissionDisabled
     /// The supplied answer does not match the exact current form fields.
     case invalidAnswer
     /// The reply was submitted but no bounded provider result was received.

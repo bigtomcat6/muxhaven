@@ -23,8 +23,7 @@ public actor HostRecordUpgradeCoordinator {
                                      directory: String) async -> URL? {
         let spec = TerminalLaunchSpec.loginShell(workingDirectory: directory)
         let locator = HarnessLocator(shell: spec.executable,
-                                     environment: AgentMessagingOperatorPolicy.removingPeerAnswers(
-                                        from: ProcessInfo.processInfo.environment))
+                                     environment: ProcessInfo.processInfo.environment)
         let resolution = await locator.resolution(for: harness)
         await locator.shutdown()
         return resolution.url

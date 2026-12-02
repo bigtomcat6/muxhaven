@@ -161,6 +161,263 @@ struct OpenCodeSurfaceSwitchTests {
         }
     }
 
+    @Test func openCodePermissionRevokedDuringPreflightDoesNotPost() async throws {
+        let root = HarnessSessionID("ses_root")
+        let preferences = try MessagingPreferencesFixture(true)
+        let fixture = try await Self.make(mode: "wire", history: [root.rawValue],
+            tuiTabs: [root.rawValue], tuiSelected: root.rawValue,
+            activeSession: root.rawValue, sseHold: true, messaging: true,
+            preferences: preferences.store,
+            pendingPermission: #"{"id":"per_secret","sessionID":"ses_root","action":"read","resources":["/etc/passwd"],"save":[],"source":{"type":"tool","id":"tool_1","messageID":"msg_1"}}"#)
+        do {
+            try await withFixture(fixture) { f in
+                let target = try await createTUI(f, resume: root)
+                let registry = try #require(await f.local.openCodeServicesForTesting())
+                let sender = try await f.host.create(.init(
+                    executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                    environment: ["ENV": "", "BASH_ENV": ""],
+                    workingDirectory: f.service.root.path, title: "Sender", harness: .shell))
+                let token = try #require(await f.local.agentMessagingToken(for: sender.id))
+                let identity = AgentMessagingIdentity.terminal(
+                    id: sender.id.rawValue.uuidString, credential: token)
+
+                let gate = AsyncTestGate()
+                let entered = AsyncStream<Void>.makeStream()
+                await registry.setAgentMessageAnswerPreflightBarrierForTesting {
+                    entered.continuation.yield()
+                    await gate.wait()
+                }
+                let local = f.local
+                let answer = Task {
+                    defer { entered.continuation.finish() }
+                    return await local.agentMessagingRespond(to: .init(
+                        identity: identity,
+                        operation: .answer(
+                            target: AgentMessagingCatalogue.shortID(target.id),
+                            requestID: "per_secret", answer: .allowOnce)))
+                }
+                var signal = entered.stream.makeAsyncIterator()
+                try #require(await signal.next() != nil)
+                // Revoke at the last suspended root check, after provider
+                // discovery but before the registry may claim or submit.
+                let revoke = Result { try preferences.write(false) }
+                await gate.open()
+                try revoke.get()
+
+                let response = await answer.value
+                #expect(response.receipt?.outcome == .refused)
+                #expect(response.receipt?.explanation
+                        == AgentMessagingReceiptText.refusal(.answerHumanOnly))
+                let replyPath = "/api/session/\(root.rawValue)/permission/per_secret/reply"
+                #expect(try !f.service.events().contains {
+                    $0.hasPrefix("interrupt:\(replyPath)")
+                })
+                // Revocation must not have consumed the one-time request code.
+                try preferences.write(true)
+                let retried = await local.agentMessagingRespond(to: .init(
+                    identity: identity, operation: .answer(
+                        target: AgentMessagingCatalogue.shortID(target.id),
+                        requestID: "per_secret", answer: .allowOnce)))
+                #expect(retried.receipt?.outcome == .submitted)
+                #expect(try f.service.events().filter { $0 == "interrupt:\(replyPath)" }.count == 1)
+            }
+        } catch {
+            preferences.close()
+            throw error
+        }
+        preferences.close()
+    }
+
+    @Test func openCodeQuestionAnswerIgnoresThePermissionPreferenceGate() async throws {
+        let root = HarnessSessionID("ses_root")
+        let preferences = try MessagingPreferencesFixture(false)
+        let form = """
+        {"id":"frm_q","sessionID":"ses_root","title":"Questions","metadata":{"kind":"question"},"fields":[
+          {"key":"q0","title":"Color","description":"Pick a color","type":"string",
+           "options":[{"value":"Red","label":"Red"},{"value":"Blue","label":"Blue"}],"custom":true}
+        ]}
+        """
+        let fixture = try await Self.make(mode: "wire", history: [root.rawValue],
+            tuiTabs: [root.rawValue], tuiSelected: root.rawValue,
+            activeSession: root.rawValue, sseHold: true, messaging: true,
+            preferences: preferences.store, pendingForm: form)
+        do {
+            try await withFixture(fixture) { f in
+                let target = try await createTUI(f, resume: root)
+                let sender = try await f.host.create(.init(
+                    executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                    environment: ["ENV": "", "BASH_ENV": ""],
+                    workingDirectory: f.service.root.path, title: "Sender", harness: .shell))
+                let token = try #require(await f.local.agentMessagingToken(for: sender.id))
+                let identity = AgentMessagingIdentity.terminal(
+                    id: sender.id.rawValue.uuidString, credential: token)
+                let answers = try #require(AgentMessagingQuestionAnswers(
+                    fields: ["0": .text("Blue")]))
+                let response = await f.local.agentMessagingRespond(to: .init(
+                    identity: identity,
+                    operation: .answer(
+                        target: AgentMessagingCatalogue.shortID(target.id),
+                        requestID: "frm_q", answer: .question(answers))))
+                #expect(response.receipt?.outcome == .submitted,
+                        "\(response.receipt?.explanation ?? "nil")")
+                let replyPath = "/api/session/\(root.rawValue)/form/frm_q/reply"
+                #expect(try f.service.events().filter {
+                    $0 == "interrupt:\(replyPath)"
+                }.count == 1)
+            }
+        } catch {
+            preferences.close()
+            throw error
+        }
+        preferences.close()
+    }
+
+    @Test func waitingQuestionNoticeReachesAnIdleOpenCodeManualSenderOnce() async throws {
+        let root = HarnessSessionID("ses_root")
+        let fixture = try await Self.make(mode: "wire", history: [root.rawValue],
+            tuiTabs: [root.rawValue], tuiSelected: root.rawValue,
+            activeSession: root.rawValue, sseTurn: true, sseHold: true,
+            messaging: true)
+        var stage = "createTUI"
+        do {
+        try await withFixture(fixture) { f in
+            // A real OpenCode TUI sender, paused after its turn so the
+            // provider reports it idle/completed.
+            let sender = try await createTUI(f, resume: root)
+            stage = "releaseSSE"
+            f.service.releaseSSE()
+            stage = "waitIdle"
+            do {
+                try await eventually(timeout: .seconds(10)) {
+                    let agent = await session(f, sender.id)?.activity?.status.agent
+                    return agent == .idle || agent == .completed
+                }
+            } catch {
+                let agent = await session(f, sender.id)?.activity?.status.agent
+                let events = (try? f.service.events()) ?? []
+                Issue.record("waitIdle agent=\(String(describing: agent)) events=\(events.suffix(8))")
+                throw error
+            }
+            let senderToken = try #require(await f.local.agentMessagingToken(for: sender.id))
+            let senderIdentity = AgentMessagingIdentity.terminal(
+                id: sender.id.rawValue.uuidString, credential: senderToken)
+
+            // A managed Claude terminal whose structured question wait will
+            // notify the last manual sender.
+            let claudeExecutable = f.service.root.appendingPathComponent("claude")
+            try Data("#!/bin/sh\nwhile IFS= read -r line; do :; done\n".utf8)
+                .write(to: claudeExecutable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700],
+                                                  ofItemAtPath: claudeExecutable.path)
+            var claudeSpec = TerminalLaunchSpec(
+                executable: "/bin/sh", environment: f.environment,
+                workingDirectory: f.service.root.path, title: "Claude",
+                harness: .claudeCode)
+            claudeSpec.startup = HarnessStartup(harness: .claudeCode)
+            let claude = try await f.host.create(claudeSpec)
+            let claudeSessionID = HarnessSessionID(
+                "00000000-0000-4000-8000-0000000000a1")
+            let statusSocket = try #require(await f.local.statusIngressSocketForTesting())
+            let permissionSocket = ClaudePermissionIngress.socketURL(
+                statusSocketURL: statusSocket)
+            let claudeToken = try #require(await f.local.agentMessagingToken(for: claude.id))
+            stage = "waitSkill"
+            try await eventually(timeout: .seconds(10)) {
+                await f.local.agentMessagingSkillForTesting() != nil
+            }
+
+            func payload(_ event: String, _ extra: [String: Any]) -> Data {
+                var object: [String: Any] = [
+                    "session_id": claudeSessionID.rawValue,
+                    "transcript_path": "/tmp/\(claudeSessionID.rawValue).jsonl",
+                    "cwd": f.service.root.path,
+                    "hook_event_name": event,
+                ]
+                for (key, value) in extra { object[key] = value }
+                return try! JSONSerialization.data(
+                    withJSONObject: object, options: [.sortedKeys])
+            }
+            try StatusIngressClient.send(StatusIngressMessage(
+                terminalID: claude.id, source: .claudeCode,
+                payload: payload("SessionStart", ["source": "startup"])),
+                to: statusSocket, timeout: .milliseconds(500))
+            try StatusIngressClient.send(StatusIngressMessage(
+                terminalID: claude.id, source: .claudeCode,
+                payload: payload("UserPromptSubmit",
+                                 ["prompt": "Target work", "prompt_id": "p1"])),
+                to: statusSocket, timeout: .milliseconds(500))
+            stage = "waitClaudeWorking"
+            try await eventually(timeout: .seconds(10)) {
+                await f.host.sessions().first { $0.id == claude.id }?
+                    .activity?.status.agent == .working
+            }
+
+            // The actual manual send records this idle OpenCode terminal as
+            // the target's last manual sender.
+            stage = "send"
+            let sent = await f.local.agentMessagingRespond(to: .init(
+                identity: senderIdentity,
+                operation: .send(
+                    target: AgentMessagingCatalogue.shortID(claude.id),
+                    message: "please check this")))
+            #expect(sent.receipt?.outcome == .queued)
+
+            // A structured question wait notifies that exact sender through
+            // the ordinary /synthetic route.
+            let fd = try connectUnixSocket(permissionSocket)
+            defer { close(fd) }
+            try writeUnixFrame(ClaudePermissionIngress.Request(
+                requestID: UUID(),
+                envelope: StatusIngressMessage(
+                    terminalID: claude.id, source: .claudeCode,
+                    payload: payload("PermissionRequest", [
+                        "prompt_id": "p1", "permission_mode": "default",
+                        "tool_name": "AskUserQuestion",
+                        "tool_input": ["questions": [[
+                            "question": "Which color?", "header": "Color",
+                            "options": [["label": "Red", "description": "Warm"],
+                                        ["label": "Blue", "description": "Cool"]],
+                            "multiSelect": false,
+                        ]]],
+                    ])),
+                launchCredential: claudeToken), to: fd)
+            stage = "questionFrame"
+            let accepted = try readUnixFrame(fd, until: .now + .seconds(3))
+            #expect(accepted.kind == .accepted)
+
+            let peerPath = "/api/session/\(root.rawValue)/synthetic"
+            let waitingID = AgentMessagingCatalogue.shortID(claude.id)
+            stage = "waitNotice"
+            do {
+                try await eventually(timeout: .seconds(10)) {
+                    try f.service.events().contains { event in
+                        event.hasPrefix("peer-body:\(peerPath):")
+                            && event.contains(waitingID)
+                            && event.contains("Target work")
+                            && event.contains("waiting")
+                    }
+                }
+            } catch {
+                let events = (try? f.service.events()) ?? []
+                let senderState = await session(f, sender.id)?.activity?.status
+                Issue.record("waitNotice events=\(events.suffix(12)) sender=\(String(describing: senderState))")
+                throw error
+            }
+            #expect(try f.service.events().filter {
+                $0 == "interrupt:\(peerPath)"
+            }.count == 1)
+            // No duplicate notice.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try f.service.events().filter {
+                $0 == "interrupt:\(peerPath)"
+            }.count == 1)
+        }
+        } catch {
+            Issue.record("notice stage=\(stage) error=\(error)")
+            throw error
+        }
+    }
+
     private enum FixtureFailure: Error { case timeout, unavailable }
     private static let readOnlyReason = "This conversation is read-only; take control before continuing"
 
@@ -224,7 +481,9 @@ struct OpenCodeSurfaceSwitchTests {
         tuiOutcome: Bool = false, tuiChild: String? = nil, tuiChildKnown: Bool = true,
         sseTurn: Bool = false, sseHold: Bool = false, sseTurnHold: Bool = false, contextFailID: String? = nil,
         commentInterval: Double? = nil, interruptHold: Bool = false,
-        controlRejectKinds: [String] = [], managed: Bool = false, messaging: Bool = false
+        controlRejectKinds: [String] = [], managed: Bool = false, messaging: Bool = false,
+        preferences: PreferencesStore? = nil, pendingForm: String? = nil,
+        pendingPermission: String? = nil
     ) async throws -> SwitchFixture {
         let service = try OpenCodeServiceFixture.make(
             mode: mode, version: "2.2.5", tuiReport: tuiReport, tuiTabs: tuiTabs, tuiSelected: tuiSelected,
@@ -232,7 +491,8 @@ struct OpenCodeSurfaceSwitchTests {
             tuiOutcome: tuiOutcome, tuiChild: tuiChild, tuiChildKnown: tuiChildKnown,
             sseTurn: sseTurn, sseTurnHold: sseTurnHold, sseHold: sseHold, contextFailID: contextFailID,
             commentInterval: commentInterval, interruptHold: interruptHold,
-            controlRejectKinds: controlRejectKinds
+            controlRejectKinds: controlRejectKinds,
+            pendingForm: pendingForm, pendingPermission: pendingPermission
         )
         let historyURL = history.isEmpty ? nil : try makeHistoryDatabase(service, sessions: history)
         let systemDirectory = service.root.appendingPathComponent("system")
@@ -272,7 +532,8 @@ struct OpenCodeSurfaceSwitchTests {
                     systemDirectory: systemDirectory,
                     preferenceSources: []
                 )
-            }
+            },
+            preferences: preferences
         )
         let store = try SessionStore(directory: storeDirectory, managed: managed,
             namespace: directoryFixture?.namespace)
@@ -2509,4 +2770,99 @@ struct OpenCodeSurfaceSwitchTests {
         }
     }
 }
+
+    private enum UnixFixtureFailure: Error { case unavailable }
+
+    /// An external writer of the Host-only file; app saves do not touch it.
+    private final class MessagingPreferencesFixture {
+        let directory: URL
+        let store: PreferencesStore
+
+        init(_ enabled: Bool) throws {
+            directory = URL(fileURLWithPath: "/private/tmp/mhp-"
+                + UUID().uuidString.prefix(8))
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            store = PreferencesStore(directory: directory)
+            try write(enabled)
+        }
+
+        func write(_ enabled: Bool) throws {
+            let file = directory.appendingPathComponent("agent-messaging-peer-answers")
+            try Data("\(enabled)\n".utf8).write(to: file, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+
+        func close() { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    private actor AsyncTestGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var opened = false
+
+        func wait() async {
+            if opened { return }
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func open() {
+            opened = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    private func connectUnixSocket(_ url: URL) throws -> Int32 {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw UnixFixtureFailure.unavailable }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(url.path.utf8) + [0]
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else { close(fd); throw UnixFixtureFailure.unavailable }
+        return fd
+    }
+
+    private func writeUnixFrame(_ request: ClaudePermissionIngress.Request, to fd: Int32) throws {
+        var data = try JSONEncoder().encode(request)
+        data.append(0x0A)
+        var offset = 0
+        while offset < data.count {
+            let sent = data.withUnsafeBytes {
+                Darwin.send(fd, $0.baseAddress!.advanced(by: offset), data.count - offset, 0)
+            }
+            if sent > 0 { offset += sent }
+            else if sent < 0 && errno == EINTR { continue }
+            else { throw UnixFixtureFailure.unavailable }
+        }
+    }
+
+    private func readUnixFrame(_ fd: Int32, until deadline: ContinuousClock.Instant) throws
+        -> ClaudePermissionIngress.Reply {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4_096)
+        while ContinuousClock.now < deadline {
+            if let newline = buffer.firstIndex(of: 0x0A) {
+                let frame = Data(buffer[..<newline])
+                return try JSONDecoder().decode(
+                    ClaudePermissionIngress.Reply.self, from: frame)
+            }
+            var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&item, 1, 50)
+            if ready > 0 {
+                let count = recv(fd, &chunk, chunk.count, 0)
+                if count > 0 { buffer.append(contentsOf: chunk.prefix(count)) }
+                else { break }
+            } else if ready < 0 && errno != EINTR { break }
+        }
+        throw UnixFixtureFailure.unavailable
+    }
+
 #endif

@@ -15,11 +15,12 @@ struct AgentMessagingOpenCodeRoot: Equatable, Sendable {
 /// Everything the Host can prove about a delivery target at one observation.
 struct AgentMessagingTargetState: Equatable, Sendable {
     let session: TerminalSession
-    /// The exact pending request, already filtered by operator policy. It never
-    /// carries raw provider input: only the bounded peer projection.
+    /// Bounded OpenCode discovery result; the public catalogue applies the
+    /// live operator policy after all discovery completes.
     let pendingRequest: AgentMessagingPending?
     let nativeViewActive: Bool
     let openCodeRoot: AgentMessagingOpenCodeRoot?
+    var pendingRootLifetime: OpenCodePeerRootLifetime? = nil
 
     var harness: HarnessKind {
         session.recoveryHarness ?? session.activity?.harness ?? session.harness

@@ -241,6 +241,23 @@ struct AgentMessagingTests {
         let permission = AgentMessagingPending.answerablePermission(requestID: "permission-1")
         #expect(permission.isValid)
         #expect(permission.isAnswerable)
+        let described = AgentMessagingPending.answerablePermission(
+            requestID: "permission-2", tool: "Bash", summary: "ls -la")
+        #expect(described.isValid)
+        #expect(described.tool == "Bash")
+        #expect(described.summary == "ls -la")
+        let describedObject = try #require(JSONSerialization.jsonObject(
+            with: try JSONEncoder().encode(described)) as? [String: Any])
+        #expect(Set(describedObject.keys) == [
+            "kind", "requestID", "humanOnly", "tool", "summary", "questions",
+        ], "An answerable permission exposes only the #111 tool and summary")
+        #expect(!AgentMessagingPending.answerablePermission(
+            requestID: "permission-3", tool: "Bash", summary: "line\nbreak").isValid)
+        #expect(!AgentMessagingPending(
+            kind: .permission, requestID: "permission-4", tool: "Bash").isValid)
+        #expect(!AgentMessagingPending(
+            kind: .permission, requestID: "permission-5", humanOnly: true,
+            tool: "Bash", summary: "pwd").isValid)
 
         let humanOnlyObject = try #require(JSONSerialization.jsonObject(
             with: try JSONEncoder().encode(AgentMessagingPending.humanOnlyPermission))
