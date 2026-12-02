@@ -162,9 +162,14 @@ actor LANOutbound {
     }
 
     /// Used to serialize snapshots across attachments. The scheduler charges active writes.
-    func waitForPresentationDrain(_ attachmentID: UUID) async {
-        guard scheduler.presentationBytes(for: attachmentID) > 0 else { return }
+    /// Returns whether every presentation byte for this attachment completed its transport
+    /// write; a close or failed write resumes the waiter with false so a caller never records a
+    /// queued frame as delivered.
+    @discardableResult
+    func waitForPresentationDrain(_ attachmentID: UUID) async -> Bool {
+        guard scheduler.presentationBytes(for: attachmentID) > 0 else { return !failed }
         await withCheckedContinuation { presentationWaiters[attachmentID, default: []].append($0) }
+        return !failed && scheduler.presentationBytes(for: attachmentID) == 0
     }
 
     /// A payload-free diagnostic is best effort on an idle transport only. Never drain
@@ -276,6 +281,21 @@ public actor LANHostGateway {
         /// Dormant continuity fence. `nil` in production, so a served connection keeps its
         /// legacy reset behavior unchanged.
         var continuity: RemoteSnapshotContinuityFence?
+        /// Proof/input bindings that named a position of the current lifetime which has not
+        /// drained yet. The producer pump resumes them; a close answers false so a stalled
+        /// snapshot can never be mistaken for delivery.
+        var deliveryWaiters: [DeliveryWaiter] = []
+        /// The producer position whose transport write is in flight. Its bytes may already be
+        /// observable to the client before this pump records the delivery, so a proof that
+        /// names it must wait for the exact completion rather than being read as an invented
+        /// position. `nil` when no write is outstanding for the current lifetime.
+        var inflightPosition: UInt64?
+    }
+
+    private struct DeliveryWaiter {
+        let snapshotID: UUID
+        let position: UInt64
+        let continuation: CheckedContinuation<Bool, Never>
     }
 
     private final class ConnectionState: @unchecked Sendable {
@@ -964,11 +984,18 @@ public actor LANHostGateway {
                   sequence == attachment.passiveSequence + 1 else {
                 throw LANGatewayError.invalidMessage
             }
-            // The fence records the exact delivered range; it never gates deltas, which stay
-            // best-effort presentation. Only the input lane waits for the applied proof.
-            if var fence = attachment.continuity {
-                try fence.deliver(position: sequence)
-                state.attachments[attachmentID]?.continuity = fence
+            // A delta cannot precede its lifetime's snapshot: recording it would name a
+            // position no client could have paired with bytes. Fail the attachment closed
+            // before sending rather than advancing a range on incomplete evidence.
+            if let fence = attachment.continuity, !fence.lifetime.delivered {
+                throw LANGatewayError.invalidMessage
+            }
+            // Declare the position in flight before it can be written. The client can hold
+            // these bytes as soon as the transport write completes, which may beat this
+            // pump's own continuation; without the marker such a proof would look like an
+            // invented position and close an otherwise valid connection.
+            if attachment.continuity != nil {
+                state.attachments[attachmentID]?.inflightPosition = sequence
             }
             try await send(state, try RemoteMessage(
                 requestID: UUID(), connectionID: state.negotiatedConnectionID,
@@ -976,6 +1003,25 @@ public actor LANHostGateway {
                 payload: .delta(RemotePresentationDelta(
                     session: attachment.session, attachmentID: attachmentID,
                     bytes: Data(bytes)))), attachmentID: attachmentID)
+            // Deltas stay best-effort presentation, but the fence may only record a position
+            // whose completed write a client could actually have observed. A queued delta is
+            // not delivery, so this waits for the exact byte to drain before extending the
+            // range a later proof may name.
+            if attachment.continuity != nil {
+                let drained = await state.outbound.waitForPresentationDrain(attachmentID)
+                if drained {
+                    guard var fence = state.attachments[attachmentID]?.continuity else {
+                        throw LANGatewayError.invalidMessage
+                    }
+                    do { try fence.deliver(position: sequence) }
+                    catch { throw LANGatewayError.invalidMessage }
+                    state.attachments[attachmentID]?.continuity = fence
+                }
+                state.attachments[attachmentID]?.inflightPosition = nil
+                // Anything still waiting for this position must resume only once delivery is
+                // settled: settled success proves it, a stalled transport fails closed.
+                resumeDeliveryWaiters(state, attachmentID: attachmentID)
+            }
             state.attachments[attachmentID]?.passiveSequence = sequence
         case .bytes:
             // A passive attachment is typed. Untyped bytes cannot prove their grid was
@@ -995,6 +1041,11 @@ public actor LANHostGateway {
     /// handshake) and every later reset cuts the current lifetime at its exact next position,
     /// fencing the exact current grant's terminal input lane so no predecessor effect inherits
     /// the successor snapshot.
+    ///
+    /// The cut and its generation advance happen synchronously in this actor turn, before the
+    /// coordinator hop. The value returned by the coordinator must match: a lane that could
+    /// not be cut for this exact attachment is not provable, so this fails closed instead of
+    /// claiming the grant was preserved.
     private func recordContinuityReset(_ state: ConnectionState, attachmentID: UUID,
                                        session: RemoteSessionReference, snapshotID: UUID,
                                        position: UInt64) async throws -> SnapshotLifetimeTransition? {
@@ -1003,7 +1054,11 @@ public actor LANHostGateway {
         if var fence = attachment.continuity {
             let transition = try fence.cut(snapshotID: snapshotID, position: position)
             state.attachments[attachmentID]?.continuity = fence
-            await coordinator.cutInputLane(peer: state.peer, attachmentID: attachmentID)
+            // Anything still waiting for the predecessor lifetime can never be delivered.
+            resumeDeliveryWaiters(state, attachmentID: attachmentID, delivered: false)
+            let generation = await coordinator.cutInputLane(peer: state.peer,
+                                                            attachmentID: attachmentID)
+            guard generation == fence.generation else { throw LANGatewayError.closed }
             return transition
         }
         guard position == 1 else { throw LANGatewayError.invalidMessage }
@@ -1013,19 +1068,68 @@ public actor LANHostGateway {
     }
 
     /// Synthetic-seam only: records the client's proof that it applied an exact position of the
-    /// current successor lifetime. A proof naming a retired lifetime, a foreign attachment or
-    /// an undelivered position fails closed and closes this connection; it never unfences
-    /// another lifetime and never becomes an input or control acknowledgement.
+    /// current successor lifetime.
+    ///
+    /// A proof naming a retired lifetime, a foreign attachment or a position this Host never
+    /// delivered fails closed and closes this connection; it never unfences another lifetime
+    /// and never becomes an input or control acknowledgement. Snapshot application is also
+    /// never proof that predecessor input acknowledgements were received: the coordinator's
+    /// monotone sequence remains the only input seat evidence.
     private func appliedSnapshot(_ state: ConnectionState, proof: AppliedSnapshot) async throws {
         guard let attachment = state.attachments[proof.attachmentID],
-              var fence = attachment.continuity,
               proof.session == attachment.session,
-              proof.attachmentID == fence.attachmentID else {
+              proof.attachmentID == attachment.continuity?.attachmentID else {
+            throw LANGatewayError.invalidMessage
+        }
+        guard await awaitContinuityDelivery(state, attachmentID: proof.attachmentID,
+                                            applied: proof.applied) else {
+            throw LANGatewayError.invalidMessage
+        }
+        guard var fence = state.attachments[proof.attachmentID]?.continuity else {
             throw LANGatewayError.invalidMessage
         }
         do { try fence.prove(proof.applied) }
         catch { throw LANGatewayError.invalidMessage }
         state.attachments[proof.attachmentID]?.continuity = fence
+    }
+
+    /// Waits until the exact position has completed transport delivery inside the current
+    /// lifetime, or fails closed. A proof or input binding that names a frame which is only
+    /// queued is never admitted; a retired lifetime, a position beyond what this Host enqueued
+    /// or a failed transport returns false. Snapshot application is separate evidence from the
+    /// coordinator's input sequence and is never transformed into an acknowledgement.
+    private func awaitContinuityDelivery(_ state: ConnectionState, attachmentID: UUID,
+                                         applied: PassiveStreamPosition) async -> Bool {
+        guard let attachment = state.attachments[attachmentID],
+              let fence = attachment.continuity else { return true }
+        guard applied.attachmentID == attachmentID,
+              applied.snapshotID == fence.lifetime.snapshotID,
+              applied.position >= fence.lifetime.opening else { return true }
+        if fence.lifetime.delivered && fence.lifetime.last >= applied.position { return true }
+        // A proof may only wait for a position this attachment already produced or is
+        // currently writing; anything beyond both is an invented position and must fail
+        // closed rather than wait forever.
+        let highestProduced = max(attachment.passiveSequence, fence.lifetime.opening)
+        let inflight = attachment.inflightPosition ?? 0
+        guard applied.position <= max(highestProduced, inflight) else { return false }
+        // This closure runs synchronously inside the current actor turn, so the state cannot
+        // change between the checks above and the registration. The re-read still answers
+        // explicitly instead of assuming that, so a future suspension here cannot strand or
+        // wrongly satisfy a waiter.
+        return await withCheckedContinuation { continuation in
+            guard let current = state.attachments[attachmentID]?.continuity,
+                  current.lifetime.snapshotID == applied.snapshotID else {
+                continuation.resume(returning: false)
+                return
+            }
+            if current.lifetime.delivered, current.lifetime.last >= applied.position {
+                continuation.resume(returning: true)
+                return
+            }
+            state.attachments[attachmentID]?.deliveryWaiters.append(
+                DeliveryWaiter(snapshotID: applied.snapshotID, position: applied.position,
+                               continuation: continuation))
+        }
     }
 
     /// Maps adapter failures to the small wire failure vocabulary. An incompatible hello is
@@ -1091,12 +1195,39 @@ public actor LANHostGateway {
             state.attachments[attachmentID]?.synchronized = true
             // Keep the gate until the last chunk and synchronization ACK have left the
             // scheduler, so a second attachment's snapshot cannot collide with this one.
-            await state.outbound.waitForPresentationDrain(attachmentID)
+            // A fence records the position only after that completed delivery: a queued
+            // frame or a declared transition is never proof of what the client received.
+            if await state.outbound.waitForPresentationDrain(attachmentID),
+               var fence = state.attachments[attachmentID]?.continuity,
+               fence.markDelivered(snapshotID: snapshotID) {
+                state.attachments[attachmentID]?.continuity = fence
+            }
+            resumeDeliveryWaiters(state, attachmentID: attachmentID)
         } catch {
             await state.gate.release()
             throw error
         }
         await state.gate.release()
+    }
+
+    /// Resumes proofs/inputs that named a position of the current lifetime after its snapshot
+    /// drained, or answers false when this exact lifetime was retired or the transport failed.
+    /// The verdict reads the fence's own `delivered` flag rather than trusting the caller's
+    /// parameter, so a cut that retires the lifetime before the waiter resumes cannot be
+    /// mistaken for delivery.
+    private func resumeDeliveryWaiters(_ state: ConnectionState, attachmentID: UUID,
+                                       delivered: Bool = true) {
+        guard let attachment = state.attachments[attachmentID],
+              !attachment.deliveryWaiters.isEmpty else { return }
+        let waiters = attachment.deliveryWaiters
+        state.attachments[attachmentID]?.deliveryWaiters.removeAll()
+        for waiter in waiters {
+            let sameLifetime = attachment.continuity?.lifetime.snapshotID == waiter.snapshotID
+            let fenceDelivered = attachment.continuity?.lifetime.delivered ?? false
+            let satisfied = delivered && fenceDelivered && sameLifetime
+                && (attachment.continuity?.lifetime.last ?? 0) >= waiter.position
+            waiter.continuation.resume(returning: satisfied)
+        }
     }
 
     private func detach(_ state: ConnectionState, requestID: UUID,
@@ -1115,6 +1246,9 @@ public actor LANHostGateway {
     private func detach(_ state: ConnectionState, attachmentID: UUID) async {
         guard let attachment = state.attachments[attachmentID] else { return }
         attachment.observation.watching.store(false, ordering: .relaxed)
+        // No further presentation will be produced for this attachment, so a queued proof can
+        // never be satisfied; answer it false before the state is dropped.
+        resumeDeliveryWaiters(state, attachmentID: attachmentID, delivered: false)
         state.attachments.removeValue(forKey: attachmentID)
         attachment.pump?.cancel()
         state.pumpTasks.removeValue(forKey: attachmentID)?.cancel()
@@ -1162,6 +1296,7 @@ public actor LANHostGateway {
         // for an input acknowledgement. A binding attached to input is that proof: it is
         // validated against the current fence before any coordinator sequence advance, and an
         // unbound input still needs an already-proven seat.
+        var laneGeneration: UInt64?
         if let fence = state.attachments[input.grant.attachmentID]?.continuity {
             var updated = fence
             if let binding = input.appliedSnapshot {
@@ -1174,10 +1309,14 @@ public actor LANHostGateway {
             }
             guard updated.permitsInput else { throw LANGatewayError.invalidMessage }
             state.attachments[input.grant.attachmentID]?.continuity = updated
+            // Capture the ticket synchronously before the coordinator hop so a cut that
+            // advances it while this input is in flight fails closed here instead of being
+            // admitted into the successor lane.
+            laneGeneration = updated.generation
         }
         let accepted = try await coordinator.submit(
             peer: state.peer, grant: input.grant, sequence: input.inputSequence,
-            event: input.event)
+            event: input.event, laneGeneration: laneGeneration)
         try await send(state, try RemoteMessage(
             requestID: requestID, connectionID: state.negotiatedConnectionID,
             generation: owner.generation, sequence: 1,
@@ -1220,6 +1359,12 @@ public actor LANHostGateway {
         let attachments = Array(state.attachments.keys)
         for attachment in state.attachments.values {
             attachment.observation.watching.store(false, ordering: .relaxed)
+        }
+        // No further presentation will be produced once the connection closes, so a queued
+        // proof can never be satisfied; answer it false before the state is dropped to avoid
+        // stranding the waiter or letting the reader hang on it.
+        for id in attachments {
+            resumeDeliveryWaiters(state, attachmentID: id, delivered: false)
         }
         state.attachments.removeAll()
 

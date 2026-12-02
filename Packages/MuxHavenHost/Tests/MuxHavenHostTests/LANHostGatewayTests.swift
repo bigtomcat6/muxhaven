@@ -25,6 +25,11 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
         var reads = 0
         var rejectedWrites = 0
         var pendingWrites: [(Data, CheckedContinuation<Void, any Error>)] = []
+        /// Bounded hold: after this many further writes, every later frame parks. Used to place
+        /// a deterministic cut between the successor descriptor and the snapshot chunks that
+        /// actually deliver it.
+        var holdAfter: Int?
+        var writesSinceHold = 0
     }
 
     let peer: TLSPeerEvidence
@@ -66,8 +71,19 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
                 try admitting {
                     try state.withLock { value in
                         guard !value.closed else { throw GatewayTestError.closed }
-                        if value.blocked { value.pendingWrites.append((bytes, continuation)) }
-                        else { outbound.yield(bytes); continuation.resume() }
+                        // A bounded hold parks writes after N successful frames so a test can
+                        // place a cut between the successor descriptor and the snapshot chunks
+                        // that actually deliver it. The counter only advances on admitted writes;
+                        // blocked or closed transports never consume the budget.
+                        let parked = value.blocked
+                            || (value.holdAfter.map { value.writesSinceHold >= $0 } ?? false)
+                        if parked {
+                            value.pendingWrites.append((bytes, continuation))
+                        } else {
+                            value.writesSinceHold += 1
+                            outbound.yield(bytes)
+                            continuation.resume()
+                        }
                     }
                 }
             } catch {
@@ -140,10 +156,22 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
 
     func blockWrites() { state.withLock { $0.blocked = true } }
 
+    /// Parks writes after exactly `count` further successful frames have been admitted. The
+    /// counter resets on every call so a test can place multiple deterministic stalls; it
+    /// only advances on admitted writes, never on blocked or closed transports.
+    func holdAfterWrites(_ count: Int) {
+        state.withLock { value in
+            value.holdAfter = max(count, 0)
+            value.writesSinceHold = 0
+        }
+    }
+
     func unblockWrites() {
         var pending: [(Data, CheckedContinuation<Void, any Error>)] = []
         state.withLock { value in
             value.blocked = false
+            value.holdAfter = nil
+            value.writesSinceHold = 0
             pending = value.pendingWrites
             value.pendingWrites.removeAll()
         }
@@ -741,6 +769,21 @@ private func readTransition(_ channel: SyntheticGatewayChannel) async throws -> 
         let message = try await channel.nextMessage()
         switch message.payload {
         case .continuityTransition(let transition): return transition
+        case .error(let failure): throw failure
+        default: continue
+        }
+    }
+}
+
+/// Reads only the successor descriptor, leaving the snapshot chunks and synchronization ACK
+/// queued behind a held transport. A test uses this to place a cut between "the client can
+/// name the successor" and "the successor's bytes were actually delivered".
+private func readAttachDescriptor(_ channel: SyntheticGatewayChannel) async throws -> RemoteAttachment {
+    while true {
+        let message = try await channel.nextMessage()
+        switch message.payload {
+        case .continuityTransition: continue
+        case .attach(.attached(let attachment)): return attachment
         case .error(let failure): throw failure
         default: continue
         }
@@ -1360,6 +1403,84 @@ struct LANHostGatewayTests {
         #expect(await waitForClosed(channel))
         let target = try requireTarget(fixture, fixture.strict.id)
         #expect(target.inputs == [[65], [66]])
+        await fixture.gateway.stop()
+    }
+
+    /// A successor becomes nameable by a client as soon as its descriptor is written, but only
+    /// a completed snapshot write may unfence input. A transport that stalls the successor's own
+    /// chunks must never be read as delivery: the bound input stays unadmitted, and teardown
+    /// resumes the wait instead of stranding the connection's reader.
+    @Test func stalledSuccessorDeliveryNeverAdmitsABoundInput() async throws {
+        let fixture = try await GatewayFixture.make(continuity: .synthetic)
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
+        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
+        guard case .ack(.input(_, _, 1)) = try await channel.nextMessage().payload else {
+            throw GatewayTestError.unexpectedMessage
+        }
+
+        // Let the transition record and the successor descriptor drain, then park everything
+        // after them: the snapshot chunks and the synchronization ACK never leave the Host.
+        channel.holdAfterWrites(2)
+        defer { channel.unblockWrites() }
+        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
+        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
+        let transition = try await readTransition(channel)
+        let successor = try await readAttachDescriptor(channel)
+        #expect(successor.snapshotID == transition.successor.snapshotID)
+
+        // The client can already name the successor position. The Host must wait for the exact
+        // delivery instead of admitting input into a screen the client has not applied.
+        try client.sendInput(grant, sequence: 2, event: .input(Data([66])),
+                             appliedSnapshot: AppliedSnapshot(
+                                session: session, attachmentID: attachment.attachmentID,
+                                applied: transition.successor))
+        let target = try requireTarget(fixture, fixture.strict.id)
+        #expect(target.inputs == [[65]])
+
+        // Teardown while the successor is still undelivered. A stranded wait would keep the
+        // reader parked and make stop() never return; nothing may reach the PTY either way.
+        await fixture.gateway.stop()
+        #expect(target.inputs == [[65]])
+        #expect(target.grid == nil)
+        #expect(await waitForClosed(channel))
+    }
+
+    /// An input binding must name the current successor lifetime. The wire contract already
+    /// pins the attachment and session, so the representable mismatch is a retired snapshot
+    /// ID: the Host must refuse it rather than reinterpret the frame as the legacy unbound
+    /// lane, and nothing may reach the coordinator's sequence or the PTY.
+    @Test func inputBoundToARetiredLifetimeFailsClosedBeforeAdmission() async throws {
+        let fixture = try await GatewayFixture.make(continuity: .synthetic)
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
+        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
+        guard case .ack(.input(_, _, 1)) = try await channel.nextMessage().payload else {
+            throw GatewayTestError.unexpectedMessage
+        }
+        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
+        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
+        let transition = try await readTransition(channel)
+        _ = try await readAttach(channel)
+        #expect(transition.predecessor?.snapshotID == attachment.snapshotID)
+
+        // Right attachment and session, but the binding names the lifetime the cut retired.
+        try client.sendInput(grant, sequence: 2, event: .input(Data([66])),
+                             appliedSnapshot: AppliedSnapshot(
+                                session: session, attachmentID: attachment.attachmentID,
+                                applied: PassiveStreamPosition(
+                                    attachmentID: attachment.attachmentID,
+                                    snapshotID: attachment.snapshotID,
+                                    position: transition.predecessor?.position ?? 1)))
+        try await expectAccessDeniedOrClosed(channel)
+        #expect(await waitForClosed(channel))
+        let target = try requireTarget(fixture, fixture.strict.id)
+        #expect(target.inputs == [[65]])
+        #expect(target.grid == nil)
         await fixture.gateway.stop()
     }
 

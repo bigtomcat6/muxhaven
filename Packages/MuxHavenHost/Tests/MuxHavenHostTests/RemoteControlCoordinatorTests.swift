@@ -334,6 +334,51 @@ struct RemoteControlCoordinatorTests {
         #expect(fixture.target.cutEpochs == [grant.epoch])
     }
 
+    /// A cut advances the attachment-local input-lane ticket. A submission that was validated
+    /// against the predecessor lane carries the older ticket, so it fails closed even though
+    /// its grant, epoch and sequence still match; no predecessor effect can be admitted into
+    /// the successor. The exact current ticket keeps the same grant and one monotone sequence,
+    /// and callers without a continuity fence still pass none.
+    @Test func predecessorLaneTicketFailsClosedAfterACut() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: UUID())
+        let grant = try await fixture.coordinator.approve(requestID: request.id,
+                                                          owner: fixture.owner)
+
+        // A lane this peer does not control is never cut, and the caller gets no ticket it
+        // could present as a successor binding.
+        #expect(try await fixture.coordinator.cutInputLane(
+            peer: fixture.remote, attachmentID: UUID()) == nil)
+        // The controlled lane advances exactly one ticket per successful cut.
+        #expect(try await fixture.coordinator.cutInputLane(
+            peer: fixture.remote, attachmentID: attachment) == 1)
+        #expect(fixture.target.cutEpochs == [grant.epoch])
+
+        await #expect(throws: RemoteControlAccessError.stale) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: grant, sequence: 1,
+                event: .input(Data([65])), laneGeneration: 0)
+        }
+        #expect(fixture.target.inputs.isEmpty)
+        // A rejected ticket never consumed the monotone sequence.
+        #expect(try await fixture.coordinator.submit(
+            peer: fixture.remote, grant: grant, sequence: 1,
+            event: .input(Data([65])), laneGeneration: 1) == 1)
+        #expect(fixture.target.inputs == [[65]])
+        // The unfenced caller path is unchanged: no ticket, next monotone sequence.
+        #expect(try await fixture.coordinator.submit(
+            peer: fixture.remote, grant: grant, sequence: 2,
+            event: .input(Data([66]))) == 2)
+        #expect(fixture.target.inputs == [[65], [66]])
+    }
+
     @Test func pendingApprovalExpiresOnTheOwnerMonotonicClock() async throws {
         let clock = ControlClock()
         let fixture = try await ControlFixture.make(now: { clock.now })

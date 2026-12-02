@@ -223,6 +223,12 @@ actor HostAccessCoordinator {
         let terminalID: TerminalSessionID
         let target: (any RemoteControlTerminal)?
         var supersededGrants: [ControlGrant] = []
+        /// Attachment-local input-lane generation. It starts at zero and advances
+        /// synchronously when this Host observes a presentation-lifetime cut for this exact
+        /// attachment, before any successor snapshot can be produced. An input validated
+        /// against a predecessor lifetime carries the older value and fails closed instead of
+        /// being admitted after the cut.
+        var laneGeneration: UInt64 = 0
 
         mutating func rememberSuperseded(_ grant: ControlGrant) {
             // Bound release history to this attachment lifetime; evicted grants fail closed.
@@ -524,9 +530,20 @@ actor HostAccessCoordinator {
 
     /// One network input/focus/resize admission. Sequence advances before the
     /// PTY await, so a concurrent duplicate is refused rather than replayed.
+    ///
+    /// `laneGeneration` is the exact attachment-local input-lane ticket the caller captured
+    /// while validating the fence, before any actor hop. A cut advances the coordinator's
+    /// ticket synchronously, so an input from the predecessor lifetime that was captured
+    /// earlier fails closed here even if it arrives after the cut. Callers that have no
+    /// continuity fence pass `nil`; a fenced lane always passes its value.
     func submit(peer: HostPeer, grant: ControlGrant, sequence: UInt64,
-                event: RemoteInputEvent) async throws -> UInt64 {
+                event: RemoteInputEvent,
+                laneGeneration: UInt64? = nil) async throws -> UInt64 {
         let attachment = try validateGrant(peer: peer, grant: grant, sequence: sequence)
+        guard laneGeneration == nil
+                || laneGeneration == attachments[grant.attachmentID]?.laneGeneration else {
+            throw RemoteControlAccessError.stale
+        }
         let permission: RemoteControlPermissions
         switch event {
         case .input(let bytes):
@@ -570,7 +587,12 @@ actor HostAccessCoordinator {
     /// the predecessor lane but not yet handed to the kernel is discarded, so no queued effect
     /// can inherit the successor snapshot. A caller that is no longer controlling this exact
     /// attachment is a no-op, never consent to cut another lane.
-    func cutInputLane(peer: HostPeer, attachmentID: UUID) {
+    ///
+    /// The ticket advances here, synchronously, rather than when the terminal applies the cut.
+    /// Revocation still checks the terminal's own exact epoch/attachment, so a cut for a lane
+    /// another peer now controls never touches it. Callers never hold a lock across the cut.
+    @discardableResult
+    func cutInputLane(peer: HostPeer, attachmentID: UUID) -> UInt64? {
         guard !invalidated, peer.admitsWork,
               let attachment = attachments[attachmentID],
               attachment.peer.nonce == peer.nonce,
@@ -578,9 +600,12 @@ actor HostAccessCoordinator {
               let controller = controllers[attachment.terminalID],
               controller.attachment == attachmentID,
               controller.grant != nil,
-              let target = attachment.target else { return }
+              let target = attachment.target else { return nil }
+        let generation = (attachments[attachmentID]?.laneGeneration ?? 0) &+ 1
+        attachments[attachmentID]?.laneGeneration = generation
         target.cutControlInput(epoch: controller.epoch, attachment: attachmentID,
                                remoteAdmission: attachment.peer.remoteAdmission)
+        return generation
     }
 
     /// Local Unix RPC keeps completion-based input replies and no wire changes.
