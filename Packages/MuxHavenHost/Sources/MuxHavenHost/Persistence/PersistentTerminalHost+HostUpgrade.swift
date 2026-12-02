@@ -1436,6 +1436,9 @@ extension PersistentTerminalHost: HostLifecyclePeer {
         if let barrier = managedRetirementPostReceiptBarrier { try await barrier() }
         do { try await local.stopIfIdle() }
         catch { throw lifecycleFailure(.cleanupIncomplete) }
+        #if os(macOS)
+        await stopLANSharing()
+        #endif
         try await policy.finishRetirement(receipt)
         return receipt
     }

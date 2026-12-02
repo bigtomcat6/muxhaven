@@ -519,7 +519,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
     }
     public var isAccessDisabled: Bool {
         lock.lock(); defer { lock.unlock() }
-        return closed || recoveryRequired || admission.withLock { $0.disabled }
+        return closed || recoveryRequired || admission.withLock { $0.disabled || $0.closing }
     }
 
     /// Proves this enrollment's durable owner binding names the given stable Host identity,
@@ -531,6 +531,11 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
             guard let boundHostID else { throw RemoteAccessStoreError.hostUnbound }
             guard boundHostID == hostID else { throw RemoteAccessStoreError.hostChanged }
         }
+    }
+
+    /// Deny new inbound work on this handle without converting a dirty tenure to clean.
+    func closeInboundAdmission() {
+        lock.withLock { admission.withLock { $0.closing = true } }
     }
 
     /// Writes the one-use clean-shutdown checkpoint and permanently closes this handle.

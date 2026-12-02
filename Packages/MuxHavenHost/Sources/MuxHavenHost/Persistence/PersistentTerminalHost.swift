@@ -88,6 +88,24 @@ public actor PersistentTerminalHost: TerminalHost {
     /// off until the pinned managed owner explicitly enables it; a restarted or
     /// successor owner starts with no attachments, grants or pending requests.
     nonisolated let accessCoordinator: HostAccessCoordinator
+    #if os(macOS)
+    private var lanSharing: LANSharingService?
+    private var lanSharingClosed = false
+
+    /// Called only by the authenticated managed serve path after publication.
+    package func startLANSharing(ownership: HostServiceOwnership, directory: URL) async {
+        guard policy != nil, !stopped, !lanSharingClosed, lanSharing == nil else { return }
+        let service = LANSharingService(host: self, ownership: ownership, directory: directory)
+        lanSharing = service
+        await service.start()
+    }
+
+    package func stopLANSharing() async {
+        lanSharingClosed = true
+        await lanSharing?.stop()
+        lanSharing = nil
+    }
+    #endif
     /// Non-nil only for a managed runtime that enforces directory ownership.
     public nonisolated let policy: ManagedHostPolicy?
     public nonisolated var hostLifecycleRevision: Int? {
@@ -1696,6 +1714,9 @@ public actor PersistentTerminalHost: TerminalHost {
     }
 
     private func performShutdown() async {
+        #if os(macOS)
+        await stopLANSharing()
+        #endif
         // Join every owned create/recover/switch. A cancelled switch removes its
         // provisional lease and PTY before this actor stops the local owner.
         let pending = Array(operations.values) + createOperations.values.map(\.task) + conversationCreateOperations.values.map(\.task)

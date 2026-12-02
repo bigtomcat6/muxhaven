@@ -19,14 +19,23 @@ public struct LANListenerBinding: Sendable {
     fileprivate let scope: String?
 
     public init(address: String, port: UInt16?, interface: String) throws {
+        try self.init(selectedAddress: address, port: port, interface: interface)
+        try validateAddress()
+    }
+
+    /// Validates the durable selection without consulting the live network.
+    init(selectedAddress address: String, port: UInt16?, interface: String) throws {
         let endpoint: LANEndpoint
         do { endpoint = try LANEndpoint(address: address, port: port ?? 1, scope: nil) }
         catch RemoteContractError.localScopeRequired {
             endpoint = try LANEndpoint(address: address, port: port ?? 1, scope: interface)
         }
-        guard !interface.isEmpty, if_nametoindex(interface) != 0 else { throw LANTLSError.invalidBinding }
+        guard !interface.isEmpty, interface.utf8.count < Int(IFNAMSIZ),
+              interface.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
+                  || (97...122).contains($0) || [45, 46, 95].contains($0) }) else {
+            throw LANTLSError.invalidBinding
+        }
         self.address = address; self.port = port; self.interface = interface; self.scope = endpoint.scope
-        try validateAddress()
     }
 
     fileprivate var host: NWEndpoint.Host {

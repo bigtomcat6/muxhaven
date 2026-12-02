@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Darwin
+import Security
 import SwiftTerm
 import Synchronization
 import Testing
@@ -661,7 +662,8 @@ private struct GatewayFixture {
 
     static func make(disabled: Bool = false, terminal: HostedTerminal? = nil,
                      controlClock: GatewayTestClock? = nil, initialResetSequence: UInt64 = 1,
-                     continuity: LANHostContinuitySeam = .disabled) async throws -> GatewayFixture {
+                     continuity: LANHostContinuitySeam = .disabled,
+                     allowsControl: Bool = true) async throws -> GatewayFixture {
         let local = try GatewayLocalPeer()
         let clock = GatewayTestClock()
         let owner = HostReference(hostID: UUID(), generation: UUID())
@@ -677,7 +679,8 @@ private struct GatewayFixture {
         let coordinator = HostAccessCoordinator(owner: owner,
                                                 now: { (controlClock ?? clock).now() })
         let gateway = LANHostGateway(owner: owner, trust: trust, coordinator: coordinator,
-                                     source: source, clock: clock, continuity: continuity)
+                                     source: source, clock: clock, continuity: continuity,
+                                     allowsControl: allowsControl)
         return GatewayFixture(owner: owner, deviceID: deviceID, clock: clock, trust: trust,
                               source: source, coordinator: coordinator, gateway: gateway,
                               local: local, strict: strict, relaxed: relaxed, grid: grid)
@@ -2545,6 +2548,94 @@ struct LANHostGatewayTests {
         let gateway = try LANHostGateway(host: host, trust: matching)
         await gateway.stop()
         await host.shutdown()
+    }
+
+    /// The production service-facing initializer must not advertise or accept control.
+    /// Existing fixtures keep the explicit opt-in to exercise the coordinator path.
+    @Test func productionGatewayIsReadOnlyAtHelloAndDispatch() async throws {
+        let fixture = try await GatewayFixture.make(allowsControl: false)
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let channel = SyntheticGatewayChannel(deviceID: fixture.deviceID)
+        await fixture.gateway.accept(channel)
+        let client = GatewayTestClient(channel: channel)
+        try client.sendHello(hostID: fixture.owner.hostID)
+        let reply = try await channel.nextMessage()
+        guard case .hello(let hello) = reply.payload else {
+            Issue.record("expected hello")
+            return
+        }
+        #expect(hello.capabilities == [.view])
+        client.adopt(hello: reply)
+
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        try client.requestControl(session: session,
+                                  attachmentID: attached.attachment.attachmentID,
+                                  deviceID: fixture.deviceID)
+        let response = try await channel.nextMessage()
+        guard case .error(let failure) = response.payload else {
+            Issue.record("read-only request control must not be dispatched")
+            return
+        }
+        #expect(failure == .accessDenied)
+        let status = try await fixture.coordinator.status(owner: try fixture.local.peer.localOwner())
+        #expect(status.pendingControl.isEmpty)
+        #expect(await waitForClosed(channel))
+    }
+
+    @Test func serviceJoinsReadOnlyGatewayBeforeWritingCleanCheckpoint() async throws {
+        let key = try #require(SecKeyCreateRandomKey([
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecAttrIsPermanent as String: false,
+        ] as CFDictionary, nil))
+        let der = try DeviceCertificate.issue(privateKey: key, now: Date())
+        let cert = try #require(SecCertificateCreateWithData(nil, der as CFData))
+        let secIdentity = try #require(SecIdentityCreate(nil, cert, key))
+        let identity = try DeviceTLSIdentity(deviceID: DeviceCertificate.deviceID(certificateDER: der),
+                                             certificateDER: der, identity: secIdentity)
+        let device = try DeviceID(spkiSHA256: Data(repeating: 23, count: 32))
+        let enrolled = Mutex<RemoteAccessStore?>(nil)
+        let fixture = try LANSharingServiceTests.Fixture { _, trust in
+            try trust.commitPairing(attemptID: UUID(), peer: device, label: "Synthetic viewer")
+            enrolled.withLock { $0 = trust }
+            return identity
+        }
+        try await fixture.publish()
+        await fixture.service.start()
+        let gateway = try #require(await fixture.service.gateway)
+        let trust = try #require(enrolled.withLock { $0 })
+        let local = try GatewayLocalPeer()
+        defer { local.finish() }
+        let context = try local.peer.localOwner()
+        try await fixture.host.accessCoordinator.configureSharing(enabled: true, owner: context)
+        let channel = SyntheticGatewayChannel(deviceID: device)
+        await gateway.accept(channel)
+        let client = GatewayTestClient(channel: channel)
+        try client.sendHello(hostID: fixture.host.hostID)
+        let reply = try await channel.nextMessage()
+        guard case .hello(let hello) = reply.payload else { throw GatewayTestError.unexpectedMessage }
+        #expect(hello.capabilities == [.view])
+        #expect(reply.generation == fixture.host.generation)
+
+        channel.blockClose()
+        defer { channel.finishBlockedClose() }
+        let stop = Task { await fixture.service.stop() }
+        #expect(await waitForClosePending(channel))
+        #expect(try !trust.isTrustedInbound(device))
+        #expect(!trust.isShutDown)
+        channel.finishBlockedClose()
+        await stop.value
+        #expect(channel.isClosed)
+        #expect(trust.isShutDown)
+        #expect(!(await fixture.host.stopped))
+        let reopened = try RemoteAccessStore(directory: fixture.remote, expectedHostID: fixture.host.hostID)
+        #expect(try reopened.isTrustedInbound(device))
+        try reopened.cleanShutdown(hostID: fixture.host.hostID)
+        await fixture.finish()
     }
 
     private func waitForPending(_ fixture: GatewayFixture,

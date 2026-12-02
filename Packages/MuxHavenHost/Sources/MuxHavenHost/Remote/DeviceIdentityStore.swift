@@ -51,6 +51,19 @@ public final class DeviceIdentityStore {
         self.hasPairedRecords = hasPairedRecords
     }
 
+    /// Authenticate the running Host (and refuse Developer ID) before opening the
+    /// default Keychain. All reads and same-key renewal use that one explicit handle.
+    static func loadHostEnrollment(directory: URL, namespace: String,
+                                   hasPairedRecords: @escaping (String) throws -> Bool) throws -> DeviceTLSIdentity {
+        let verifier = SecurityDeviceIdentityCodeVerifier()
+        let running = try developmentCode(namespace: namespace, verifier: verifier)
+        var handle: SecKeychain?
+        let status = SecKeychainCopyDefault(&handle)
+        guard status == errSecSuccess, let handle else { throw DeviceIdentityError.security(status) }
+        let store = DeviceIdentityStore(directory: directory, keychain: handle, hasPairedRecords: hasPairedRecords)
+        return try store.load(namespace: namespace, now: Date(), access: .existing(principal(running)))
+    }
+
     init(directory: URL, keychain: any DeviceKeychain,
          verifier: any DeviceIdentityCodeVerifying,
          hasPairedRecords: @escaping (String) throws -> Bool) {
@@ -92,7 +105,12 @@ public final class DeviceIdentityStore {
     }
 
     private func developmentCode(namespace: String) throws -> HostPeerCodeIdentity {
-        guard let running = try? codeVerifier.runningCode() else {
+        try Self.developmentCode(namespace: namespace, verifier: codeVerifier)
+    }
+
+    private static func developmentCode(namespace: String,
+                                        verifier: any DeviceIdentityCodeVerifying) throws -> HostPeerCodeIdentity {
+        guard let running = try? verifier.runningCode() else {
             throw DeviceIdentityError.invalidEnrollmentEvidence
         }
         // Classify the authenticated process, never the requested namespace or

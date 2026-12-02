@@ -25,6 +25,8 @@ public struct HostServicePaths: Sendable {
     public let directory: URL
     public var socket: URL { directory.appendingPathComponent("c") }
 
+    let managedBuild: HostBuildKey?
+
     /// `confstr` names the per-user cache folder: it is not removed by the
     /// temporary-directory cleaner, only during safe boot. TMPDIR is unsuitable
     /// because dirhelper removes stale entries daily; `~/Library/Caches` and the
@@ -58,6 +60,7 @@ public struct HostServicePaths: Sendable {
     public init(namespace: String, base: URL? = nil) throws {
         try Self.validate(namespace: namespace)
         self.namespace = namespace
+        managedBuild = nil
         let base = try base ?? Self.runtimeBase()
         let requested = base.appendingPathComponent(Self.directoryName(namespace))
         // Validate the canonical final socket before creating anything, so an
@@ -67,9 +70,10 @@ public struct HostServicePaths: Sendable {
         try Self.validateSocketPath(socket)
     }
 
-    private init(namespace: String, preparedDirectory: URL) throws {
+    private init(namespace: String, preparedDirectory: URL, managedBuild: HostBuildKey? = nil) throws {
         self.namespace = namespace
         self.directory = preparedDirectory
+        self.managedBuild = managedBuild
         try Self.validateSocketPath(socket)
     }
 
@@ -82,7 +86,7 @@ public struct HostServicePaths: Sendable {
             directoryName(namespace + "/" + build.rawValue))
         try validateSocketPath(requested.appendingPathComponent("c"))
         let directory = try PrivateRuntimeDirectory.prepare(at: requested)
-        return try HostServicePaths(namespace: namespace, preparedDirectory: directory)
+        return try HostServicePaths(namespace: namespace, preparedDirectory: directory, managedBuild: build)
     }
 
     /// Resolve an endpoint left by a pre-upgrade Host in the old temporary
@@ -171,7 +175,7 @@ public struct HostServicePaths: Sendable {
         guard let directory = try existingDirectory(
             base.appendingPathComponent(
                 directoryName(namespace + "/" + build.rawValue))) else { return nil }
-        return try HostServicePaths(namespace: namespace, preparedDirectory: directory)
+        return try HostServicePaths(namespace: namespace, preparedDirectory: directory, managedBuild: build)
     }
 
     /// Existing managed endpoints in preference order, without creating either.
@@ -190,12 +194,12 @@ public struct HostServicePaths: Sendable {
                 directoryName(namespace + "/" + build.rawValue)))
         guard let existingPrimary = durable ?? temporary else { return nil }
         let primary = try HostServicePaths(
-            namespace: namespace, preparedDirectory: existingPrimary)
+            namespace: namespace, preparedDirectory: existingPrimary, managedBuild: build)
         // Only a second existing location is a companion; a pre-upgrade runtime
         // that never ran durably resolves as the primary so retirement can hold
         // its original lock without creating a durable one.
         let companions = try (durable != nil && temporary != nil ? temporary : nil).map {
-            [try HostServicePaths(namespace: namespace, preparedDirectory: $0)]
+            [try HostServicePaths(namespace: namespace, preparedDirectory: $0, managedBuild: build)]
         } ?? []
         return HostServiceEndpoints(primary: primary, companions: companions)
     }

@@ -345,6 +345,12 @@ public actor ManagedHostPolicy {
         }
     }
 
+    func verifyExecutingGeneration(namespace: String) async throws {
+        guard try await directory.matchesExecutingGeneration(reference, build: build, namespace: namespace) else {
+            throw HostLifecycleIssue.wrongOwner
+        }
+    }
+
     /// Forward the owner admission with this policy's exact Host reference. The
     /// directory remains the only authority that can return a new `.execute`.
     func admitMaintenance(

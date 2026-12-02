@@ -366,6 +366,10 @@ public actor LANHostGateway {
     private let source: any LANHostSessionSource
     private let clock: any LANGatewayClock
     private let continuity: LANHostContinuitySeam
+    /// Production reads only in this checkpoint. The public service-facing initializer
+    /// keeps remote control out of the advertised surface and rejects it at dispatch;
+    /// explicit unit fixtures may opt in to exercise the existing coordinator path.
+    private let allowsControl: Bool
     private var connections: [UUID: ConnectionState] = [:]
     private var stopped = false
     private var trustTask: Task<Void, Never>?
@@ -380,19 +384,21 @@ public actor LANHostGateway {
         try trust.verifyOwner(host.hostID)
         self.init(owner: HostReference(hostID: host.hostID, generation: host.generation),
                   trust: trust, coordinator: host.accessCoordinator, source: host,
-                  clock: SystemLANGatewayClock())
+                  clock: SystemLANGatewayClock(), allowsControl: false)
     }
 
     init(owner: HostReference, trust: any LANGatewayTrust,
          coordinator: HostAccessCoordinator, source: any LANHostSessionSource,
          clock: any LANGatewayClock = SystemLANGatewayClock(),
-         continuity: LANHostContinuitySeam = .disabled) {
+         continuity: LANHostContinuitySeam = .disabled,
+         allowsControl: Bool = true) {
         self.owner = owner
         self.trust = trust
         self.coordinator = coordinator
         self.source = source
         self.clock = clock
         self.continuity = continuity
+        self.allowsControl = allowsControl
     }
 
     /// Accepts one already-verified transport. A peer rejected by trust, capacity or
@@ -568,7 +574,7 @@ public actor LANHostGateway {
             payload: .hello(RemoteHello(minimumVersion: RemoteProtocolLimits.version,
                                         maximumVersion: RemoteProtocolLimits.version,
                                         hostID: owner.hostID, build: .current,
-                                        capabilities: [.view, .requestControl])))
+                                        capabilities: allowsControl ? [.view, .requestControl] : [.view])))
         try await send(state, reply)
         guard state.peer.admitsWork else { close(state); throw LANGatewayError.closed }
         startHeartbeat(state)
@@ -711,6 +717,17 @@ public actor LANHostGateway {
     }
 
     private func dispatch(_ state: ConnectionState, message: RemoteMessage) async throws {
+        // The production gateway reads only. Reject control-bearing operations before
+        // continuity validation, coordinator asks or any captured input, so a viewer
+        // cannot turn a UI/feature claim into Host authority.
+        if !allowsControl {
+            switch message.payload {
+            case .requestControl, .release, .input:
+                throw LANGatewayError.invalidMessage
+            default:
+                break
+            }
+        }
         // Snapshot continuity is dormant: this gateway never advertises or negotiates
         // `snapshotContinuity`, so an applied-snapshot binding on request-control or input
         // names a scope this connection never established. Reject it at the gateway before

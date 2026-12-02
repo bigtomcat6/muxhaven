@@ -78,6 +78,14 @@ extension HostDirectoryStore {
         try readTransaction { try readExecutingGeneration(key: build) }
     }
 
+    func matchesExecutingGeneration(_ host: HostReference, build: HostBuildKey, namespace: String) throws -> Bool {
+        try readTransaction {
+            guard let runtime = try readRuntime(key: build), runtime.namespace == namespace,
+                  runtime.phase != .retired else { return false }
+            return try readExecutingGeneration(key: build) == host
+        }
+    }
+
     func readExecutingGeneration(key: HostBuildKey) throws -> HostReference? {
         let fetched = try row(
             "SELECT host_id, executing_generation FROM runtimes WHERE key = ?",
