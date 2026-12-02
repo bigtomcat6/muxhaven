@@ -440,7 +440,7 @@ private final class AgentNowSignal: @unchecked Sendable {
     }
 
     func signal() {
-        let continuation = lock.withLock { armed ? continuation : nil }
+        let continuation = lock.withLock { armed ? self.continuation : nil }
         continuation?.yield()
     }
 
