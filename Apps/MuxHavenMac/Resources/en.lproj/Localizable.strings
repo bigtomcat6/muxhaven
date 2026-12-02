@@ -727,6 +727,8 @@
 "The running Host does not support device access. Use the explicit Background Host update when ready." = "The running Host does not support device access. Use the explicit Background Host update when ready.";
 "Select a remote session" = "Select a remote session";
 "Remote workspace" = "Remote workspace";
+"Remote device access is unavailable until the authenticated Host composition and saved-device trust are installed in this build." = "Remote device access is unavailable until the authenticated Host composition and saved-device trust are installed in this build.";
+"Devices" = "Devices";
 "Request control" = "Request control";
 "Release control" = "Release control";
 "Waiting for approval" = "Waiting for approval";

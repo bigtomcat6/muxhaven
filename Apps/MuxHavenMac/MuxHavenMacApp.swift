@@ -1,5 +1,6 @@
 #if os(macOS)
 import SwiftUI
+import MuxHavenCore
 
 @main
 struct MuxHavenMacApp: App {
@@ -10,6 +11,15 @@ struct MuxHavenMacApp: App {
         Window("MuxHaven", id: "main") {
             ContentView(model: appDelegate.model)
                 .frame(minWidth: 820, minHeight: 520)
+                .onAppear {
+                    // The only link from a saved-device entry to its value-keyed
+                    // window. No command installs this today: the production
+                    // composition cannot yet resolve saved devices, so no enabled
+                    // control opens a remote window.
+                    appDelegate.remoteWindows.showWindow = { [openWindow] deviceID in
+                        openWindow(id: "remote-workspace", value: deviceID)
+                    }
+                }
         }
         .defaultSize(width: 1100, height: 720)
         .commands {
@@ -48,6 +58,13 @@ struct MuxHavenMacApp: App {
                 Button(Strings.openAutomations) { openWindow(id: "automations") }
                     .keyboardShortcut("a", modifiers: [.command, .option])
             }
+            CommandMenu(Strings.devicesMenu) {
+                // Present but disabled: the authenticated saved-device resource and
+                // LAN identity are a later slice. No action can fabricate a device.
+                Button(Strings.remoteWorkspace) {}
+                    .disabled(true)
+                    .help(Strings.remoteWindowCompositionUnavailable)
+            }
         }
         WindowGroup(Strings.observationTitle, id: "ssh-observation") {
             SSHObservationView()
@@ -59,6 +76,29 @@ struct MuxHavenMacApp: App {
         }
         .defaultSize(width: 1_020, height: 680)
         .defaultLaunchBehavior(.suppressed)
+        // Device-keyed remote workspace windows. Production entry remains disabled
+        // until the authenticated composition and LAN listener land; opening a
+        // window today surfaces truthful unavailable state through the factory.
+        // The scene deliberately has no owner/session commands: a remote window
+        // can only present the narrow remote workspace and its client lifecycle.
+        WindowGroup(Strings.remoteWorkspace, id: "remote-workspace", for: DeviceID.self) { $deviceID in
+            if let deviceID, let model = appDelegate.remoteWindows.models[deviceID] {
+                RemoteWorkspaceView(model: model,
+                                    profile: appDelegate.model.terminalProfile,
+                                    onClose: { Task { await appDelegate.remoteWindows.close(deviceID) } })
+            } else {
+                ContentUnavailableView(
+                    Strings.remoteWorkspace,
+                    systemImage: "network.slash",
+                    description: Text(deviceID.map(appDelegate.remoteWindows.displayReason(for:))
+                        ?? appDelegate.remoteWindows.displayReason))
+            }
+        }
+        .defaultSize(width: 1_000, height: 680)
+        .defaultLaunchBehavior(.suppressed)
+        // Never restore a device window from a previous launch: reconnecting is
+        // an explicit act and always starts a fresh read-only connection.
+        .restorationBehavior(.disabled)
     }
 }
 #else

@@ -11,6 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// One window model for the app lifetime. Closing the window stops its polling, but an
     /// already-submitted mutation still owns and reports its outcome.
     lazy var automations = AutomationsModel(provider: HostAutomationsProvider(appModel: model))
+    /// Device-keyed remote workspaces. The default factory is intentionally unavailable:
+    /// pairing, Keychain identity and the owning Host's LAN listener are not part of this
+    /// checkpoint, so the window entry stays disabled and truthful instead of fabricating
+    /// a device or falling back to a local transport.
+    let remoteWindows = RemoteDeviceWindowModel()
 
     override init() {
         let demo = Self.isDemo
@@ -94,8 +99,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let live = model.sessions.filter { $0.process.isLive }.map(\.id)
         if live.isEmpty {
             Task {
-                do { try await model.prepareToQuit(ending: nil); NSApp.reply(toApplicationShouldTerminate: true) }
-                catch { model.launchError = Strings.quitFailed; NSApp.reply(toApplicationShouldTerminate: false) }
+                do {
+                    try await model.prepareToQuit(ending: nil)
+                    // Remote clients own no local PTY. Release their attachments and grants
+                    // before exiting; the local Host lifecycle remains authoritative for its
+                    // own terminals.
+                    await remoteWindows.closeAll()
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                } catch {
+                    model.launchError = Strings.quitFailed
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                }
             }
             return .terminateLater
         }
@@ -111,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             do {
                 try await model.prepareToQuit(ending: end ? live : nil)
+                await remoteWindows.closeAll()
                 NSApp.reply(toApplicationShouldTerminate: true)
             } catch {
                 model.launchError = Strings.quitFailed
