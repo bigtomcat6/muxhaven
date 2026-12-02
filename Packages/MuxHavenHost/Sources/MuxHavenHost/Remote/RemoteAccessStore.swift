@@ -533,9 +533,16 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
         }
     }
 
-    /// Deny new inbound work on this handle without converting a dirty tenure to clean.
-    func closeInboundAdmission() {
-        lock.withLock { admission.withLock { $0.closing = true } }
+    /// Serialize stop with durable trust mutations and inbound effects without
+    /// converting a dirty tenure to clean. The commit must not reenter the store.
+    func closeInboundAdmission(when committed: () -> Bool) -> Bool {
+        lock.withLock {
+            admission.withLock { state in
+                guard committed() else { return false }
+                state.closing = true
+                return true
+            }
+        }
     }
 
     /// Writes the one-use clean-shutdown checkpoint and permanently closes this handle.

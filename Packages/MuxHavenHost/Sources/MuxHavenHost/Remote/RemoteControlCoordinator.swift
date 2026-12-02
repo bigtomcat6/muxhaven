@@ -247,8 +247,8 @@ actor HostAccessCoordinator {
     private var pending: [UUID: Pending] = [:]
     private var peers: [UUID: HostPeer] = [:]
     private var invalidated = false
-    private let remoteViewEnabled = Mutex(false)
-    private var sharing: Bool { remoteViewEnabled.withLock { $0 } }
+    private let remoteView = Mutex((enabled: false, stopped: false))
+    private var sharing: Bool { remoteView.withLock { $0.enabled } }
     private var ownerSubscribers: [UUID: OwnerSubscriber] = [:]
     private var expiryTask: Task<Void, Never>?
     private var listeners: [UUID: AsyncStream<ControlChange>.Continuation] = [:]
@@ -279,8 +279,12 @@ actor HostAccessCoordinator {
     /// so one flip refuses new work and new bytes for every peer without an
     /// actor hop. Peer disconnection and pending-request cleanup still belong to
     /// `disableRemoteSharing()`, which the caller awaits afterwards.
-    nonisolated func fenceRemoteAdmission() {
-        remoteViewEnabled.withLock { $0 = false }
+    nonisolated func fenceRemoteAdmission(when committed: () -> Bool) -> Bool {
+        remoteView.withLock { state in
+            guard committed() else { return false }
+            state = (enabled: false, stopped: true)
+            return true
+        }
     }
 
     func status(owner: LocalOwnerContext) throws -> RemoteControlStatus {
@@ -685,7 +689,7 @@ actor HostAccessCoordinator {
     }
 
     func invalidateGeneration() {
-        remoteViewEnabled.withLock { $0 = false }
+        remoteView.withLock { $0.enabled = false }
         invalidated = true
         for peer in Array(peers.values) { disconnect(peer: peer) }
         for id in Array(attachments.keys) { removeAttachment(id) }
@@ -708,8 +712,8 @@ actor HostAccessCoordinator {
 
     /// A retired peer's admission is closed before removal, so re-enable cannot revive it.
     fileprivate nonisolated func withRemoteSharingAdmission(_ effect: () throws -> Void) throws {
-        try remoteViewEnabled.withLock { enabled in
-            guard enabled else { throw RemoteControlAccessError.denied }
+        try remoteView.withLock { state in
+            guard state.enabled else { throw RemoteControlAccessError.denied }
             try effect()
         }
     }
@@ -950,7 +954,7 @@ actor HostAccessCoordinator {
     }
 
     private func applySharing(_ enabled: Bool) {
-        remoteViewEnabled.withLock { $0 = enabled }
+        remoteView.withLock { $0.enabled = enabled && !$0.stopped }
         if !enabled {
             for peer in Array(peers.values) where peer.deviceID != nil {
                 disconnect(peer: peer)

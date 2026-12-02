@@ -89,27 +89,27 @@ public actor PersistentTerminalHost: TerminalHost {
     /// successor owner starts with no attachments, grants or pending requests.
     nonisolated let accessCoordinator: HostAccessCoordinator
     #if os(macOS)
+    nonisolated let lanStopGate: LANSharingStopGate
     private var lanSharing: LANSharingService?
-    private var lanSharingClosed = false
 
     /// Called only by the authenticated managed serve path after publication.
     /// Refuses once a stop has committed its fence, so idle stop and retirement
     /// cannot race a new LAN start.
     package func startLANSharing(ownership: HostServiceOwnership, directory: URL) async {
-        guard policy != nil, !stopped, !lanSharingClosed, lanSharing == nil else { return }
+        guard policy != nil, !stopped, !lanStopGate.isClosed, lanSharing == nil else { return }
         let service = LANSharingService(host: self, ownership: ownership, directory: directory)
         lanSharing = service
         await service.start()
         // A stop that committed its fence while start was suspended wins: tear down
         // whatever this start opened instead of leaving authority behind it.
-        if stopped || lanSharingClosed {
+        if stopped || lanStopGate.isClosed {
             await service.stop()
             if lanSharing === service { lanSharing = nil }
         }
     }
 
     package func stopLANSharing() async {
-        lanSharingClosed = true
+        fenceLANAuthority()
         await lanSharing?.stop()
         lanSharing = nil
     }
@@ -118,10 +118,8 @@ public actor PersistentTerminalHost: TerminalHost {
     /// calls this before its first awaited teardown: startup is closed, the
     /// coordinator's remote-view gate is flipped, and the opened store's inbound
     /// admission is closed, all without suspending.
-    func fenceLANAuthority() {
-        lanSharingClosed = true
-        accessCoordinator.fenceRemoteAdmission()
-        lanSharing?.fenceInboundAdmission()
+    nonisolated func fenceLANAuthority() {
+        lanStopGate.closeWhen { true }
     }
 
     /// Test-only attach with an explicit owner authorization so the lifecycle fence can
@@ -129,13 +127,13 @@ public actor PersistentTerminalHost: TerminalHost {
     func startLANSharingForTesting(ownership: HostServiceOwnership, directory: URL,
                                    authorization: LANSharingAuthorization,
                                    identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity) async {
-        guard policy != nil, !stopped, !lanSharingClosed, lanSharing == nil else { return }
+        guard policy != nil, !stopped, !lanStopGate.isClosed, lanSharing == nil else { return }
         let service = LANSharingService(host: self, ownership: ownership, directory: directory,
                                         authorization: authorization,
                                         identityProvider: identityProvider)
         lanSharing = service
         await service.start()
-        if stopped || lanSharingClosed {
+        if stopped || lanStopGate.isClosed {
             await service.stop()
             if lanSharing === service { lanSharing = nil }
         }
@@ -143,7 +141,7 @@ public actor PersistentTerminalHost: TerminalHost {
 
     /// Test observation of the committed LAN startup fence. It is set synchronously
     /// before the awaited teardown and never cleared for this Host lifetime.
-    var lanSharingClosedForTesting: Bool { lanSharingClosed }
+    var lanSharingClosedForTesting: Bool { lanStopGate.isClosed }
     /// Test observation of the attached service so a lifecycle test can inspect the
     /// exact tenure the Host owns. Production code never reads it.
     var lanSharingForTesting: LANSharingService? { lanSharing }
@@ -330,6 +328,9 @@ public actor PersistentTerminalHost: TerminalHost {
         self.allowsUnmanagedSurfaces = allowsUnmanagedSurfaces
         accessCoordinator = HostAccessCoordinator(
             owner: HostReference(hostID: store.hostID, generation: generation))
+        #if os(macOS)
+        lanStopGate = LANSharingStopGate(access: accessCoordinator)
+        #endif
         try store.reconcile(generation: generation)
         lastCatalogue = try store.page().map(\.terminal)
     }
@@ -1754,13 +1755,9 @@ public actor PersistentTerminalHost: TerminalHost {
         guard sourceEndFence == nil else { throw TerminalHostError.stillRunning }
         guard recovering.isEmpty else { throw TerminalHostError.stillRunning }
         #if os(macOS)
-        // Local admission is reversible until it returns; a refusal there must leave
-        // the live LAN authority untouched. Once it succeeds, flip the coordinator's
-        // remote-view gate synchronously (no await) so no peer can start a read or
-        // write between the commit and the awaited teardown, then close the store's
-        // inbound admission and finish the local stop.
-        try await local.admitIdleStop()
-        fenceLANAuthority()
+        // Refused idle stops leave LAN alone. Commit its fence on the local
+        // owner before returning across the actor boundary.
+        try await local.admitIdleStop { [lanStopGate] in lanStopGate.closeWhen { true } }
         if let barrier = lanFenceBarrierForTesting { await barrier() }
         await local.stopAfterIdleAdmission()
         #else
@@ -1770,6 +1767,9 @@ public actor PersistentTerminalHost: TerminalHost {
     }
     public func shutdown() async {
         if let shutdownTask { await shutdownTask.value; return }
+        #if os(macOS)
+        fenceLANAuthority()
+        #endif
         stopped = true
         let task = Task { await self.performShutdown() }
         shutdownTask = task

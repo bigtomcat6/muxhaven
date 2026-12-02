@@ -3025,7 +3025,7 @@ public actor LocalTerminalHost: TerminalHost {
     /// this returns, and that return is the commit point: nothing destructive has
     /// happened yet, so a throw leaves the live local owner and every LAN-held view
     /// untouched. Callers must complete with `stopAfterIdleAdmission()`.
-    func admitIdleStop() async throws {
+    func admitIdleStop(onCommit: @Sendable () -> Void = {}) async throws {
         guard !stoppingIfIdle, pendingLaunches == 0,
               conversations.isEmpty,
               records.values.allSatisfy({ !$0.process.isLive }),
@@ -3037,6 +3037,7 @@ public actor LocalTerminalHost: TerminalHost {
         do { try await repositoryService.prepareForIdleStop() }
         catch RepositoryProblem.busy { stoppingIfIdle = false; throw TerminalHostError.stillRunning }
         catch { stoppingIfIdle = false; throw error }
+        onCommit()
     }
 
     /// Completes a committed idle stop. Only call after `admitIdleStop()` returned.

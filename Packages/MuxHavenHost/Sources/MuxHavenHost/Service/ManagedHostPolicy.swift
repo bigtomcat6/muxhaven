@@ -472,13 +472,20 @@ public actor ManagedHostPolicy {
         catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 
-    func recordRetirementReceipt(_ receipt: HostRetirementReceipt) async throws {
-        do { try await directory.recordRetirementReceipt(receipt) }
+    func recordRetirementReceipt(_ receipt: HostRetirementReceipt,
+                                 closingLANWhen: (@Sendable (() -> Bool) -> Void)? = nil) async throws {
+        do {
+            guard receipt.host == reference else { throw HostLifecycleIssue.wrongOwner }
+            try await directory.recordRetirementReceipt(receipt, closingLANWhen: closingLANWhen)
+        }
         catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 
-    func retirement(_ host: HostReference) async throws -> HostRetirementReceipt? {
-        do { return try await directory.retirement(host) }
+    func retirement(_ host: HostReference, onReceipt: (@Sendable () -> Void)? = nil) async throws -> HostRetirementReceipt? {
+        do {
+            guard host == reference else { throw HostLifecycleIssue.wrongOwner }
+            return try await directory.retirement(host, onReceipt: onReceipt)
+        }
         catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 

@@ -1373,7 +1373,12 @@ extension PersistentTerminalHost: HostLifecyclePeer {
         defer { retirementInProgress = false }
         guard sourceEndFence == nil else { throw lifecycleFailure(.cleanupIncomplete) }
 
-        if let receipt = try await policy.retirement(expected) {
+        #if os(macOS)
+        let saved = try await policy.retirement(expected) { [lanStopGate] in lanStopGate.closeWhen { true } }
+        #else
+        let saved = try await policy.retirement(expected)
+        #endif
+        if let receipt = saved {
             let snapshot = try await policy.snapshot()
             guard let runtime = snapshot.runtimes.first(where: { $0.key == policy.build }),
                   runtime.hostID == expected.hostID else {
@@ -1414,11 +1419,21 @@ extension PersistentTerminalHost: HostLifecyclePeer {
                 throw lifecycleFailure(.cleanupIncomplete)
             }
             if let barrier = managedRetirementReceiptBarrier { await barrier() }
+            #if os(macOS)
+            try await policy.recordRetirementReceipt(receipt) { [lanStopGate] commit in
+                lanStopGate.closeWhen(commit)
+            }
+            #else
             try await policy.recordRetirementReceipt(receipt)
+            #endif
         } catch {
-            // Every pre-receipt exit releases a gate this attempt owns. A durable
-            // receipt is the authorization that keeps it closed through teardown.
+            // If commit outcome could not be proved, retain both gates. A
+            // later retry resolves the durable outcome; it cannot reopen LAN.
+            #if os(macOS)
+            if !lanStopGate.isClosed { await local.releaseRetirementAdmission(ifOwned: ownsGate) }
+            #else
             await local.releaseRetirementAdmission(ifOwned: ownsGate)
+            #endif
             throw error
         }
         return try await completeRetirement(receipt, policy: policy)
@@ -1435,14 +1450,10 @@ extension PersistentTerminalHost: HostLifecyclePeer {
         if try retirementHostObstruction() { throw lifecycleFailure(.cleanupIncomplete) }
         if let barrier = managedRetirementPostReceiptBarrier { try await barrier() }
         #if os(macOS)
-        // The receipt is durable, so retirement is committed; the local stop can
-        // still refuse, and that refusal must leave LAN untouched. Only after local
-        // admission commits do we fence: flip the remote-view gate synchronously,
-        // before the awaited local teardown, so no peer can read, stop, end or
-        // recreate a terminal that this generation is retiring.
+        // The durable receipt has already fenced LAN, even if local teardown
+        // now refuses and must be retried.
         do { try await local.admitIdleStop() }
         catch { throw lifecycleFailure(.cleanupIncomplete) }
-        fenceLANAuthority()
         if let barrier = lanFenceBarrierForTesting { await barrier() }
         await local.stopAfterIdleAdmission()
         #else

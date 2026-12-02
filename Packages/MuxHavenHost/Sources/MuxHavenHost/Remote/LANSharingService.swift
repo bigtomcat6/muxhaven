@@ -13,17 +13,54 @@ struct LANSharingAuthorization: Sendable, Equatable {
     let build: HostBuildKey
 }
 
+/// Host-lifetime gate, including when no service or store has been opened yet.
+/// The real store activation and the synchronous stop commit use the same lock.
+final class LANSharingStopGate: Sendable {
+    private struct State {
+        var closed = false
+        var store: RemoteAccessStore?
+    }
+
+    private let state = Mutex(State())
+    private let access: HostAccessCoordinator
+
+    init(access: HostAccessCoordinator) { self.access = access }
+
+    var isClosed: Bool { state.withLock { $0.closed } }
+
+    func openStore(_ open: () throws -> RemoteAccessStore) rethrows -> RemoteAccessStore? {
+        try state.withLock { state in
+            guard !state.closed, state.store == nil else { return nil }
+            let store = try open()
+            state.store = store
+            return store
+        }
+    }
+
+    /// Hold the existing peer-effect locks through the commit, in the same
+    /// order as frame and input admission (store, then coordinator). Refusal
+    /// leaves both gates unchanged; successful closure cannot be reversed.
+    func closeWhen(_ committed: () -> Bool) {
+        state.withLock { state in
+            let closed: Bool
+            if let store = state.store {
+                closed = store.closeInboundAdmission { access.fenceRemoteAdmission(when: committed) }
+            } else {
+                closed = access.fenceRemoteAdmission(when: committed)
+            }
+            if closed {
+                state.closed = true
+                state.store = nil
+            }
+        }
+    }
+}
+
 /// One managed generation's inbound resources. No listener, pairing invitation
 /// or namespace inbound store is opened until a separate, authenticated owner
 /// opt-in supplies `LANSharingAuthorization` for this exact Host generation.
 actor LANSharingService {
-    /// The opened store, published out of actor state so a committed Host stop can
-    /// close LAN inbound admission synchronously, before any awaited teardown.
-    /// Invariant: this mirror holds the store exactly while `trust` is opened and
-    /// not yet shut down, and both are written together on the actor. It grants no
-    /// authority by itself; a nil or closed store makes the fence a no-op.
-    private nonisolated let admission = Mutex<RemoteAccessStore?>(nil)
-
+    private nonisolated let stopGate: LANSharingStopGate
     private weak var host: PersistentTerminalHost?
     private let policyOwner: ManagedHostPolicy?
     private let owner: HostReference
@@ -65,6 +102,7 @@ actor LANSharingService {
         self.policyOwner = host.policy
         self.owner = HostReference(hostID: host.hostID, generation: host.generation)
         self.access = host.accessCoordinator
+        self.stopGate = host.lanStopGate
         self.ownership = ownership
         self.directory = directory
         self.authorization = authorization
@@ -73,14 +111,14 @@ actor LANSharingService {
     }
 
     func start() async {
-        guard !started, stopTask == nil else { return }
+        guard !started, !stopGate.isClosed else { return }
         started = true
         do {
             // Eligibility is read-only: owner generation, original instance lock
             // and any existing policy file. A Host that is not explicitly opted in
             // must not create the namespace directory, inbound store or tenure.
             try await verifyExecutingOwner()
-            guard stopTask == nil, let host else { return }
+            guard !stopGate.isClosed, let host else { return }
             try ownership.validateOriginalIdentity()
             policy = try LANSharingPolicyStore.readExisting(directory: directory,
                                                             namespace: policy.namespace)
@@ -96,11 +134,14 @@ actor LANSharingService {
             // Refuse Developer ID / unavailable enrollment before opening the
             // inbound store, so a refused identity leaves no dirty tenure behind.
             let reopened = try identityProvider(policy.namespace)
-            let bound = try RemoteAccessStore(directory: directory, expectedHostID: owner.hostID)
-            guard !bound.requiresRecovery else { throw RemoteAccessStoreError.recoveryRequired }
-            try bound.verifyOwner(owner.hostID)
+            guard let bound = try stopGate.openStore({
+                try ownership.validateOriginalIdentity()
+                let store = try RemoteAccessStore(directory: directory, expectedHostID: owner.hostID)
+                guard !store.requiresRecovery else { throw RemoteAccessStoreError.recoveryRequired }
+                try store.verifyOwner(owner.hostID)
+                return store
+            }) else { return }
             trust = bound
-            admission.withLock { $0 = bound }
             identity = reopened
             gateway = try LANHostGateway(host: host, trust: bound)
             pairing = PairingCoordinator(identity: reopened, hostID: owner.hostID,
@@ -110,26 +151,16 @@ actor LANSharingService {
         }
     }
 
-    /// Synchronous stop fence for a committed Host stop. Closes the coordinator's
-    /// remote-view gate and the opened store's inbound admission without an await,
-    /// so no peer can start a read, capture a screen or write a frame after the stop
-    /// has committed. Safe to call more than once.
     nonisolated func fenceInboundAdmission() {
-        admission.withLock { $0?.closeInboundAdmission() }
+        stopGate.closeWhen { true }
     }
 
     func stop() async {
         if let stopTask { await stopTask.value; return }
-        await fenceAdmission()
+        fenceInboundAdmission()
         let task = Task { await self.finishStop() }
         stopTask = task
         await task.value
-    }
-
-    /// Actor-side fence: the synchronous store barrier plus the coordinator gate.
-    private func fenceAdmission() async {
-        fenceInboundAdmission()
-        access.fenceRemoteAdmission()
     }
 
     private func finishStop() async {
@@ -139,27 +170,10 @@ actor LANSharingService {
         gateway = nil
         pairing = nil
         identity = nil
-        defer {
-            trust = nil
-            admission.withLock { $0 = nil }
-        }
-        do {
-            if let trust, !trust.isShutDown, !trust.requiresRecovery {
-                // Sample the published generation first. The clean write then
-                // revalidates the exact original instance lock while the store
-                // lock is held: every managed owner must hold that same lock
-                // before publishing a new executing generation, so no successor
-                // can publish between this sample and the checkpoint commit. A
-                // replaced or released lock fails the write and leaves tenure
-                // dirty instead of claiming a clean shutdown.
-                try await verifyExecutingOwner()
-                try trust.cleanShutdown(hostID: owner.hostID) {
-                    try ownership.validateOriginalIdentity()
-                }
-            }
-        } catch {
-            problem = String(describing: error)
-        }
+        // The runtime lock doesn't exclude directory publication through a
+        // clean checkpoint. Drop this fenced handle without certifying a clean
+        // handoff; a later owner would need explicit local recovery.
+        trust = nil
     }
 
     func status() -> LANSharingStatus {

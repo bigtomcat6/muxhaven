@@ -8,7 +8,7 @@ import MuxHavenCore
 @testable import MuxHavenHost
 
 /// Focused lifecycle checkpoint: policy, exact owner binding, disabled-by-default status and
-/// the clean-shutdown fence. No listener, Keychain item, network or PTY is created here.
+/// the shutdown fence. No listener, Keychain item or network connection is created here.
 @Suite(.serialized)
 struct LANSharingServiceTests {
     /// A synthetic in-memory TLS identity. `kSecAttrIsPermanent: false` keeps the key out
@@ -201,7 +201,7 @@ struct LANSharingServiceTests {
         await f.finish()
     }
 
-    @Test func cleanShutdownFencesTheNextTenure() async throws {
+    @Test func managedStopLeavesTenureDirtyWithoutPublicationProof() async throws {
         let identity = try Self.syntheticIdentity()
         let f = try Fixture(authorize: true, identityProvider: { _ in identity })
         try await f.publish()
@@ -215,10 +215,13 @@ struct LANSharingServiceTests {
                                                 expectedHostID: f.host.hostID)
         #expect(concurrent?.requiresRecovery == true)
 
-        // Stopping the only owner writes the one-use clean checkpoint.
+        // A matching directory sample and the original lock still don't prove
+        // exclusion of publication through the checkpoint commit.
         await f.service.stop()
-        #expect(trust.isShutDown)
+        #expect(trust.isAccessDisabled)
         let reopened = try RemoteAccessStore(directory: f.remote, expectedHostID: f.host.hostID)
+        #expect(reopened.requiresRecovery)
+        try reopened.recoverAfterUncleanShutdown(hostID: f.host.hostID)
         #expect(!reopened.requiresRecovery)
         try reopened.cleanShutdown(hostID: f.host.hostID)
         await f.host.shutdown()
@@ -261,8 +264,10 @@ struct LANSharingServiceTests {
         try await f.publish()
         try f.enablePolicy()
         await f.service.start()
-        try await f.directory.publishExecutingGeneration(
+        let publisher = try HostDirectoryStore(directory: f.root.appendingPathComponent("directory"))
+        try await publisher.publishExecutingGeneration(
             HostReference(hostID: f.host.hostID, generation: UUID()), build: f.build)
+        try f.ownership.validateOriginalIdentity()
         await f.service.stop()
         let reopened = try RemoteAccessStore(directory: f.remote, expectedHostID: f.host.hostID)
         #expect(reopened.requiresRecovery)
@@ -286,9 +291,9 @@ struct LANSharingServiceTests {
         await f.finish()
     }
 
-    /// The fence must refuse LAN work synchronously, before the awaited clean checkpoint.
+    /// The fence must refuse LAN work synchronously, before awaited teardown.
     /// Admission is already closed when the fence returns; only the teardown suspends.
-    @Test func fenceClosesInboundAdmissionBeforeCleanCheckpoint() async throws {
+    @Test func fenceClosesInboundAdmissionBeforeTeardown() async throws {
         let identity = try Self.syntheticIdentity()
         let f = try Fixture(authorize: true, identityProvider: { _ in identity })
         try await f.publish()
@@ -307,7 +312,7 @@ struct LANSharingServiceTests {
         #expect(!trust.isShutDown)
 
         await f.service.stop()
-        #expect(trust.isShutDown)
+        #expect(trust.isAccessDisabled)
         await f.finish()
     }
 
@@ -380,10 +385,13 @@ struct LANSharingServiceTests {
         try trust.commitPairing(attemptID: UUID(), peer: device, label: "Synthetic viewer")
 
         let fenced = Mutex<(closed: Bool, admissionClosed: Bool)>((false, false))
-        let trustRef = trust
-        await f.host.setLANFenceBarrierForTesting {
+        let expected = f.authorization.owner
+        let directory = f.directory
+        await f.host.setManagedRetirementPostReceiptBarrierForTesting { () async throws in
+            #expect(try await directory.retirement(expected) != nil)
             let closed = await f.host.lanSharingClosedForTesting
-            let admissionClosed = trustRef.isAccessDisabled
+            let admissionClosed = trust.isAccessDisabled
+            #expect(try !trust.isTrustedInbound(device))
             fenced.withLock { $0 = (closed, admissionClosed) }
         }
         let receipt = try await f.host.prepareRetirement(
@@ -391,7 +399,84 @@ struct LANSharingServiceTests {
         #expect(receipt.host.hostID == f.host.hostID)
         #expect(fenced.withLock { $0.closed })
         #expect(fenced.withLock { $0.admissionClosed })
-        #expect(trust.isShutDown)
+        #expect(trust.isAccessDisabled)
+        await f.finish()
+    }
+
+    @Test func retirementWhileAuthorizedStartIsReopeningIdentityNeverClaimsTenure() async throws {
+        let identity = try Self.syntheticIdentity()
+        let f = try Fixture()
+        try await f.publish()
+        try f.enablePolicy()
+        let (identityEntered, identityReached) = AsyncStream<Void>.makeStream()
+        let releaseIdentity = DispatchSemaphore(value: 0)
+        let (receiptEntered, receiptReached) = AsyncStream<Void>.makeStream()
+        let (releaseReceipt, finishRetirement) = AsyncStream<Void>.makeStream()
+        await f.host.setManagedRetirementPostReceiptBarrierForTesting {
+            receiptReached.yield(())
+            var finish = releaseReceipt.makeAsyncIterator()
+            _ = await finish.next()
+        }
+
+        let startup = Task {
+            await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                                   authorization: f.authorization) { _ in
+                identityReached.yield(())
+                guard releaseIdentity.wait(timeout: .now() + .seconds(10)) == .success else {
+                    Issue.record("Timed out waiting for the retirement receipt")
+                    throw DeviceIdentityError.invalidEnrollmentEvidence
+                }
+                return identity
+            }
+        }
+        var identityArrival = identityEntered.makeAsyncIterator()
+        _ = await identityArrival.next()
+        let retirement = Task {
+            defer { receiptReached.finish() }
+            return try await f.host.prepareRetirement(expected: f.authorization.owner)
+        }
+        var receiptArrival = receiptEntered.makeAsyncIterator()
+        let atReceipt = await receiptArrival.next() != nil
+        releaseIdentity.signal()
+        await startup.value
+        #expect(atReceipt)
+        #expect(!f.hasNamespaceStore)
+        finishRetirement.finish()
+        _ = try await retirement.value
+        #expect(!f.hasNamespaceStore)
+        await f.finish()
+    }
+
+    @Test func refusedRetirementReceiptLeavesLANOpen() async throws {
+        let identity = try Self.syntheticIdentity()
+        let f = try Fixture()
+        try await f.publish()
+        try f.enablePolicy()
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               authorization: f.authorization,
+                                               identityProvider: { _ in identity })
+        let service = try #require(await f.host.lanSharingForTesting)
+        let trust = try #require(await service.trustForTesting())
+        let device = try DeviceID(spkiSHA256: Data(repeating: 52, count: 32))
+        try trust.commitPairing(attemptID: UUID(), peer: device, label: "Synthetic viewer")
+
+        let build = try HostBuildKey(rawValue: String(repeating: "b", count: 64))
+        let other = HostRuntimeRecord(key: build, hostID: UUID(), namespace: f.authorization.namespace,
+            bundleRelativePath: "Runtimes/\(build.rawValue)/MuxHavenHostRuntime.app", phase: .ready)
+        try await f.directory.register(other)
+        let publication = HostReference(hostID: other.hostID, generation: UUID())
+        await f.host.setManagedRetirementReceiptBarrierForTesting { [directory = f.directory] in
+            // Advance the revision after admission, forcing receipt persistence to refuse.
+            do { try await directory.publishExecutingGeneration(publication, build: build) }
+            catch { Issue.record("Could not advance the directory revision: \(error)") }
+        }
+
+        await #expect(throws: (any Error).self) {
+            try await f.host.prepareRetirement(expected: f.authorization.owner)
+        }
+        #expect(try await f.directory.retirement(f.authorization.owner) == nil)
+        #expect(!(await f.host.lanSharingClosedForTesting))
+        #expect(try trust.isTrustedInbound(device))
         await f.finish()
     }
 }
