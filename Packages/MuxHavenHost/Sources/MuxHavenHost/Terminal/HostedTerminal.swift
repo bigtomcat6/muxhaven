@@ -93,7 +93,9 @@ final class HostedTerminal: @unchecked Sendable {
     /// presentation but never enters the local OpenCode tab-presentation negotiation,
     /// takes focus or changes the local grid/metadata. A separately approved control
     /// grant still addresses this exact attachment through the shared coordinator.
-    func attachPassive() throws -> TerminalAttachment { try queue.sync { try state!.attachPassive() } }
+    func attachPassive(onEnd: @escaping @Sendable () -> Void) throws -> TerminalAttachment {
+        try queue.sync { try state!.attachPassive(onEnd: onEnd) }
+    }
     func attachAwaitingPresentation(openCodeNativeTabsRevision revision: Int?) async throws -> TerminalAttachment {
         let id = UUID(), cancellation = OpenCodeTabCancellation()
         return try await withTaskCancellationHandler {
@@ -449,11 +451,11 @@ final class HostedTerminal: @unchecked Sendable {
             var admitted = false
             /// A network observer renders canonical presentation without owning the
             /// local OpenCode tab strip, local focus or geometry.
-            var passive = false
+            var onPassiveEnd: (@Sendable () -> Void)?
+            var passive: Bool { onPassiveEnd != nil }
             /// Monotonic event counter for passive attachments. Starts at 1 for the
             /// initial reset and advances for every attempted delivery. A dropped
-            /// event advances the counter, so a consumer never observes a delta that
-            /// looks contiguous after a loss; the next attempted delivery is a reset.
+            /// event retires the attachment; there is no replay or replacement reset.
             var passiveSequence: UInt64 = 0
         }
         var attachments: [UUID: Attachment] = [:]
@@ -871,10 +873,10 @@ final class HostedTerminal: @unchecked Sendable {
         /// restore nor hide that strip and must not wait for local tab admission.
         ///
         /// The initial event is a typed reset whose grid and bytes are captured from one
-        /// render snapshot on this queue. The stream drops the oldest pending event only
-        /// when the consumer falls behind, so the producer can see the loss and replace it
-        /// with a fresh complete reset instead of leaving a silent hole.
-        func attachPassive() throws -> TerminalAttachment {
+        /// render snapshot on this queue. A full buffer retires the attachment and signals
+        /// its end before EOF, which may be stuck behind an outstanding transport write.
+        /// `onEnd` must not wait for any actor or transport work.
+        func attachPassive(onEnd: @escaping @Sendable () -> Void = {}) throws -> TerminalAttachment {
             let id = UUID()
             let (stream, continuation) = AsyncStream<PresentationUpdate>.makeStream(bufferingPolicy: .bufferingOldest(1))
             continuation.onTermination = { [weak self] _ in
@@ -883,7 +885,7 @@ final class HostedTerminal: @unchecked Sendable {
             }
             let sequence: UInt64 = 1
             var attachment = Attachment(openCodeNativeTabsRevision: nil, continuation: continuation,
-                                        passive: true, passiveSequence: sequence)
+                                        onPassiveEnd: onEnd, passiveSequence: sequence)
             guard case .reset(let grid, let bytes) = attachment.encoder.fullResyncFrame(
                 from: screen, trace: performanceTrace) else {
                 continuation.finish()
@@ -971,21 +973,21 @@ final class HostedTerminal: @unchecked Sendable {
             // cannot know whether the removed attachment was passive. Returning
             // before any tab arbitration keeps that release from draining
             // unrelated local tab state or its presentation timer.
-            guard attachments[id] != nil else { return }
+            guard let attachment = attachments[id] else { return }
+            attachment.onPassiveEnd?()
             if commandOwner?.attachmentID == id { tabCommands.invalidate() }
             if controlInputAttachment == id {
                 controlInputBarrier(epoch: nil, attachment: nil)
             }
-            let attachment = attachments.removeValue(forKey: id)
+            attachments.removeValue(forKey: id)
             let admission = admissions.removeValue(forKey: id)
-            let passive = attachment?.passive == true
-            if !passive { tabPresentation.detach(id) }
-            admission?.completion?(.failure(attachment?.openCodeNativeTabsRevision == 1 ? TerminalHostError.openCodeTabs(.unavailable) : HostFailureDiagnostics.notRunning("detach.pendingAdmission", terminal: session.id, attachment: id, state: session.process)))
+            if !attachment.passive { tabPresentation.detach(id) }
+            admission?.completion?(.failure(attachment.openCodeNativeTabsRevision == 1 ? TerminalHostError.openCodeTabs(.unavailable) : HostFailureDiagnostics.notRunning("detach.pendingAdmission", terminal: session.id, attachment: id, state: session.process)))
             let wasFocused = !focusedAttachments.isEmpty
             focusedAttachments.remove(id)
             if updateScreenFocus(wasFocused: wasFocused) { sendReplies() }
-            attachment?.continuation.finish()
-            if !passive { drainTabPresentation() }
+            attachment.continuation.finish()
+            if !attachment.passive { drainTabPresentation() }
         }
 
         private func updateScreenFocus(wasFocused: Bool) -> Bool {
@@ -1721,8 +1723,7 @@ final class HostedTerminal: @unchecked Sendable {
                 // genuinely behind by at least one event: true detected loss. Retire this
                 // attachment at once instead of scheduling an unbounded stream of
                 // full-screen resyncs that would keep rebuilding on the terminal's own
-                // queue. Detaching releases this viewer's authority and pending approval;
-                // local/Unix attachments and their input ordering are untouched.
+                // queue. Detach signals producer loss even if the consumer cannot read EOF.
                 switch attachment.continuation.yield(.passive(sequenced)) {
                 case .dropped, .terminated:
                     detach(id)
@@ -1825,7 +1826,10 @@ final class HostedTerminal: @unchecked Sendable {
             let waiting = admissions; admissions.removeAll()
             for item in waiting.values { item.completion?(.failure(HostFailureDiagnostics.notRunning("finishAttachments.pendingAdmission", terminal: session.id, state: session.process, stopped: finished))) }
             tabPresentation.end()
-            for attachment in attachments.values { attachment.continuation.finish() }
+            for attachment in attachments.values {
+                attachment.onPassiveEnd?()
+                attachment.continuation.finish()
+            }
             attachments.removeAll()
             focusedAttachments.removeAll()
         }

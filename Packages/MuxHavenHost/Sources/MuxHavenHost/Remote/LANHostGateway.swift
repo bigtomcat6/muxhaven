@@ -45,7 +45,9 @@ public enum LANGatewayError: Error, Equatable, Sendable {
 protocol LANHostSessionSource: Sendable {
     func sessions() async -> [TerminalSession]
     func previewRemote(_ id: TerminalSessionID, lines: Int) async throws -> [String]
-    func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment
+    /// Signal producer retirement synchronously, before finishing the buffered stream.
+    func attachRemote(_ id: TerminalSessionID,
+                      onEnd: @escaping @Sendable () -> Void) async throws -> LANHostAttachment
     func detachRemote(_ attachmentID: UUID) async
 }
 
@@ -59,7 +61,8 @@ struct LANHostAttachment: Sendable {
 }
 
 extension PersistentTerminalHost: LANHostSessionSource {
-    func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment {
+    func attachRemote(_ id: TerminalSessionID,
+                      onEnd: @escaping @Sendable () -> Void = {}) async throws -> LANHostAttachment {
         let recordID = policy == nil ? nil : try store.record(terminalID: id)?.id
         guard policy == nil || recordID != nil else { throw LANGatewayError.sessionUnavailable }
         // Resolve the control target first so a terminal without a canonical grid fails
@@ -71,7 +74,7 @@ extension PersistentTerminalHost: LANHostSessionSource {
         // A LAN viewer observes the canonical presentation only. The passive seam keeps
         // it out of local OpenCode tab admission and never makes it the local focus or
         // grid owner; a later control grant still targets this exact attachment.
-        let attachment = try await local.attachPassive(id, expected: terminal)
+        let attachment = try await local.attachPassive(id, expected: terminal, onEnd: onEnd)
         do {
             if let barrier = managedRemoteAttachBarrier { try await barrier(attachment) }
             // Same exact executing-generation and fresh durable-attempt proof as
@@ -244,13 +247,18 @@ actor LANGatewaySnapshotGate {
 /// It owns per-connection read/heartbeat tasks, and releases attachments without ending
 /// PTYs. Local-owner admission stays in the existing Unix RPC path.
 public actor LANHostGateway {
+    /// The producer and voluntary detach race only for this attachment's end notification.
+    private final class PassiveObservation: Sendable {
+        let watching = Atomic(true)
+    }
+
     private struct AttachmentState {
         let session: RemoteSessionReference
         let attachment: TerminalAttachment
+        let observation: PassiveObservation
         var pump: Task<Void, Never>?
         var synchronized = false
-        /// Last applied passive event. A delta must be exactly one past it; a reset may
-        /// jump forward because it replaces the whole screen with a captured grid.
+        /// Both resets and deltas must be exactly one past the last passive event.
         var passiveSequence: UInt64 = 0
     }
 
@@ -826,7 +834,15 @@ public actor LANHostGateway {
         guard sessions.contains(where: { $0.id == session.terminalID }) else {
             throw LANGatewayError.sessionUnavailable
         }
-        let sourceAttachment = try await source.attachRemote(session.terminalID)
+        let observation = PassiveObservation()
+        let sourceAttachment = try await source.attachRemote(session.terminalID) {
+            [weak self, peer = state.peer, id = state.id] in
+            guard observation.watching.exchange(false, ordering: .relaxed) else { return }
+            // Fence final PTY and transport admission on the producer's queue. Retire
+            // asynchronously: this queue must not join the gateway or its blocked writer.
+            peer.closeAdmission()
+            Task { await self?.transportFailed(id) }
+        }
         do {
             try await revalidate(state)
             _ = try await coordinator.register(
@@ -840,7 +856,7 @@ public actor LANHostGateway {
             throw error
         }
         state.attachments[sourceAttachment.attachment.id] = AttachmentState(
-            session: session, attachment: sourceAttachment.attachment)
+            session: session, attachment: sourceAttachment.attachment, observation: observation)
         let pump = Task { await self.pump(state, attachmentID: sourceAttachment.attachment.id) }
         state.attachments[sourceAttachment.attachment.id]?.pump = pump
         state.pumpTasks[sourceAttachment.attachment.id] = pump
@@ -856,18 +872,18 @@ public actor LANHostGateway {
             do {
                 try await handleUpdate(state, attachmentID: attachmentID, update: update)
             } catch {
-                // A delta whose producer did not advance contiguously, or an event we cannot
-                // attribute to a captured grid, means this attachment is unsynchronized. Close
-                // it rather than replaying or guessing at continuity.
-                if Task.isCancelled || state.closed { return }
-                await sendTerminalError(state, .accessDenied)
-                close(state)
+                retireLostPresentation(state, attachmentID: attachmentID)
                 return
             }
         }
-        // The Host ended this presentation lifetime. Release the authority slot without
-        // closing the connection; a later attach starts a new read-only snapshot.
-        if !state.closed { await detach(state, attachmentID: attachmentID) }
+        retireLostPresentation(state, attachmentID: attachmentID)
+    }
+
+    private func retireLostPresentation(_ state: ConnectionState, attachmentID: UUID) {
+        guard !Task.isCancelled, state.attachments[attachmentID] != nil else { return }
+        // A gap or unexpected EOF makes the view unusable. Close is the visible loss
+        // signal; never wait for a diagnostic or drain queued frames. Reattach read-only.
+        close(state)
     }
 
     /// Applies one passive event without ever pairing a grid with unrelated bytes.
@@ -978,19 +994,20 @@ public actor LANHostGateway {
               attachment.session == reference.session else {
             throw LANGatewayError.invalidMessage
         }
-        await detach(state, attachmentID: reference.attachmentID, voluntary: true)
+        await detach(state, attachmentID: reference.attachmentID)
         try await send(state, try RemoteMessage(
             requestID: requestID, connectionID: state.negotiatedConnectionID,
             generation: owner.generation, sequence: 1, payload: .ack(.accepted)))
     }
 
-    private func detach(_ state: ConnectionState, attachmentID: UUID,
-                        voluntary: Bool = false) async {
-        guard let attachment = state.attachments.removeValue(forKey: attachmentID) else { return }
+    private func detach(_ state: ConnectionState, attachmentID: UUID) async {
+        guard let attachment = state.attachments[attachmentID] else { return }
+        attachment.observation.watching.store(false, ordering: .relaxed)
+        state.attachments.removeValue(forKey: attachmentID)
         attachment.pump?.cancel()
         state.pumpTasks.removeValue(forKey: attachmentID)?.cancel()
         await coordinator.detach(peer: state.peer, attachmentID: attachmentID,
-                                 voluntary: voluntary)
+                                 voluntary: true)
         // The coordinator's target detach is the canonical presentation owner in the
         // production source; this explicit source hook keeps cleanup symmetric for an
         // injected source and is idempotent for the persistent Host.
@@ -1070,6 +1087,9 @@ public actor LANHostGateway {
         for task in state.pumpTasks.values { task.cancel() }
         state.pumpTasks.removeAll()
         let attachments = Array(state.attachments.keys)
+        for attachment in state.attachments.values {
+            attachment.observation.watching.store(false, ordering: .relaxed)
+        }
         state.attachments.removeAll()
 
         let id = state.id, outbound = state.outbound, channel = state.channel

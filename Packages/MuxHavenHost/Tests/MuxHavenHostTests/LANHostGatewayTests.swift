@@ -23,6 +23,7 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
         var closePending = false
         var closes: [CheckedContinuation<Void, Never>] = []
         var reads = 0
+        var rejectedWrites = 0
         var pendingWrites: [(Data, CheckedContinuation<Void, any Error>)] = []
     }
 
@@ -48,6 +49,7 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
     var isClosed: Bool { state.withLock { $0.closed } }
     var isClosePending: Bool { state.withLock { $0.closePending } }
     var readCount: Int { state.withLock { $0.reads } }
+    var rejectedWrites: Int { state.withLock { $0.rejectedWrites } }
     var hasPendingWrite: Bool { state.withLock { !$0.pendingWrites.isEmpty } }
 
     func read(maxBytes: Int) async throws -> Data? {
@@ -68,7 +70,10 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
                         else { outbound.yield(bytes); continuation.resume() }
                     }
                 }
-            } catch { continuation.resume(throwing: error) }
+            } catch {
+                state.withLock { $0.rejectedWrites += 1 }
+                continuation.resume(throwing: error)
+            }
         }
     }
 
@@ -433,10 +438,11 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         }
     }
 
-    func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment {
+    func attachRemote(_ id: TerminalSessionID,
+                      onEnd: @escaping @Sendable () -> Void) async throws -> LANHostAttachment {
         try requireManagedAttempt(id)
         if let terminal, terminal.terminalID == id, let grid = terminal.currentGrid() {
-            return LANHostAttachment(attachment: try terminal.attachPassive(), control: terminal,
+            return LANHostAttachment(attachment: try terminal.attachPassive(onEnd: onEnd), control: terminal,
                                      grid: grid, currentGrid: { terminal.currentGrid() })
         }
         let target = state.withLock { value -> GatewayTarget in
@@ -508,6 +514,10 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     func emitPassive(attachmentID: UUID, update: PassivePresentationUpdate) {
         let continuation = state.withLock { $0.streams[attachmentID] }
         continuation?.yield(.passive(update))
+    }
+
+    func finishStream(attachmentID: UUID) {
+        state.withLock { $0.streams[attachmentID] }?.finish()
     }
 
     func currentGrid(_ id: TerminalSessionID) -> TerminalGrid? {
@@ -2021,15 +2031,97 @@ struct LANHostGatewayTests {
         await fixture.gateway.stop()
     }
 
+    @Test func passiveProducerLossRetiresAuthorityDuringABlockedSnapshot() async throws {
+        let terminal = try HostedTerminal(spec: TerminalLaunchSpec(
+            executable: "/bin/sleep", arguments: ["30"], workingDirectory: "/tmp",
+            title: "synthetic passive loss", harness: .shell))
+        defer { try? terminal.terminate() }
+        try await waitForGatewayCondition { terminal.isLive }
+        let localView = terminal.attach()
+        var localUpdates = localView.updates.makeAsyncIterator()
+        _ = try #require(await localUpdates.next())
+
+        let fixture = try await GatewayFixture.make(terminal: terminal)
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let owner = try fixture.local.peer.localOwner()
+        let (channel, client) = try await bootstrap(fixture)
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID, terminalID: terminal.terminalID)
+        try client.attach(session)
+        let attachmentID = try await readAttach(channel).attachment.attachmentID
+        try client.requestControl(session: session, attachmentID: attachmentID, deviceID: fixture.deviceID)
+        let request = try await waitForPending(fixture, channel: channel).request
+        let grant = try await fixture.coordinator.approve(requestID: request.id, owner: owner)
+        try #require(await channel.nextMessage().payload == .ack(.controlGranted(grant)))
+        try client.requestControl(session: session, attachmentID: attachmentID, deviceID: fixture.deviceID)
+        let renewal = try await waitForPending(fixture, channel: channel).request
+
+        channel.writeAdmissionGate.block()
+        channel.blockClose()
+        defer { channel.writeAdmissionGate.release(); channel.finishBlockedClose() }
+        terminal.withStateForTesting { $0.encode(forceFullResync: true) }
+        try await waitForGatewayCondition { channel.writeAdmissionGate.isWaiting }
+        terminal.withStateForTesting { state in
+            // A reset pump cannot read EOF until the snapshot drains. Produce both
+            // deltas on one terminal queue turn with that transport still suspended.
+            for text in ["first ", "second "] {
+                state.dataReceived(slice: Array(text.utf8)[...])
+                state.encode()
+            }
+            #expect(state.attachments[attachmentID] == nil)
+        }
+        let status = try await fixture.coordinator.status(owner: owner)
+        #expect(status.pendingControl.isEmpty)
+        #expect(status.activeControllers.isEmpty)
+        await #expect(throws: RemoteControlAccessError.stale) {
+            _ = try await fixture.coordinator.approve(requestID: renewal.id, owner: owner)
+        }
+        try await waitForGatewayCondition { channel.isClosePending }
+        guard case .bytes = await localUpdates.next() else {
+            Issue.record("The local renderer did not receive presentation after passive loss")
+            return
+        }
+
+        channel.writeAdmissionGate.release()
+        try await waitForGatewayCondition { channel.rejectedWrites == 1 }
+        channel.finishBlockedClose()
+        try await waitForGatewayCondition { channel.isClosed }
+        #expect(try await channel.nextMessageOrNil() == nil)
+
+        // A fresh connection to the same device has no grant; intentional detach of its
+        // real producer still acknowledges without closing the connection.
+        let (replacement, reconnect) = try await bootstrap(fixture)
+        try reconnect.attach(session)
+        let fresh = try await readAttach(replacement).attachment
+        #expect(fresh.attachmentID != attachmentID)
+        #expect(try await fixture.coordinator.status(owner: owner).activeControllers.isEmpty)
+        try reconnect.send(payload: .detach(.init(session: session, attachmentID: fresh.attachmentID)))
+        #expect(try await replacement.nextMessage().payload == .ack(.accepted))
+        await fixture.gateway.stop()
+        #expect(terminal.isLive)
+    }
+
     /// A skipped passive reset sequence closes the connection rather than preserving
     /// pending approvals or control grants. The producer sequence must be exact (delta = +1,
     /// reset = +1) to maintain continuity; any gap is fatal to this attachment and its
     /// connection because the old framing cannot prove its grid was captured with the new bytes.
-    @Test func skippedResetSequenceClosesConnectionAndInvalidatesPendingWork() async throws {
+    @Test(arguments: [false, true])
+    func lostPresentationClosesConnectionAndInvalidatesPendingWork(earlyEOF: Bool) async throws {
         let fixture = try await GatewayFixture.make()
         defer { fixture.finish() }
         try await fixture.enableSharing()
         let (channel, client) = try await bootstrap(fixture)
+        let (otherChannel, otherClient) = try await bootstrap(fixture)
+        let otherSession = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                                  terminalID: fixture.relaxed.id)
+        try otherClient.attach(otherSession)
+        let otherID = try await readAttach(otherChannel).attachment.attachmentID
+        try otherClient.requestControl(session: otherSession, attachmentID: otherID,
+                                       deviceID: fixture.deviceID)
+        let otherRequest = try await waitForPending(fixture, channel: otherChannel).request
+        let owner = try fixture.local.peer.localOwner()
+        let otherGrant = try await fixture.coordinator.approve(requestID: otherRequest.id, owner: owner)
+        try #require(await otherChannel.nextMessage().payload == .ack(.controlGranted(otherGrant)))
         let session = RemoteSessionReference(hostID: fixture.owner.hostID,
                                              terminalID: fixture.strict.id)
         try client.attach(session)
@@ -2042,21 +2134,26 @@ struct LANHostGatewayTests {
             deviceID: fixture.deviceID)
         _ = try await waitForPending(fixture, channel: channel)
 
-        // Simulate a producer-side loss: skip sequence 2 and 3, inject a reset at sequence 4
-        // via the source stream. The gateway must reject this gap and close the connection.
-        // The pending approval and any grant must not survive this discontinuity.
-        fixture.source.emitPassive(
-            attachmentID: attached.attachment.attachmentID,
-            update: .reset(sequence: 4, grid: fixture.grid, bytes: [0x42]))
+        // A terminal diagnostic may itself stall. Retirement must start without it.
+        channel.blockWrites()
+        channel.blockClose()
+        defer { channel.unblockWrites(); channel.finishBlockedClose() }
+        if earlyEOF {
+            fixture.source.finishStream(attachmentID: attached.attachment.attachmentID)
+        } else {
+            fixture.source.emitPassive(
+                attachmentID: attached.attachment.attachmentID,
+                update: .reset(sequence: 4, grid: fixture.grid, bytes: [0x42]))
+        }
+        try await waitForGatewayCondition { channel.isClosePending || channel.hasPendingWrite }
+        #expect(channel.isClosePending)
 
-        // Expect access denied and connection close.
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-
-        // The pending approval must be gone (the connection closed).
-        let status = try await fixture.coordinator.status(owner: try fixture.local.peer.localOwner())
+        let status = try await fixture.coordinator.status(owner: owner)
         #expect(status.pendingControl.isEmpty)
-        #expect(status.activeControllers.isEmpty)
+        #expect(status.activeControllers.map(\.identity.epoch) == [otherGrant.epoch])
+        channel.unblockWrites()
+        channel.finishBlockedClose()
+        await fixture.gateway.stop()
     }
 
     /// An initial passive reset with a sequence other than 1 is rejected.

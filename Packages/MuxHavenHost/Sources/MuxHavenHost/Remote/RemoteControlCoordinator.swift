@@ -763,9 +763,13 @@ actor HostAccessCoordinator {
         if let targetID, let attachment = attachments[targetID],
            attachment.peer.deviceID != nil {
             try validate(attachment.peer)
-            guard attachment.target?.isLive == true else {
+            guard attachment.target?.isLive == true,
+                  let admission = attachment.peer.remoteAdmission else {
                 throw RemoteControlAccessError.stale
             }
+            // Commit consent against the same proof as terminal and outbound effects
+            // after the terminal liveness read. Never hold it across a terminal barrier.
+            try admission {}
         }
         if !reapproving {
             clear(terminalID, cancelRequests: false)
@@ -813,8 +817,8 @@ actor HostAccessCoordinator {
             if let attachment = attachments[value.request.attachmentID],
                attachment.peer.connectionID == value.request.connectionID,
                attachment.terminalID == value.request.session.terminalID {
-                live = (try? validate(attachment.peer)) != nil
-                    && attachment.target?.isLive == true
+                live = attachment.target?.isLive == true
+                    && (try? validate(attachment.peer)) != nil
             } else {
                 live = false
             }
@@ -883,7 +887,7 @@ actor HostAccessCoordinator {
     private func statusSnapshot() -> RemoteControlStatus {
         let values = controllers.compactMap { terminalID, controller -> ActiveDeviceController? in
             guard let grant = controller.grant,
-                  attachments[controller.attachment] != nil else { return nil }
+                  attachments[controller.attachment]?.peer.admitsWork == true else { return nil }
             return ActiveDeviceController(
                 session: RemoteSessionReference(hostID: owner.hostID, terminalID: terminalID),
                 identity: DeviceControllerIdentity(deviceID: grant.deviceID,
@@ -894,7 +898,8 @@ actor HostAccessCoordinator {
         let pendingValues = pending.values.map { value -> PendingApproval in
             let controller = controllers[value.request.session.terminalID].flatMap {
                 controller -> DeviceControllerIdentity? in
-                guard let attachment = attachments[controller.attachment] else { return nil }
+                guard let attachment = attachments[controller.attachment],
+                      attachment.peer.deviceID == nil || attachment.peer.admitsWork else { return nil }
                 return DeviceControllerIdentity(deviceID: attachment.peer.deviceID,
                                           connectionID: attachment.peer.connectionID,
                                           attachmentID: controller.attachment,
