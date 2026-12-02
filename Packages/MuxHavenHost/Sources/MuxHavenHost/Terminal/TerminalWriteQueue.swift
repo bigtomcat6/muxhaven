@@ -72,8 +72,13 @@ struct TerminalWriteQueue {
         pending = kept
     }
 
+    var nextPending: Write? {
+        guard !stopped, active == nil else { return nil }
+        return pending.first
+    }
+
     mutating func next() -> Write? {
-        guard !stopped, active == nil, !pending.isEmpty else { return nil }
+        guard nextPending != nil else { return nil }
         let write = pending.removeFirst()
         active = write
         return write

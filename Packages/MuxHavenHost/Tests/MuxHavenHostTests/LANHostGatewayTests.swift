@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Darwin
+import SwiftTerm
 import Synchronization
 import Testing
 import MuxHavenCore
@@ -229,6 +230,11 @@ private final class GatewayTrust: LANGatewayTrust, @unchecked Sendable {
     }
     private let state: Mutex<State>
     private let observers = Mutex<[UUID: AsyncStream<RemoteAccessChange>.Continuation]>([:])
+    private let depthKey = UUID().uuidString
+    private let maximumDepth = Mutex(0)
+
+    var proofDepth: Int { Thread.current.threadDictionary[depthKey] as? Int ?? 0 }
+    var maximumProofDepth: Int { maximumDepth.withLock { $0 } }
 
     init(ids: Set<DeviceID>, disabled: Bool = false) {
         state = Mutex(State(trusted: ids, disabled: disabled))
@@ -239,6 +245,12 @@ private final class GatewayTrust: LANGatewayTrust, @unchecked Sendable {
     }
     func writeAdmission(for deviceID: DeviceID) -> LANGatewayWriteAdmission {
         return { submit in
+            let depth = self.proofDepth + 1
+            self.maximumDepth.withLock { $0 = max($0, depth) }
+            // Report reentry without blocking on the nonrecursive trust mutex.
+            guard depth == 1 else { throw GatewayTestError.unexpectedMessage }
+            Thread.current.threadDictionary[self.depthKey] = depth
+            defer { Thread.current.threadDictionary.removeObject(forKey: self.depthKey) }
             try self.state.withLock { value in
                 guard !value.disabled, value.trusted.contains(deviceID) else {
                     throw LANTLSError.untrustedPeer
@@ -341,7 +353,7 @@ private final class GatewayTarget: RemoteControlTerminal, @unchecked Sendable {
     func detach(_ id: UUID) { state.withLock { $0.detached.append(id) } }
 
     func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool,
-                             admitsRemoteInput: (@Sendable () -> Bool)?) {
+                             remoteAdmission: RemoteEffectAdmission?) {
         if epoch == nil { clearingControl.withLock { $0 }?() }
         state.withLock { value in
             if value.controlAttachment != nil, attachment == nil { value.focused = false }
@@ -376,10 +388,13 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     let readGate = GatewayReadGate()
     private let defaultGrid: TerminalGrid
     private let initialBytes: [UInt8]
+    private let terminal: HostedTerminal?
 
-    init(sessions: [TerminalSession], grid: TerminalGrid, initialBytes: [UInt8] = [0x41]) {
+    init(sessions: [TerminalSession], grid: TerminalGrid, initialBytes: [UInt8] = [0x41],
+         terminal: HostedTerminal? = nil) {
         self.defaultGrid = grid
         self.initialBytes = initialBytes
+        self.terminal = terminal
         state = Mutex(State(sessions: sessions, grids: sessions.reduce(into: [:]) { result, session in
             result[session.id] = grid
         }))
@@ -415,6 +430,10 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
 
     func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment {
         try requireManagedAttempt(id)
+        if let terminal, terminal.terminalID == id, let grid = terminal.currentGrid() {
+            return LANHostAttachment(attachment: terminal.attachPassive(), control: terminal,
+                                     grid: grid, currentGrid: { terminal.currentGrid() })
+        }
         let target = state.withLock { value -> GatewayTarget in
             if let existing = value.targets[id] { return existing }
             let created = GatewayTarget(terminalID: id)
@@ -437,6 +456,7 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     }
 
     func detachRemote(_ attachmentID: UUID) async {
+        terminal?.detach(attachmentID)
         var continuation: AsyncStream<PresentationUpdate>.Continuation?
         state.withLock { value in
             continuation = value.streams.removeValue(forKey: attachmentID)
@@ -546,18 +566,18 @@ private struct GatewayFixture {
     let relaxed: TerminalSession
     let grid: TerminalGrid
 
-    static func make(disabled: Bool = false) async throws -> GatewayFixture {
+    static func make(disabled: Bool = false, terminal: HostedTerminal? = nil) async throws -> GatewayFixture {
         let local = try GatewayLocalPeer()
         let clock = GatewayTestClock()
         let owner = HostReference(hostID: UUID(), generation: UUID())
         let deviceID = try DeviceID(spkiSHA256: Data(repeating: 7, count: 32))
         let trust = GatewayTrust(ids: [deviceID], disabled: disabled)
         let grid = try TerminalGrid(columns: 80, rows: 24)
-        let strict = TerminalSession(title: "alpha terminal", workingDirectory: "/tmp/alpha",
+        let strict = terminal?.snapshot() ?? TerminalSession(title: "alpha terminal", workingDirectory: "/tmp/alpha",
                                      harness: .shell, process: .running)
         let relaxed = TerminalSession(title: "beta terminal", workingDirectory: "/tmp/beta",
                                       harness: .shell, process: .running)
-        let source = GatewaySource(sessions: [strict, relaxed], grid: grid)
+        let source = GatewaySource(sessions: [strict, relaxed], grid: grid, terminal: terminal)
         let coordinator = HostAccessCoordinator(owner: owner, now: { clock.now() })
         let gateway = LANHostGateway(owner: owner, trust: trust, coordinator: coordinator,
                                      source: source, clock: clock)
@@ -1328,6 +1348,108 @@ struct LANHostGatewayTests {
         #expect(target.detached.contains(attached.attachment.attachmentID))
         let status = try await fixture.coordinator.status(owner: try fixture.local.peer.localOwner())
         #expect(status.activeControllers.isEmpty)
+    }
+
+    @Test func terminalEffectsUseTheConnectionProofThroughPTYHandoff() async throws {
+        typealias WriteCompletion = @Sendable (Result<Int, LocalProcessError>) -> Void
+        let earlier: [UInt8] = [76]
+        let submissions = Mutex<[(bytes: [UInt8], depth: Int)]>([])
+        let blocked = Mutex<WriteCompletion?>(nil)
+        let probe = Mutex<GatewayTrust?>(nil)
+        let terminal = try HostedTerminal(
+            spec: TerminalLaunchSpec(executable: "/bin/cat", workingDirectory: "/tmp",
+                                     title: "synthetic control queue", harness: .shell),
+            write: { bytes, completion in
+                let depth = probe.withLock { $0?.proofDepth ?? 0 }
+                submissions.withLock { $0.append((bytes, depth)) }
+                if bytes == earlier { blocked.withLock { $0 = completion } }
+                else { completion(.success(bytes.count)) }
+            })
+        func finishEarlier() {
+            blocked.withLock { slot in
+                let completion = slot
+                slot = nil
+                return completion
+            }?(.success(earlier.count))
+        }
+        defer { finishEarlier(); try? terminal.terminate() }
+        try await waitForGatewayCondition { terminal.isLive }
+        let fixture = try await GatewayFixture.make(terminal: terminal)
+        defer { fixture.finish() }
+        probe.withLock { $0 = fixture.trust }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID, terminalID: terminal.terminalID)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        try client.requestControl(session: session, attachmentID: attached.attachment.attachmentID,
+                                  deviceID: fixture.deviceID)
+        let pending = try await waitForPending(fixture, channel: channel)
+        let grant = try await fixture.coordinator.approve(
+            requestID: pending.request.id, owner: try fixture.local.peer.localOwner())
+        guard case .ack(.controlGranted(let emitted)) = try await channel.nextMessage().payload,
+              emitted == grant else { throw GatewayTestError.unexpectedMessage }
+
+        func accept(_ sequence: UInt64, _ event: RemoteInputEvent) async throws {
+            try client.sendInput(grant, sequence: sequence, event: event)
+            let reply = try await channel.nextMessage()
+            guard case .ack(.input(grant.attachmentID, grant.epoch, sequence)) = reply.payload else {
+                throw GatewayTestError.unexpectedMessage
+            }
+        }
+        func focusReport() -> [[UInt8]] {
+            terminal.withStateForTesting { state in
+                // Enabling focus reporting sends the emulator's current focus state.
+                state.screen.feed(Array("\u{1b}[?1004h".utf8))
+                return state.screen.drainReplies()
+            }
+        }
+        let focusIn: [UInt8] = [27, 91, 73]
+        let focusOut: [UInt8] = [27, 91, 79]
+        #expect(focusReport() == [focusOut])
+        // An idle outbox must submit the focus reply under a fresh proof, not
+        // recurse into that proof from the focus effect. Check bytes and depth.
+        try await accept(1, .focus(true))
+        try await accept(2, .focus(false))
+        #expect(submissions.withLock { $0.map(\.bytes) } == [focusIn, focusOut])
+        #expect(submissions.withLock { $0.map(\.depth) } == [1, 1])
+
+        let prior = Task { try await terminal.sendInput(earlier) }
+        try await waitForGatewayCondition { blocked.withLock { $0 != nil } }
+        try await accept(3, .focus(true))
+        #expect(focusReport() == [focusIn])
+        #expect(submissions.withLock { $0.map(\.bytes) } == [focusIn, focusOut, earlier])
+
+        let initialGrid = terminal.currentGrid()
+        let cancelled = Mutex<[Bool]>([])
+        for event in [RemoteInputEvent.input(Data([82])), .focus(false),
+                      .resize(try TerminalGrid(columns: 90, rows: 31))] {
+            try terminal.admitControlInput(epoch: grant.epoch, attachment: grant.attachmentID,
+                                           event: event) { result in
+                let notRunning: Bool
+                if case .failure(let error) = result { notRunning = (error as? TerminalHostError) == .notRunning }
+                else { notRunning = false }
+                cancelled.withLock { $0.append(notRunning) }
+            }
+        }
+        #expect(cancelled.withLock { $0.isEmpty })
+        // Deny synchronously but do not deliver the observer event: only the
+        // connection proof protects accepted work while durable cleanup waits.
+        fixture.trust.setTrusted([])
+        finishEarlier()
+        try await prior.value
+        try await waitForGatewayCondition { cancelled.withLock { $0.count == 3 } }
+        #expect(cancelled.withLock { $0 } == [true, true, true])
+        #expect(focusReport() == [focusIn])
+        #expect(terminal.currentGrid() == initialGrid)
+        try await terminal.sendInput([78])
+        #expect(submissions.withLock { $0.map(\.bytes) } == [focusIn, focusOut, earlier, [78]])
+        #expect(fixture.trust.maximumProofDepth == 1)
+
+        await fixture.gateway.disconnect(deviceID: fixture.deviceID)
+        #expect(terminal.isLive)
+        #expect(channel.isClosed)
+        await fixture.gateway.stop()
     }
 
     @Test func deniedRequestDoesNotDropAnUnrelatedGrant() async throws {

@@ -333,9 +333,7 @@ struct RemoteControlCoordinatorTests {
         try await coordinator.configureSharing(enabled: true, owner: owner)
 
         let deviceID = try DeviceID(spkiSHA256: Data(repeating: 8, count: 32))
-        let remoteTrust = ControlTrust([deviceID])
-        let remote = HostPeer.injectedRemoteForTesting(
-            deviceID: deviceID, trust: remoteTrust)
+        let remote = ControlTrust([deviceID]).peer(deviceID, coordinator: coordinator)
         let remotePTYAttachment = terminal.attach()
         let remoteAttachment = remotePTYAttachment.id
         #expect(try await coordinator.register(
@@ -600,7 +598,7 @@ struct RemoteControlCoordinatorTests {
         _ = try await coordinator.approve(requestID: first.id, owner: fixture.owner)
 
         let device = try DeviceID(spkiSHA256: Data(repeating: 9, count: 32))
-        let waiting = HostPeer.injectedRemoteForTesting(deviceID: device, trust: ControlTrust([device]))
+        let waiting = ControlTrust([device]).peer(device, coordinator: coordinator)
         let attachment = UUID()
         _ = try await coordinator.register(peer: waiting, terminalID: terminalID,
                                            attachmentID: attachment, target: fixture.target)
@@ -696,7 +694,7 @@ private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
 
     func detach(_ id: UUID) { state.withLock { $0.detached.append(id) } }
     func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool,
-                             admitsRemoteInput: (@Sendable () -> Bool)?) {
+                             remoteAdmission: RemoteEffectAdmission?) {
         state.withLock {
             if $0.controlAttachment != nil, attachment == nil { $0.focused = false }
             $0.controlAttachment = attachment
@@ -760,6 +758,15 @@ private final class ControlTrust: TLSCurrentTrust, Sendable {
     func isCurrentlyTrusted(_ deviceID: DeviceID) throws -> Bool {
         ids.withLock { $0.contains(deviceID) }
     }
+
+    func peer(_ deviceID: DeviceID, coordinator: HostAccessCoordinator) -> HostPeer {
+        HostPeer.injectedRemoteForTesting(deviceID: deviceID, trust: self, admitTrust: { effect in
+            try self.ids.withLock {
+                guard $0.contains(deviceID) else { throw RemoteControlAccessError.denied }
+                try effect()
+            }
+        }, coordinator: coordinator)
+    }
 }
 
 private final class LocalPeerFixture {
@@ -789,12 +796,10 @@ private struct ControlFixture {
         async throws -> ControlFixture {
         let local = try LocalPeerFixture()
         let deviceID = try DeviceID(spkiSHA256: Data(repeating: 7, count: 32))
-        let remoteTrust = ControlTrust([deviceID])
-        let remote = HostPeer.injectedRemoteForTesting(
-            deviceID: deviceID, trust: remoteTrust)
         let target = ControlTarget(terminalID: terminalID ?? TerminalSessionID())
         let host = HostReference(hostID: hostID, generation: UUID())
         let coordinator = HostAccessCoordinator(owner: host, now: now)
+        let remote = ControlTrust([deviceID]).peer(deviceID, coordinator: coordinator)
         return ControlFixture(owner: try local.peer.localOwner(), host: host,
                               coordinator: coordinator, target: target,
                               local: local, remote: remote)

@@ -122,7 +122,7 @@ actor LANOutbound {
     private let channel: any LANGatewayChannel
     private let peer: HostPeer
     private let coordinator: HostAccessCoordinator
-    private let admitTrust: LANGatewayWriteAdmission
+    private let admission: RemoteEffectAdmission
     private let onFailure: @Sendable () async -> Void
     private var scheduler = RemoteOutputScheduler()
     private var writer: Task<Void, Never>?
@@ -130,12 +130,12 @@ actor LANOutbound {
     private var presentationWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
 
     init(channel: any LANGatewayChannel, peer: HostPeer,
-         coordinator: HostAccessCoordinator, admitTrust: @escaping LANGatewayWriteAdmission,
+         coordinator: HostAccessCoordinator, admission: @escaping RemoteEffectAdmission,
          onFailure: @escaping @Sendable () async -> Void) {
         self.channel = channel
         self.peer = peer
         self.coordinator = coordinator
-        self.admitTrust = admitTrust
+        self.admission = admission
         self.onFailure = onFailure
     }
 
@@ -195,9 +195,7 @@ actor LANOutbound {
                 // on its own queue, not before hopping to it.
                 try await coordinator.validateRemoteView(peer)
                 guard !failed else { return }
-                try await channel.write(frame) { [admitTrust, coordinator, peer] submit in
-                    try admitTrust { try coordinator.withRemoteViewAdmission(peer, submit) }
-                }
+                try await channel.write(frame, admitting: admission)
                 guard !failed else { return }
                 scheduler.completeWrite()
                 resumeDrainedPresentations()
@@ -287,13 +285,13 @@ public actor LANHostGateway {
         var retirement: Task<Void, Never>?
 
         init(id: UUID, peer: HostPeer, channel: any LANGatewayChannel,
-             coordinator: HostAccessCoordinator, admitTrust: @escaping LANGatewayWriteAdmission,
+             coordinator: HostAccessCoordinator, admission: @escaping RemoteEffectAdmission,
              onWriteFailure: @escaping @Sendable () async -> Void) {
             self.id = id
             self.peer = peer
             self.channel = channel
             self.outbound = LANOutbound(channel: channel, peer: peer, coordinator: coordinator,
-                                        admitTrust: admitTrust, onFailure: onWriteFailure)
+                                        admission: admission, onFailure: onWriteFailure)
             self.negotiatedConnectionID = peer.connectionID
         }
     }
@@ -337,8 +335,15 @@ public actor LANHostGateway {
             return
         }
         let peer: HostPeer
-        do { peer = try HostPeer.authenticatedTLS(evidence: channel.peer, trust: trust) }
+        do {
+            peer = try HostPeer.authenticatedTLS(evidence: channel.peer, trust: trust,
+                                                 admitTrust: admitTrust, coordinator: coordinator)
+        }
         catch {
+            await channel.close()
+            return
+        }
+        guard let admission = peer.remoteAdmission else {
             await channel.close()
             return
         }
@@ -346,7 +351,7 @@ public actor LANHostGateway {
         peer.startLiveness(now: { [clock] in clock.now() })
         let id = UUID()
         let state = ConnectionState(id: id, peer: peer, channel: channel,
-                                    coordinator: coordinator, admitTrust: admitTrust) { [weak self] in
+                                    coordinator: coordinator, admission: admission) { [weak self] in
             await self?.transportFailed(id)
         }
         connections[state.id] = state

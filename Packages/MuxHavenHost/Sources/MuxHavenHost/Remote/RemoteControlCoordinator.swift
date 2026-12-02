@@ -1,3 +1,6 @@
+/// Synchronous connection proof. The effect must not reenter admission or suspend.
+typealias RemoteEffectAdmission = @Sendable (_ effect: () throws -> Void) throws -> Void
+
 #if canImport(Darwin)
 import Foundation
 import Synchronization
@@ -21,6 +24,13 @@ fileprivate final class HostPeerLifetime: Sendable {
         var admitsWork: Bool { !closed && (liveness.map { $0.now() < $0.deadline } ?? true) }
     }
     let state = Mutex(State())
+
+    func withOpenAdmission(_ effect: () throws -> Void) throws {
+        try state.withLock { value in
+            guard value.admitsWork else { throw RemoteControlAccessError.stale }
+            try effect()
+        }
+    }
 }
 
 /// Authentication capability, never decoded from client role or identity fields.
@@ -30,12 +40,30 @@ struct HostPeer: Sendable {
     let deviceID: DeviceID?
     fileprivate let trust: (any TLSCurrentTrust)?
     fileprivate let nonce = UUID()
-    fileprivate let lifetime = HostPeerLifetime()
+    fileprivate let lifetime: HostPeerLifetime
+    let remoteAdmission: RemoteEffectAdmission?
 
-    private init(connectionID: UUID, deviceID: DeviceID?, trust: (any TLSCurrentTrust)?) {
+    private init(connectionID: UUID, deviceID: DeviceID?, trust: (any TLSCurrentTrust)?,
+                 remote: (trust: RemoteEffectAdmission, coordinator: HostAccessCoordinator)? = nil) {
         self.connectionID = connectionID
         self.deviceID = deviceID
         self.trust = trust
+        let lifetime = HostPeerLifetime()
+        self.lifetime = lifetime
+        if let (admitTrust, coordinator) = remote {
+            remoteAdmission = { [weak coordinator] effect in
+                guard let coordinator else { throw RemoteControlAccessError.stale }
+                // One lock order for both outbound frames and terminal effects. The
+                // durable lookup and actor-owned state are never queried under it.
+                try admitTrust {
+                    try coordinator.withRemoteSharingAdmission {
+                        try lifetime.withOpenAdmission(effect)
+                    }
+                }
+            }
+        } else {
+            remoteAdmission = nil
+        }
     }
 
     static func verifiedUnix(descriptor: Int32, connectionID: UUID = UUID()) throws -> Self {
@@ -53,8 +81,11 @@ struct HostPeer: Sendable {
     }
 
     static func authenticatedTLS(channel: TLSChannel,
-                                 trust: any TLSCurrentTrust) throws -> Self {
-        return try authenticatedTLS(evidence: channel.peer, trust: trust)
+                                 trust: any TLSCurrentTrust,
+                                 admitTrust: @escaping RemoteEffectAdmission,
+                                 coordinator: HostAccessCoordinator) throws -> Self {
+        try authenticatedTLS(evidence: channel.peer, trust: trust,
+                             admitTrust: admitTrust, coordinator: coordinator)
     }
 
     /// Transport-boundary entry for an injected channel abstraction. `evidence` must be the
@@ -62,12 +93,15 @@ struct HostPeer: Sendable {
     /// `TLSPeerEvidence` has no public initializer, so only this module and its tests can
     /// construct one. The trust lookup is repeated on every later admission.
     static func authenticatedTLS(evidence: TLSPeerEvidence,
-                                 trust: any TLSCurrentTrust) throws -> Self {
+                                 trust: any TLSCurrentTrust,
+                                 admitTrust: @escaping RemoteEffectAdmission,
+                                 coordinator: HostAccessCoordinator) throws -> Self {
         guard evidence.tlsVersion == 0x0304, !evidence.earlyDataAccepted,
               try trust.isCurrentlyTrusted(evidence.deviceID) else {
             throw RemoteControlAccessError.denied
         }
-        return Self(connectionID: UUID(), deviceID: evidence.deviceID, trust: trust)
+        return Self(connectionID: UUID(), deviceID: evidence.deviceID, trust: trust,
+                    remote: (admitTrust, coordinator))
     }
 
     #if DEBUG
@@ -75,9 +109,11 @@ struct HostPeer: Sendable {
     /// Keychain/TLS fixture. Internal and DEBUG-only; no wire decoder reaches it.
     static func injectedRemoteForTesting(
         deviceID: DeviceID, connectionID: UUID = UUID(),
-        trust: any TLSCurrentTrust
+        trust: any TLSCurrentTrust, admitTrust: @escaping RemoteEffectAdmission,
+        coordinator: HostAccessCoordinator
     ) -> Self {
-        Self(connectionID: connectionID, deviceID: deviceID, trust: trust)
+        Self(connectionID: connectionID, deviceID: deviceID, trust: trust,
+             remote: (admitTrust, coordinator))
     }
     #endif
 
@@ -88,13 +124,6 @@ struct HostPeer: Sendable {
 
     var admitsWork: Bool {
         lifetime.state.withLock { $0.admitsWork }
-    }
-
-    fileprivate func withOpenAdmission(_ submit: () throws -> Void) throws {
-        try lifetime.state.withLock { value in
-            guard value.admitsWork else { throw RemoteControlAccessError.stale }
-            try submit()
-        }
     }
 
     @discardableResult
@@ -139,7 +168,7 @@ protocol RemoteControlTerminal: Sendable {
     var isLive: Bool { get }
     func detach(_ id: UUID)
     func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool,
-                             admitsRemoteInput: (@Sendable () -> Bool)?)
+                             remoteAdmission: RemoteEffectAdmission?)
     func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
                            completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws
 }
@@ -658,12 +687,11 @@ actor HostAccessCoordinator {
         try validate(peer)
     }
 
-    /// Only a nonblocking transport submission runs under these fences. A retired
-    /// peer's admission is closed before removal, so re-enable cannot revive it.
-    nonisolated func withRemoteViewAdmission(_ peer: HostPeer, _ submit: () throws -> Void) throws {
+    /// A retired peer's admission is closed before removal, so re-enable cannot revive it.
+    fileprivate nonisolated func withRemoteSharingAdmission(_ effect: () throws -> Void) throws {
         try remoteViewEnabled.withLock { enabled in
             guard enabled else { throw RemoteControlAccessError.denied }
-            try peer.withOpenAdmission(submit)
+            try effect()
         }
     }
 
@@ -705,7 +733,7 @@ actor HostAccessCoordinator {
             // the revoked epoch are discarded; an active kernel write reports
             // its own result and is never replayed.
             attachment.target?.controlInputBarrier(
-                epoch: nil, attachment: nil, bounded: true, admitsRemoteInput: nil)
+                epoch: nil, attachment: nil, bounded: true, remoteAdmission: nil)
             emit(ControlChange(connectionID: attachment.peer.connectionID,
                                attachmentID: previous.attachment,
                                controlling: false, grant: nil, voluntaryLoss: voluntary))
@@ -751,11 +779,9 @@ actor HostAccessCoordinator {
                          attachmentID: targetID, epoch: epoch,
                          permissions: .all, nextInputSequence: 1)
         }
-        let peer = attachment.peer
-        let admission: (@Sendable () -> Bool)? = grant == nil ? nil : { @Sendable in peer.admitsWork }
         attachment.target?.controlInputBarrier(
             epoch: epoch, attachment: targetID,
-            bounded: grant != nil, admitsRemoteInput: admission)
+            bounded: grant != nil, remoteAdmission: attachment.peer.remoteAdmission)
         if reapproving, let previous = controllers[terminalID]?.grant {
             attachments[targetID]?.rememberSuperseded(previous)
         }
