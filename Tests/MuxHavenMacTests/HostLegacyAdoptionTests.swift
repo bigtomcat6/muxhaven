@@ -2653,10 +2653,15 @@ struct HostLegacyAdoptionTests {
         let adoption = Task { await model.adoptLegacyHost() }
         #expect(await service.waitForBoundary(.stopAcknowledged))
         adoption.cancel()
+        // Assert the exact pre-release log here: the fixture appends
+        // `lock-released` only after `gate.release()` returns, so reading
+        // the snapshot before release cannot race that append. Releasing
+        // afterwards keeps the deferred cleanup deterministic and still
+        // lets the cancelled action observe a visible problem below.
+        #expect(eventLog.snapshot() == ["stop-request", "stop-acknowledged"])
         gate.release()
         await adoption.value
 
-        #expect(eventLog.snapshot() == ["stop-request", "stop-acknowledged"])
         #expect(model.hostAdoptionProblem != nil)
         #expect(try macSHA256(fixture.sourceDatabase()) == before)
         #expect(try await fixture.directory.legacyAdoption() == nil)
