@@ -74,20 +74,9 @@ extension PersistentTerminalHost: LANHostSessionSource {
         let attachment = try await local.attachPassive(id, expected: terminal)
         do {
             if let barrier = managedRemoteAttachBarrier { try await barrier(attachment) }
-            if let policy, let recordID {
-                // Local metadata can follow a HostID across restarts. A LAN attachment
-                // needs the exact executing generation and a fresh record after the route await.
-                let owner = HostReference(hostID: hostID, generation: generation)
-                let attempt = HostedTerminalReference(host: owner, terminalID: id)
-                guard policy.reference == owner,
-                      try await policy.route(recordID: recordID)?.current == attempt,
-                      let durable = try store.record(terminalID: id),
-                      durable.id == recordID, durable.generation == owner.generation,
-                      durable.terminal.id == id, durable.terminal.recordID == recordID,
-                      try !store.isAttemptTransferred(terminalID: id) else {
-                    throw LANGatewayError.sessionUnavailable
-                }
-            }
+            // Same exact executing-generation and fresh durable-attempt proof as
+            // the LAN preview, so both observation paths share one authority.
+            try await requireRemoteAttempt(recordID: recordID, for: id)
             guard !stopped else { throw LANGatewayError.sessionUnavailable }
         } catch {
             // The allocating terminal may already have left the Local registry.

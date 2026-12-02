@@ -204,6 +204,9 @@ public actor PersistentTerminalHost: TerminalHost {
     /// Controlled interleaving seam between the LAN attach's passive presenter
     /// and its final managed-owner recheck. It is inert unless a test installs it.
     var managedRemoteAttachBarrier: (@Sendable (TerminalAttachment) async throws -> Void)?
+    /// Controlled interleaving seam between a LAN preview's canonical screen read
+    /// and its final exact-attempt recheck. It is inert unless a test installs it.
+    var managedRemotePreviewBarrier: (@Sendable () async throws -> Void)?
     private var managedMutationValidationBarrier: (@Sendable () async -> Void)?
     private var managedFinalizationBarrier: (@Sendable (TerminalSessionID) async -> Void)?
     private var managedFinalizationWriteBarrier: (@Sendable () async -> Void)?
@@ -279,6 +282,11 @@ public actor PersistentTerminalHost: TerminalHost {
     /// and its final managed-owner recheck. It is inert unless a test installs it.
     func setManagedRemoteAttachBarrierForTesting(_ barrier: (@Sendable (TerminalAttachment) async throws -> Void)?) {
         managedRemoteAttachBarrier = barrier
+    }
+    /// Controlled interleaving seam between a LAN preview's canonical screen read
+    /// and its final exact-attempt recheck. It is inert unless a test installs it.
+    func setManagedRemotePreviewBarrierForTesting(_ barrier: (@Sendable () async throws -> Void)?) {
+        managedRemotePreviewBarrier = barrier
     }
 
     /// Controlled interleaving seam between managed ownership validation and the
@@ -1028,6 +1036,34 @@ public actor PersistentTerminalHost: TerminalHost {
         }
         try await validateManagedOwner(record.id, id)
     }
+    /// Exact durable-attempt proof shared by LAN attach and preview. Local
+    /// metadata may follow a HostID across restarts, so the looser
+    /// `requireManagedOwner` is not enough before terminal content is observed.
+    /// An unmanaged host has no durable attempt to prove.
+    func requireRemoteAttempt(recordID: SessionRecordID?,
+                              for id: TerminalSessionID) async throws {
+        guard let policy else { return }
+        guard let recordID else { throw TerminalHostError.unknownTerminal }
+        do {
+            // The durable record is read first: removing a live record is not a
+            // catalogue transaction, so its absence must fail as unknownTerminal
+            // rather than leak the directory's lower-level store error.
+            guard let durable = try store.record(terminalID: id),
+                  durable.id == recordID, durable.generation == generation,
+                  durable.terminal.id == id, durable.terminal.recordID == recordID,
+                  try !store.isAttemptTransferred(terminalID: id) else {
+                throw TerminalHostError.unknownTerminal
+            }
+            try await policy.validateCurrentAttempt(recordID: recordID,
+                                                    terminalID: id, generation: generation)
+        } catch let issue as TerminalHostError {
+            throw issue
+        } catch {
+            // A missing or re-owned route surfaces as the directory's lower-level
+            // error; remote observation only exposes an unavailable attempt.
+            throw TerminalHostError.unknownTerminal
+        }
+    }
 
     /// The owner observed the process end. That acknowledged outcome releases the
     /// directory slot; a storage failure remains visible on the retained record.
@@ -1724,10 +1760,22 @@ public actor PersistentTerminalHost: TerminalHost {
 
     func previewRemote(_ id: TerminalSessionID, lines: Int) async throws -> [String] {
         // The local preview has no managed-route requirement; LAN cannot use that fallback.
-        guard policy != nil, !stopped else { throw TerminalHostError.unknownTerminal }
-        try await requireManagedOwner(for: id)
+        guard policy != nil, !stopped,
+              let record = try known[id] ?? store.record(terminalID: id) else {
+            throw TerminalHostError.unknownTerminal
+        }
+        // A LAN reader proves the same exact executing generation and current
+        // durable attempt as passive attach, before it captures the screen.
+        try await requireRemoteAttempt(recordID: record.id, for: id)
         guard !stopped else { throw TerminalHostError.unknownTerminal }
-        return try await local.preview(id, lines: lines)
+        let text = try await local.preview(id, lines: lines)
+        // The record can be forgotten or its route re-owned while the canonical
+        // screen is read. Re-read the exact authority so a capture cannot outlive
+        // the durable attempt that authorized it.
+        if let barrier = managedRemotePreviewBarrier { try await barrier() }
+        try await requireRemoteAttempt(recordID: record.id, for: id)
+        guard !stopped else { throw TerminalHostError.unknownTerminal }
+        return text
     }
 
     public func attach(_ id: TerminalSessionID) async throws -> TerminalAttachment {

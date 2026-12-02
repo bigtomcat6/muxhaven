@@ -826,6 +826,48 @@ struct ManagedHostPolicyTests {
         }
     }
 
+    enum RemotePreviewAdmissionChange: CaseIterable, Sendable {
+        case transferred, missingRecord, staleRecord, wrongRouteGeneration
+    }
+
+    @Test(arguments: RemotePreviewAdmissionChange.allCases)
+    func remotePreviewRevalidatesExactAttemptAfterScreenCapture(change: RemotePreviewAdmissionChange) async throws {
+        let fixture = try await ManagedFixture.make()
+        defer { Task { await fixture.shutdown() } }
+        let created = try await fixture.host.create(fixture.spec, operationID: UUID())
+        let recordID = try #require(created.recordID)
+        // The preview must succeed when the durable attempt is unchanged.
+        let validLines = try await fixture.host.previewRemote(created.id, lines: 2)
+        #expect(validLines.count <= 2)
+        // A live record cannot be removed through the ordinary store boundary;
+        // an ended-and-retained attempt can, which is exactly the forgotten-record
+        // state this post-capture recheck must refuse.
+        if change == .missingRecord { try await fixture.host.terminateForQuit([created.id]) }
+        // Now mutate the durable state mid-capture and confirm the post-read
+        // recheck refuses to return content captured under a stale authority.
+        await fixture.host.setManagedRemotePreviewBarrierForTesting {
+            switch change {
+            case .transferred:
+                try fixture.store.markAttemptTransferred(recordID: recordID, terminalID: created.id,
+                                                        host: fixture.policy.reference)
+            case .missingRecord:
+                try fixture.store.remove(id: recordID)
+            case .staleRecord:
+                var record = try #require(try fixture.store.record(id: recordID))
+                record.generation = UUID()
+                try fixture.store.save(record)
+            case .wrongRouteGeneration:
+                try fixture.directoryRoot.executeSQL("""
+                    UPDATE routes SET generation = '\(UUID())' WHERE record_id = '\(recordID.rawValue)'
+                    """)
+            }
+        }
+        await #expect(throws: TerminalHostError.self) {
+            _ = try await fixture.host.previewRemote(created.id, lines: 2)
+        }
+        await fixture.host.setManagedRemotePreviewBarrierForTesting(nil)
+    }
+
     @Test func transferredAttemptRejectsSourceMutationAndForget() async throws {
         let fixture = try await ManagedFixture.make()
         defer { Task { await fixture.shutdown() } }
