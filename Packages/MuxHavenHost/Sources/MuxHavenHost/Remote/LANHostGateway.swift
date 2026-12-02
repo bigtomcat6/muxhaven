@@ -305,10 +305,14 @@ public actor LANHostGateway {
     private var stopped = false
     private var trustTask: Task<Void, Never>?
 
-    /// Service-facing entry for the owning Host and its durable trust store. The exact
-    /// owner is taken from the persistent Host; no active-pointer or catalogue lookup is
-    /// consulted. Tests use the internal initializer with synthetic sources/clocks.
-    public init(host: PersistentTerminalHost, trust: RemoteAccessStore) {
+    /// Service-facing entry for the owning Host and its durable trust store. The store must
+    /// positively prove this stable Host identity from its durable owner binding; a store
+    /// opened for another Host, or with no bound Host, is rejected before it can admit
+    /// peers. The exact owner generation is taken from the persistent Host; no active-pointer
+    /// or catalogue lookup is consulted. Tests use the internal initializer with synthetic
+    /// sources/clocks.
+    public init(host: PersistentTerminalHost, trust: RemoteAccessStore) throws {
+        try trust.verifyOwner(host.hostID)
         self.init(owner: HostReference(hostID: host.hostID, generation: host.generation),
                   trust: trust, coordinator: host.accessCoordinator, source: host,
                   clock: SystemLANGatewayClock())

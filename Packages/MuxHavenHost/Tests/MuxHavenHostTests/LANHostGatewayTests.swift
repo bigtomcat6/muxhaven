@@ -1931,6 +1931,30 @@ struct LANHostGatewayTests {
         await fixture.gateway.stop()
     }
 
+    /// Production construction must prove the durable store belongs to this exact stable
+    /// Host. A store opened for another Host, or with no durable owner binding, must never
+    /// be able to admit peers to this Host's sessions.
+    @Test func productionGatewayRequiresTrustStoreBoundToOwningHost() async throws {
+        let root = try trustTestDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessions = try SessionStore(directory: root.appendingPathComponent("sessions"))
+        let matching = try RemoteAccessStore(directory: root.appendingPathComponent("matching"),
+                                             expectedHostID: sessions.hostID)
+        let other = try RemoteAccessStore(directory: root.appendingPathComponent("other"),
+                                          expectedHostID: UUID())
+        let unbound = try RemoteAccessStore(directory: root.appendingPathComponent("unbound"))
+        let host = try PersistentTerminalHost(local: LocalTerminalHost(), store: sessions)
+        #expect(throws: RemoteAccessStoreError.hostChanged) {
+            _ = try LANHostGateway(host: host, trust: other)
+        }
+        #expect(throws: RemoteAccessStoreError.hostUnbound) {
+            _ = try LANHostGateway(host: host, trust: unbound)
+        }
+        let gateway = try LANHostGateway(host: host, trust: matching)
+        await gateway.stop()
+        await host.shutdown()
+    }
+
     private func waitForPending(_ fixture: GatewayFixture,
                                 channel: SyntheticGatewayChannel) async throws -> DeviceControlApproval {
         for _ in 0..<100 {

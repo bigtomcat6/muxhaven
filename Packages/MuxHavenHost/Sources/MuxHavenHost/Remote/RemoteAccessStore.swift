@@ -9,7 +9,7 @@ import MuxHavenIngress
 
 public enum RemoteAccessStoreError: Error, Equatable, Sendable {
     case unsafeLocation, unavailable, incompatibleSchema, invalidRecord, hostChanged, consumedAttempt, accessDisabled, capacityExceeded
-    case recoveryRequired, staleTenure
+    case recoveryRequired, staleTenure, hostUnbound
 }
 
 public enum RemoteAccessChange: Sendable, Equatable {
@@ -522,6 +522,17 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
         return closed || recoveryRequired || admission.withLock { $0.disabled }
     }
 
+    /// Proves this enrollment's durable owner binding names the given stable Host identity,
+    /// not a runtime generation. A store opened with no bound Host cannot prove ownership,
+    /// and a store bound to another Host must never authorize this Host's network peers.
+    /// The binding survives restart even when the opener supplies no `expectedHostID`.
+    public func verifyOwner(_ hostID: UUID) throws {
+        try locked {
+            guard let boundHostID else { throw RemoteAccessStoreError.hostUnbound }
+            guard boundHostID == hostID else { throw RemoteAccessStoreError.hostChanged }
+        }
+    }
+
     /// Writes the one-use clean-shutdown checkpoint and permanently closes this handle.
     /// The owner must already have stopped the listener and closed connections/leases.
     /// The host identity binds the checkpoint so another Host cannot consume it silently.
@@ -634,7 +645,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
             do { try validateFiles(); return try operation() }
             catch {
                 if let error = error as? RemoteAccessStoreError,
-                   [.hostChanged, .consumedAttempt, .accessDisabled, .recoveryRequired, .capacityExceeded].contains(error) {
+                   [.hostChanged, .hostUnbound, .consumedAttempt, .accessDisabled, .recoveryRequired, .capacityExceeded].contains(error) {
                     throw error
                 }
                 failClosed(); throw error

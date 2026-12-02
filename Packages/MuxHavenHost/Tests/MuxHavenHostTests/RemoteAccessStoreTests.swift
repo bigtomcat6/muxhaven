@@ -272,6 +272,26 @@ struct RemoteAccessStoreTests {
         }
     }
 
+    @Test func ownerBindingIsDurableAndRejectsUnboundOrDifferentHost() throws {
+        let unboundRoot = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: unboundRoot) }
+        let host = UUID(), other = UUID()
+        #expect(throws: RemoteAccessStoreError.hostUnbound) {
+            try RemoteAccessStore(directory: unboundRoot).verifyOwner(host)
+        }
+
+        let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try RemoteAccessStore(directory: root, expectedHostID: host)
+        try store.verifyOwner(host)
+        #expect(throws: RemoteAccessStoreError.hostChanged) { try store.verifyOwner(other) }
+        try store.cleanShutdown(hostID: host)
+
+        // The durable checkpoint, not the caller's expected Host, proves ownership after
+        // restart: this handle is opened without an expectedHostID.
+        let reopened = try RemoteAccessStore(directory: root)
+        try reopened.verifyOwner(host)
+        #expect(throws: RemoteAccessStoreError.hostChanged) { try reopened.verifyOwner(other) }
+    }
+
     @Test func uncleanTenureRequiresExplicitLocalRecovery() throws {
         let root = try trustTestDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let peer = try DeviceID(spkiSHA256: Data(repeating: 32, count: 32))
