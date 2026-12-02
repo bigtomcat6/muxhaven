@@ -124,6 +124,15 @@ public struct RemoteWireDecoder: Sendable {
     }
     public var bufferedByteCount: Int { header.count + body.count }
 
+    /// Switches the pinned envelope identity exactly once, after a verified hello has
+    /// established the Host-minted connection/generation. A client sends no other frame
+    /// before receiving that hello, so no already-buffered application frame can be
+    /// reinterpreted under the new identity.
+    public mutating func switchIdentity(connectionID: UUID, generation: UUID) {
+        guard !closed else { return }
+        identity = (connectionID, generation)
+    }
+
     public mutating func append(_ bytes: Data) throws -> [RemoteMessage] {
         guard !closed else { throw RemoteWireError.closed }
         do {

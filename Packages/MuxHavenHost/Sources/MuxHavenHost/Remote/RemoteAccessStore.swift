@@ -158,6 +158,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
     private var transitionDepth = 0
     private struct Admission {
         var denied: Set<DeviceID> = []
+        var revisions: [DeviceID: UInt64] = [:]
         var revoking = false
         var disabled = false
         var closing = false
@@ -421,6 +422,21 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
         }
     }
 
+    /// Complements the durable lookup without doing SQLite I/O on the transport queue.
+    /// A later fresh pairing restores trust, but never this connection's admission.
+    public func writeAdmission(for deviceID: DeviceID) -> LANGatewayWriteAdmission {
+        let revision = admission.withLock { $0.revisions[deviceID, default: 0] }
+        return { submit in
+            try self.admission.withLock { value in
+                guard !value.disabled, !value.closing, !value.denied.contains(deviceID),
+                      value.revisions[deviceID, default: 0] == revision else {
+                    throw LANTLSError.untrustedPeer
+                }
+                try submit()
+            }
+        }
+    }
+
     /// Only the local approval owner calls this with live TLS-bound evidence. A transaction
     /// consumes the attempt and grants one direction before any network acknowledgement.
     public func commitPairing(attemptID: UUID, peer: DeviceID, label: String) throws {
@@ -465,6 +481,7 @@ public final class RemoteAccessStore: TLSCurrentTrust, @unchecked Sendable {
             let admitted = admission.withLock { state -> Bool in
                 guard !state.disabled, !state.closing, !state.revoking else { return false }
                 state.denied.insert(id)
+                state.revisions[id, default: 0] &+= 1
                 state.revoking = true
                 return true
             }

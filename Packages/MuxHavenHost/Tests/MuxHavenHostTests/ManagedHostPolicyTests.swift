@@ -1,6 +1,7 @@
 #if canImport(Darwin)
 import Foundation
 import CSQLite
+import Synchronization
 import Testing
 import MuxHavenCore
 @testable import MuxHavenHost
@@ -776,6 +777,52 @@ struct ManagedHostPolicyTests {
         await #expect(throws: TerminalHostError.self) {
             _ = try await foreign.reserveCreate(recordID: SessionRecordID(), terminalID: TerminalSessionID(),
                                                 operationID: UUID())
+        }
+    }
+
+    enum RemoteAttachAdmissionChange: CaseIterable, Sendable {
+        case transferred, missingRecord, staleRecord, wrongRouteGeneration, removedTerminal
+    }
+
+    @Test(arguments: RemoteAttachAdmissionChange.allCases)
+    func remotePassiveAttachRevalidatesManagedOwnerAfterPassiveAllocation(change: RemoteAttachAdmissionChange) async throws {
+        let fixture = try await ManagedFixture.make()
+        defer { Task { await fixture.shutdown() } }
+        let created = try await fixture.host.create(fixture.spec, operationID: UUID())
+        let recordID = try #require(created.recordID)
+        if change == .missingRecord || change == .removedTerminal {
+            try await fixture.host.terminateForQuit([created.id])
+        }
+        let terminal = try #require(try await fixture.local.remoteControlTerminal(created.id) as? HostedTerminal)
+        let pending = Mutex<TerminalAttachment?>(nil)
+        await fixture.host.setManagedRemoteAttachBarrierForTesting { attachment in
+            #expect(terminal.withStateForTesting { $0.attachments[attachment.id]?.passive == true })
+            switch change {
+            case .transferred, .removedTerminal:
+                try fixture.store.markAttemptTransferred(recordID: recordID, terminalID: created.id,
+                                                        host: fixture.policy.reference)
+                if change == .removedTerminal { try await fixture.local.forget(created.id) }
+            case .missingRecord:
+                try fixture.store.remove(id: recordID)
+            case .staleRecord:
+                var record = try #require(try fixture.store.record(id: recordID))
+                record.generation = UUID()
+                try fixture.store.save(record)
+            case .wrongRouteGeneration:
+                try fixture.directoryRoot.executeSQL("""
+                    UPDATE routes SET generation = '\(UUID())' WHERE record_id = '\(recordID.rawValue)'
+                    """)
+            }
+            // Keep the stream alive so its termination callback cannot mask a missed detach.
+            pending.withLock { $0 = attachment }
+        }
+        await #expect(throws: LANGatewayError.sessionUnavailable) {
+            _ = try await fixture.host.attachRemote(created.id)
+        }
+        await fixture.host.setManagedRemoteAttachBarrierForTesting(nil)
+        let attachment = try #require(pending.withLock { $0 })
+        withExtendedLifetime(attachment) {
+            #expect(terminal.withStateForTesting { $0.attachments[attachment.id] == nil })
         }
     }
 

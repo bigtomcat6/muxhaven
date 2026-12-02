@@ -10,7 +10,17 @@ struct LocalOwnerContext: Sendable {
 }
 
 fileprivate final class HostPeerLifetime: Sendable {
-    let closed = Mutex(false)
+    struct Liveness {
+        let now: @Sendable () -> ContinuousClock.Instant
+        var deadline: ContinuousClock.Instant
+    }
+    struct State {
+        var closed = false
+        var liveness: Liveness?
+
+        var admitsWork: Bool { !closed && (liveness.map { $0.now() < $0.deadline } ?? true) }
+    }
+    let state = Mutex(State())
 }
 
 /// Authentication capability, never decoded from client role or identity fields.
@@ -44,11 +54,20 @@ struct HostPeer: Sendable {
 
     static func authenticatedTLS(channel: TLSChannel,
                                  trust: any TLSCurrentTrust) throws -> Self {
-        guard channel.peer.tlsVersion == 0x0304, !channel.peer.earlyDataAccepted,
-              try trust.isCurrentlyTrusted(channel.peer.deviceID) else {
+        return try authenticatedTLS(evidence: channel.peer, trust: trust)
+    }
+
+    /// Transport-boundary entry for an injected channel abstraction. `evidence` must be the
+    /// verifier-produced TLS 1.3 evidence, never a value decoded from an application frame;
+    /// `TLSPeerEvidence` has no public initializer, so only this module and its tests can
+    /// construct one. The trust lookup is repeated on every later admission.
+    static func authenticatedTLS(evidence: TLSPeerEvidence,
+                                 trust: any TLSCurrentTrust) throws -> Self {
+        guard evidence.tlsVersion == 0x0304, !evidence.earlyDataAccepted,
+              try trust.isCurrentlyTrusted(evidence.deviceID) else {
             throw RemoteControlAccessError.denied
         }
-        return Self(connectionID: UUID(), deviceID: channel.peer.deviceID, trust: trust)
+        return Self(connectionID: UUID(), deviceID: evidence.deviceID, trust: trust)
     }
 
     #if DEBUG
@@ -67,7 +86,50 @@ struct HostPeer: Sendable {
         return LocalOwnerContext(peer: self)
     }
 
-    fileprivate var isClosed: Bool { lifetime.closed.withLock { $0 } }
+    var admitsWork: Bool {
+        lifetime.state.withLock { $0.admitsWork }
+    }
+
+    fileprivate func withOpenAdmission(_ submit: () throws -> Void) throws {
+        try lifetime.state.withLock { value in
+            guard value.admitsWork else { throw RemoteControlAccessError.stale }
+            try submit()
+        }
+    }
+
+    @discardableResult
+    func closeAdmission() -> Bool {
+        lifetime.state.withLock { value in
+            guard !value.closed else { return false }
+            value.closed = true
+            value.liveness = nil
+            return true
+        }
+    }
+
+    func startLiveness(now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        lifetime.state.withLock { value in
+            guard !value.closed else { return }
+            value.liveness = .init(now: now, deadline: now() + Self.livenessWindow)
+        }
+    }
+
+    var livenessDeadline: ContinuousClock.Instant? {
+        lifetime.state.withLock { $0.liveness?.deadline }
+    }
+
+    func refreshLiveness() -> Bool {
+        lifetime.state.withLock { value in
+            guard var liveness = value.liveness else { return false }
+            let instant = liveness.now()
+            guard instant < liveness.deadline else { return false }
+            liveness.deadline = instant + Self.livenessWindow
+            value.liveness = liveness
+            return true
+        }
+    }
+
+    private static let livenessWindow = Duration.seconds(Int64(RemoteProtocolLimits.heartbeatTimeout))
 }
 
 /// The narrow PTY boundary used for admitted input. The Host still owns the
@@ -76,7 +138,8 @@ protocol RemoteControlTerminal: Sendable {
     var terminalID: TerminalSessionID { get }
     var isLive: Bool { get }
     func detach(_ id: UUID)
-    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool)
+    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool,
+                             admitsRemoteInput: (@Sendable () -> Bool)?)
     func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
                            completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws
 }
@@ -100,8 +163,12 @@ actor HostAccessCoordinator {
         let controlling: Bool
         let grant: ControlGrant?
         var requestID: UUID?
+        /// The peer's original request envelope for an approval grant. The coordinator
+        /// captures it with the pending request so a grant can never borrow a newer ask.
+        var requestEnvelopeID: UUID?
         var failure: RemoteConnectionFailure?
         var connectionClosed = false
+        var voluntaryLoss = false
     }
 
     struct PendingApproval: Sendable, Equatable {
@@ -119,6 +186,13 @@ actor HostAccessCoordinator {
         let peer: HostPeer
         let terminalID: TerminalSessionID
         let target: (any RemoteControlTerminal)?
+        var supersededGrants: [ControlGrant] = []
+
+        mutating func rememberSuperseded(_ grant: ControlGrant) {
+            // Bound release history to this attachment lifetime; evicted grants fail closed.
+            if supersededGrants.count == 8 { supersededGrants.removeFirst() }
+            supersededGrants.append(grant)
+        }
     }
 
     private struct Controller {
@@ -131,6 +205,9 @@ actor HostAccessCoordinator {
     private struct Pending {
         let request: ControlRequest
         let deadline: ContinuousClock.Instant
+        /// Captured before the approval is published, so an immediate local approval
+        /// still answers the exact peer envelope instead of a later request.
+        let requestEnvelopeID: UUID
     }
 
     let owner: HostReference
@@ -140,7 +217,8 @@ actor HostAccessCoordinator {
     private var pending: [UUID: Pending] = [:]
     private var peers: [UUID: HostPeer] = [:]
     private var invalidated = false
-    private var sharing = false
+    private let remoteViewEnabled = Mutex(false)
+    private var sharing: Bool { remoteViewEnabled.withLock { $0 } }
     private var ownerSubscribers: [UUID: OwnerSubscriber] = [:]
     private var expiryTask: Task<Void, Never>?
     private var listeners: [UUID: AsyncStream<ControlChange>.Continuation] = [:]
@@ -200,6 +278,24 @@ actor HostAccessCoordinator {
 
     // MARK: - Attachments and control
 
+    /// Register the authenticated transport at hello, even if it never attaches.
+    func registerRemotePeer(_ peer: HostPeer) throws -> AsyncStream<ControlChange> {
+        guard peer.deviceID != nil else { throw RemoteControlAccessError.denied }
+        try validate(peer)
+        try rememberPeer(peer)
+        return changes()
+    }
+
+    private func rememberPeer(_ peer: HostPeer) throws {
+        guard peers[peer.nonce] == nil else { return }
+        if peer.deviceID != nil {
+            guard peers.values.filter({ $0.deviceID != nil }).count < RemoteProtocolLimits.maximumClients else {
+                throw RemoteControlAccessError.capacity
+            }
+        }
+        peers[peer.nonce] = peer
+    }
+
     /// Registers an attachment created by the owner. The engine has already
     /// validated the managed owner route before this call.
     func register(peer: HostPeer, terminalID: TerminalSessionID, attachmentID: UUID,
@@ -218,14 +314,7 @@ actor HostAccessCoordinator {
     private func register(peer: HostPeer, terminalID: TerminalSessionID,
                           attachmentID: UUID, target: (any RemoteControlTerminal)?,
                           live: Bool) throws -> Bool {
-        if peers[peer.nonce] == nil {
-            if peer.deviceID != nil {
-                guard peers.values.filter({ $0.deviceID != nil }).count < RemoteProtocolLimits.maximumClients else {
-                    throw RemoteControlAccessError.capacity
-                }
-            }
-            peers[peer.nonce] = peer
-        }
+        try rememberPeer(peer)
         if peer.deviceID != nil {
             guard attachments.values.filter({ $0.peer.nonce == peer.nonce }).count
                     < RemoteProtocolLimits.maximumAttachmentsPerClient else {
@@ -246,21 +335,22 @@ actor HostAccessCoordinator {
         return controllers[terminalID]?.attachment == attachmentID
     }
 
-    func detach(peer: HostPeer, attachmentID: UUID) {
+    func detach(peer: HostPeer, attachmentID: UUID, voluntary: Bool = false) {
         guard attachments[attachmentID]?.peer.nonce == peer.nonce else { return }
-        removeAttachment(attachmentID)
+        removeAttachment(attachmentID, cancelTerminalRequests: peer.deviceID == nil,
+                         voluntary: voluntary)
         publishStatus()
     }
 
     func isControlling(peer: HostPeer, attachmentID: UUID) -> Bool {
-        guard !invalidated, !peer.isClosed,
+        guard !invalidated, peer.admitsWork,
               let attachment = attachments[attachmentID],
               attachment.peer.nonce == peer.nonce else { return false }
         return controllers[attachment.terminalID]?.attachment == attachmentID
     }
 
     func controllingAttachment(peer: HostPeer, terminalID: TerminalSessionID) -> UUID? {
-        guard !invalidated, !peer.isClosed,
+        guard !invalidated, peer.admitsWork,
               let controller = controllers[terminalID],
               let attachment = attachments[controller.attachment],
               attachment.peer.nonce == peer.nonce,
@@ -273,7 +363,7 @@ actor HostAccessCoordinator {
     /// opened before a reclaim and re-grant of the same attachment.
     func controlEpoch(peer: HostPeer, terminalID: TerminalSessionID,
                       attachmentID: UUID) -> UUID? {
-        guard !invalidated, !peer.isClosed,
+        guard !invalidated, peer.admitsWork,
               let attachment = attachments[attachmentID],
               attachment.peer.nonce == peer.nonce,
               attachment.terminalID == terminalID,
@@ -282,7 +372,12 @@ actor HostAccessCoordinator {
         return controller.epoch
     }
 
-    func requestControl(peer: HostPeer, attachmentID: UUID) throws -> ControlRequest {
+    /// `requestEnvelopeID` is the peer's original ask envelope on its authenticated
+    /// connection. It is stored with the pending request before the local approval is
+    /// published, so the eventual grant can echo exactly that ask. Correlation is never
+    /// inferred from the attachment, a later request, the grant epoch or a Host-minted ID.
+    func requestControl(peer: HostPeer, attachmentID: UUID,
+                        requestEnvelopeID: UUID) throws -> ControlRequest {
         try validate(peer)
         guard let deviceID = peer.deviceID,
               let attachment = attachments[attachmentID],
@@ -306,7 +401,8 @@ actor HostAccessCoordinator {
             attachmentID: attachmentID)
         pending[request.id] = Pending(
             request: request,
-            deadline: now() + .seconds(RemoteProtocolLimits.controlRequestLifetime))
+            deadline: now() + .seconds(RemoteProtocolLimits.controlRequestLifetime),
+            requestEnvelopeID: requestEnvelopeID)
         publishStatus()
         return request
     }
@@ -334,7 +430,8 @@ actor HostAccessCoordinator {
             publishStatus()
             throw RemoteControlAccessError.stale
         }
-        try transfer(attachment.terminalID, to: value.request.attachmentID)
+        try transfer(attachment.terminalID, to: value.request.attachmentID,
+                     requestEnvelopeID: value.requestEnvelopeID)
         pending.removeValue(forKey: requestID)
         resolvePending(approving: value.request.attachmentID) {
             $0.session.terminalID == attachment.terminalID
@@ -422,7 +519,7 @@ actor HostAccessCoordinator {
             // A reviewed publication fence rejects admission without revoking
             // the grant; the same control becomes writable when it finishes.
             if error is SourceEndAdmissionFailure { throw error }
-            invalidate(terminalID: attachment.terminalID, epoch: grant.epoch)
+            invalidate(terminalID: attachment.terminalID, epoch: grant.epoch, cancelRequests: false)
             throw error
         }
         return sequence
@@ -467,6 +564,31 @@ actor HostAccessCoordinator {
         }
     }
 
+    /// Release only the exact current grant. An exact grant replaced by reapproval
+    /// on this live attachment can be acknowledged without releasing anything.
+    func release(peer: HostPeer, grant: ControlGrant) throws {
+        try validateRemoteView(peer)
+        guard let deviceID = peer.deviceID,
+              deviceID == grant.deviceID,
+              peer.connectionID == grant.connectionID,
+              grant.generation == owner.generation,
+              grant.session.hostID == owner.hostID,
+              let attachment = attachments[grant.attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.terminalID == grant.session.terminalID else {
+            throw RemoteControlAccessError.stale
+        }
+        guard controllers[attachment.terminalID]?.grant == grant else {
+            guard attachment.supersededGrants.contains(grant),
+                  attachment.target?.isLive == true else {
+                throw RemoteControlAccessError.stale
+            }
+            return
+        }
+        clear(attachment.terminalID, cancelRequests: false, voluntary: true)
+        publishStatus()
+    }
+
     private func validateGrant(peer: HostPeer, grant: ControlGrant,
                                sequence: UInt64) throws -> Attachment {
         try validate(peer)
@@ -493,10 +615,7 @@ actor HostAccessCoordinator {
     // MARK: - Revocation and lifecycle
 
     func disconnect(peer: HostPeer) {
-        let wasClosed = peer.lifetime.closed.withLock { value in
-            let old = value; value = true; return old
-        }
-        if !wasClosed, peer.deviceID != nil {
+        if peer.closeAdmission(), peer.deviceID != nil {
             emit(ControlChange(connectionID: peer.connectionID, attachmentID: UUID(),
                                controlling: false, grant: nil, connectionClosed: true))
         }
@@ -506,7 +625,7 @@ actor HostAccessCoordinator {
             ownerSubscribers.removeValue(forKey: id)
         }
         for id in attachments.filter({ $0.value.peer.nonce == peer.nonce }).map(\.key) {
-            removeAttachment(id)
+            removeAttachment(id, cancelTerminalRequests: peer.deviceID == nil)
         }
         publishStatus()
     }
@@ -518,6 +637,7 @@ actor HostAccessCoordinator {
     }
 
     func invalidateGeneration() {
+        remoteViewEnabled.withLock { $0 = false }
         invalidated = true
         for peer in Array(peers.values) { disconnect(peer: peer) }
         for id in Array(attachments.keys) { removeAttachment(id) }
@@ -533,8 +653,22 @@ actor HostAccessCoordinator {
 
     // MARK: - Validation helpers
 
+    func validateRemoteView(_ peer: HostPeer) throws {
+        guard peer.deviceID != nil, peers[peer.nonce] != nil else { throw RemoteControlAccessError.stale }
+        try validate(peer)
+    }
+
+    /// Only a nonblocking transport submission runs under these fences. A retired
+    /// peer's admission is closed before removal, so re-enable cannot revive it.
+    nonisolated func withRemoteViewAdmission(_ peer: HostPeer, _ submit: () throws -> Void) throws {
+        try remoteViewEnabled.withLock { enabled in
+            guard enabled else { throw RemoteControlAccessError.denied }
+            try peer.withOpenAdmission(submit)
+        }
+    }
+
     func validate(_ peer: HostPeer) throws {
-        guard !invalidated, !peer.isClosed else { throw RemoteControlAccessError.stale }
+        guard !invalidated, peer.admitsWork else { throw RemoteControlAccessError.stale }
         if let device = peer.deviceID {
             guard sharing, let trust = peer.trust,
                   try trust.isCurrentlyTrusted(device) else {
@@ -548,10 +682,12 @@ actor HostAccessCoordinator {
         try validate(owner.peer)
     }
 
-    private func removeAttachment(_ id: UUID) {
+    private func removeAttachment(_ id: UUID, cancelTerminalRequests: Bool = true,
+                                  voluntary: Bool = false) {
         guard let attachment = attachments[id] else { return }
         if controllers[attachment.terminalID]?.attachment == id {
-            clear(attachment.terminalID)
+            clear(attachment.terminalID, cancelRequests: cancelTerminalRequests,
+                  voluntary: voluntary)
         }
         attachments.removeValue(forKey: id)
         attachment.target?.detach(id)
@@ -559,7 +695,7 @@ actor HostAccessCoordinator {
     }
 
     private func clear(_ terminalID: TerminalSessionID,
-                       cancelRequests: Bool = true) {
+                       cancelRequests: Bool = true, voluntary: Bool = false) {
         guard let previous = controllers.removeValue(forKey: terminalID) else {
             if cancelRequests { resolvePending { $0.session.terminalID == terminalID } }
             return
@@ -569,16 +705,24 @@ actor HostAccessCoordinator {
             // the revoked epoch are discarded; an active kernel write reports
             // its own result and is never replayed.
             attachment.target?.controlInputBarrier(
-                epoch: nil, attachment: nil, bounded: true)
+                epoch: nil, attachment: nil, bounded: true, admitsRemoteInput: nil)
             emit(ControlChange(connectionID: attachment.peer.connectionID,
                                attachmentID: previous.attachment,
-                               controlling: false, grant: nil))
+                               controlling: false, grant: nil, voluntaryLoss: voluntary))
         }
         if cancelRequests { resolvePending { $0.session.terminalID == terminalID } }
     }
 
-    private func transfer(_ terminalID: TerminalSessionID, to targetID: UUID?) throws {
-        if let targetID, controllers[terminalID]?.attachment == targetID {
+    private func transfer(_ terminalID: TerminalSessionID, to targetID: UUID?,
+                          requestEnvelopeID: UUID? = nil) throws {
+        // A local takeover or reclaim of the attachment that already controls keeps its
+        // epoch. Every remotely requested approval mints a fresh epoch, even on the same
+        // attachment, so a delayed release of the superseded grant cannot match the
+        // controller that replaced it.
+        let reapproving = requestEnvelopeID != nil
+            && targetID != nil
+            && controllers[terminalID]?.attachment == targetID
+        if !reapproving, let targetID, controllers[terminalID]?.attachment == targetID {
             resolvePending(approving: targetID) { $0.session.terminalID == terminalID }
             publishStatus()
             return
@@ -590,7 +734,9 @@ actor HostAccessCoordinator {
                 throw RemoteControlAccessError.stale
             }
         }
-        clear(terminalID, cancelRequests: false)
+        if !reapproving {
+            clear(terminalID, cancelRequests: false)
+        }
         resolvePending(approving: targetID) { $0.session.terminalID == terminalID }
         guard let targetID, let attachment = attachments[targetID] else {
             publishStatus()
@@ -605,20 +751,26 @@ actor HostAccessCoordinator {
                          attachmentID: targetID, epoch: epoch,
                          permissions: .all, nextInputSequence: 1)
         }
+        let peer = attachment.peer
+        let admission: (@Sendable () -> Bool)? = grant == nil ? nil : { @Sendable in peer.admitsWork }
         attachment.target?.controlInputBarrier(
             epoch: epoch, attachment: targetID,
-            bounded: attachment.peer.deviceID != nil)
+            bounded: grant != nil, admitsRemoteInput: admission)
+        if reapproving, let previous = controllers[terminalID]?.grant {
+            attachments[targetID]?.rememberSuperseded(previous)
+        }
         controllers[terminalID] = Controller(
             attachment: targetID, epoch: epoch, grant: grant,
             sequence: grant == nil ? 0 : 1)
         emit(ControlChange(connectionID: attachment.peer.connectionID,
-                           attachmentID: targetID, controlling: true, grant: grant))
+                           attachmentID: targetID, controlling: true, grant: grant,
+                           requestEnvelopeID: requestEnvelopeID))
         publishStatus()
     }
 
-    private func invalidate(terminalID: TerminalSessionID, epoch: UUID) {
+    private func invalidate(terminalID: TerminalSessionID, epoch: UUID, cancelRequests: Bool = true) {
         guard controllers[terminalID]?.epoch == epoch else { return }
-        clear(terminalID)
+        clear(terminalID, cancelRequests: cancelRequests)
         publishStatus()
     }
 
@@ -742,7 +894,7 @@ actor HostAccessCoordinator {
     }
 
     private func applySharing(_ enabled: Bool) {
-        sharing = enabled
+        remoteViewEnabled.withLock { $0 = enabled }
         if !enabled {
             for peer in Array(peers.values) where peer.deviceID != nil {
                 disconnect(peer: peer)

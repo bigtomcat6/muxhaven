@@ -279,6 +279,10 @@ public final class TLSChannel: Sendable {
     }
 
     public func write(_ bytes: Data) async throws {
+        try await write(bytes, admitting: { try $0() })
+    }
+
+    public func write(_ bytes: Data, admitting: @escaping LANGatewayWriteAdmission) async throws {
         guard bytes.count <= 1_048_576 else { throw LANTLSError.invalidSize }
         let state = transport
         try await withTaskCancellationHandler {
@@ -287,13 +291,17 @@ public final class TLSChannel: Sendable {
                 state.queue.async {
                     guard state.ready, !state.closed else { continuation.resume(throwing: LANTLSError.closed); return }
                     guard state.writeContinuation == nil else { continuation.resume(throwing: LANTLSError.busy); return }
-                    state.writeContinuation = continuation
-                    state.connection.send(content: bytes, completion: .contentProcessed { error in
-                        guard let continuation = state.writeContinuation else { return }
-                        state.writeContinuation = nil
-                        if let error { continuation.resume(throwing: error); state.finish(error) }
-                        else { continuation.resume() }
-                    })
+                    do {
+                        try admitting {
+                            state.writeContinuation = continuation
+                            state.connection.send(content: bytes, completion: .contentProcessed { error in
+                                guard let continuation = state.writeContinuation else { return }
+                                state.writeContinuation = nil
+                                if let error { continuation.resume(throwing: error); state.finish(error) }
+                                else { continuation.resume() }
+                            })
+                        }
+                    } catch { continuation.resume(throwing: error) }
                 }
             }
         } onCancel: { state.queue.async { state.finish(CancellationError()) } }

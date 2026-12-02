@@ -201,6 +201,9 @@ public actor PersistentTerminalHost: TerminalHost {
     }
     var pendingImportPublications: [TerminalSessionID: PendingImportPublication] = [:]
     var managedInitialPublicationBarrier: (@Sendable () async -> Void)?
+    /// Controlled interleaving seam between the LAN attach's passive presenter
+    /// and its final managed-owner recheck. It is inert unless a test installs it.
+    var managedRemoteAttachBarrier: (@Sendable (TerminalAttachment) async throws -> Void)?
     private var managedMutationValidationBarrier: (@Sendable () async -> Void)?
     private var managedFinalizationBarrier: (@Sendable (TerminalSessionID) async -> Void)?
     private var managedFinalizationWriteBarrier: (@Sendable () async -> Void)?
@@ -271,6 +274,11 @@ public actor PersistentTerminalHost: TerminalHost {
     /// regressions. It is inert unless a test installs it.
     func setManagedInitialPublicationBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
         managedInitialPublicationBarrier = barrier
+    }
+    /// Controlled interleaving seam between the LAN attach's passive presenter
+    /// and its final managed-owner recheck. It is inert unless a test installs it.
+    func setManagedRemoteAttachBarrierForTesting(_ barrier: (@Sendable (TerminalAttachment) async throws -> Void)?) {
+        managedRemoteAttachBarrier = barrier
     }
 
     /// Controlled interleaving seam between managed ownership validation and the
@@ -1712,6 +1720,14 @@ public actor PersistentTerminalHost: TerminalHost {
     func remoteControlTerminal(_ id: TerminalSessionID) async throws -> any RemoteControlTerminal {
         try await requireManagedOwner(for: id)
         return try await local.remoteControlTerminal(id)
+    }
+
+    func previewRemote(_ id: TerminalSessionID, lines: Int) async throws -> [String] {
+        // The local preview has no managed-route requirement; LAN cannot use that fallback.
+        guard policy != nil, !stopped else { throw TerminalHostError.unknownTerminal }
+        try await requireManagedOwner(for: id)
+        guard !stopped else { throw TerminalHostError.unknownTerminal }
+        return try await local.preview(id, lines: lines)
     }
 
     public func attach(_ id: TerminalSessionID) async throws -> TerminalAttachment {

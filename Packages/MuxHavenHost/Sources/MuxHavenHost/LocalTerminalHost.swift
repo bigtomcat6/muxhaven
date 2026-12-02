@@ -3139,6 +3139,18 @@ public actor LocalTerminalHost: TerminalHost {
         defer { pendingAttachments -= 1 }
         return try await terminal(id).attachAwaitingPresentation(openCodeNativeTabsRevision: openCodeNativeTabsRevision)
     }
+
+    /// Network-read-only attachment for the LAN gateway. The terminal still owns its
+    /// PTY, grid and metadata; this attachment only observes canonical presentation.
+    func attachPassive(_ id: TerminalSessionID, expected: HostedTerminal) throws -> TerminalAttachment {
+        guard !retirementGate else {
+            throw TerminalHostError.launchFailed(HostLifecycleIssue.cleanupIncomplete.rawValue)
+        }
+        guard try terminal(id) === expected else { throw TerminalHostError.unknownTerminal }
+        pendingAttachments += 1
+        defer { pendingAttachments -= 1 }
+        return expected.attachPassive()
+    }
     public func performOpenCodeTabOperation(_ id: TerminalSessionID, attachmentID: UUID, bridgeID: UUID,
                                             layoutGeneration: UInt64, operation: OpenCodeTabOperation) async throws {
         try Task.checkCancellation()

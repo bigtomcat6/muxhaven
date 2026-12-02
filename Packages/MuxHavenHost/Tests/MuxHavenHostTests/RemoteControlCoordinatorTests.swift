@@ -46,10 +46,10 @@ struct RemoteControlCoordinatorTests {
             attachmentID: remoteAttachment, target: fixture.target) == false)
 
         let request = try await fixture.coordinator.requestControl(
-            peer: fixture.remote, attachmentID: remoteAttachment)
+            peer: fixture.remote, attachmentID: remoteAttachment, requestEnvelopeID: UUID())
         await #expect(throws: RemoteControlAccessError.self) {
             _ = try await fixture.coordinator.requestControl(
-                peer: fixture.remote, attachmentID: remoteAttachment)
+                peer: fixture.remote, attachmentID: remoteAttachment, requestEnvelopeID: UUID())
         }
         let status = try await fixture.coordinator.status(owner: fixture.owner)
         #expect(status.pendingControl.count == 1)
@@ -100,6 +100,110 @@ struct RemoteControlCoordinatorTests {
         #expect(fixture.target.live)
     }
 
+    @Test func approvalEventCarriesTheEnvelopeCapturedWithThePendingRequest() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+        let stream = await fixture.coordinator.changes()
+        var changes = stream.makeAsyncIterator()
+        let envelope = UUID()
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: envelope)
+        // Approve before draining the change stream: the pending record itself must
+        // already hold the peer envelope, not a value captured after publication.
+        let grant = try await fixture.coordinator.approve(
+            requestID: request.id, owner: fixture.owner)
+        var observed: HostAccessCoordinator.ControlChange?
+        while let change = await changes.next() {
+            if change.grant == grant {
+                observed = change
+                break
+            }
+        }
+        #expect(observed?.requestEnvelopeID == envelope)
+        #expect(observed?.requestEnvelopeID != request.id)
+    }
+
+    /// A second approved ask for the attachment that already controls mints a fresh epoch
+    /// through the same admission barrier. Only the exact superseded grant's release is a
+    /// no-op; it cannot touch the current controller or admit input.
+    @Test func reapprovalOfAControllingAttachmentMintsANewEpochAndIgnoresTheOldRelease() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+
+        let firstEnvelope = UUID()
+        let first = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: firstEnvelope)
+        let firstGrant = try await fixture.coordinator.approve(
+            requestID: first.id, owner: fixture.owner)
+
+        let stream = await fixture.coordinator.changes()
+        var changes = stream.makeAsyncIterator()
+        let secondEnvelope = UUID()
+        let second = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: secondEnvelope)
+        let secondGrant = try await fixture.coordinator.approve(
+            requestID: second.id, owner: fixture.owner)
+
+        #expect(secondGrant.epoch != firstGrant.epoch)
+        #expect(secondGrant.deviceID == firstGrant.deviceID)
+        #expect(secondGrant.connectionID == firstGrant.connectionID)
+        #expect(secondGrant.generation == firstGrant.generation)
+        #expect(secondGrant.session == firstGrant.session)
+        #expect(secondGrant.attachmentID == attachment)
+        #expect(secondGrant.nextInputSequence == 1)
+        #expect(fixture.target.controlEpochs == [firstGrant.epoch, secondGrant.epoch])
+
+        var echoed: HostAccessCoordinator.ControlChange?
+        while let change = await changes.next() {
+            if change.grant == secondGrant { echoed = change; break }
+        }
+        #expect(echoed?.requestEnvelopeID == secondEnvelope)
+        #expect(echoed?.requestEnvelopeID != firstEnvelope)
+
+        try await fixture.coordinator.release(peer: fixture.remote, grant: firstGrant)
+        let unknown = ControlGrant(
+            deviceID: firstGrant.deviceID, connectionID: firstGrant.connectionID,
+            generation: firstGrant.generation, session: firstGrant.session,
+            attachmentID: firstGrant.attachmentID, epoch: firstGrant.epoch,
+            permissions: firstGrant.permissions, nextInputSequence: 2)
+        await #expect(throws: RemoteControlAccessError.stale) {
+            try await fixture.coordinator.release(peer: fixture.remote, grant: unknown)
+        }
+        #expect(await fixture.coordinator.isControlling(
+            peer: fixture.remote, attachmentID: attachment))
+        let status = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(status.activeControllers.map(\.identity.epoch) == [secondGrant.epoch])
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: firstGrant, sequence: 1,
+                event: .input(Data([66])))
+        }
+        #expect(try await fixture.coordinator.submit(
+            peer: fixture.remote, grant: secondGrant, sequence: 1,
+            event: .input(Data([65]))) == 1)
+        #expect(fixture.target.inputs == [[65]])
+
+        for _ in 0..<8 {
+            let request = try await fixture.coordinator.requestControl(
+                peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: UUID())
+            _ = try await fixture.coordinator.approve(requestID: request.id, owner: fixture.owner)
+        }
+        try await fixture.coordinator.release(peer: fixture.remote, grant: secondGrant)
+        await #expect(throws: RemoteControlAccessError.stale) {
+            try await fixture.coordinator.release(peer: fixture.remote, grant: firstGrant)
+        }
+    }
+
     @Test func sameTerminalIDOnANewOwnerGenerationCannotInheritControl() async throws {
         let old = try await ControlFixture.make()
         defer { old.finish() }
@@ -109,7 +213,7 @@ struct RemoteControlCoordinatorTests {
             peer: old.remote, terminalID: old.target.terminalID,
             attachmentID: oldAttachment, target: old.target)
         let request = try await old.coordinator.requestControl(
-            peer: old.remote, attachmentID: oldAttachment)
+            peer: old.remote, attachmentID: oldAttachment, requestEnvelopeID: UUID())
         let oldGrant = try await old.coordinator.approve(
             requestID: request.id, owner: old.owner)
 
@@ -157,7 +261,7 @@ struct RemoteControlCoordinatorTests {
             peer: fixture.remote, terminalID: fixture.target.terminalID,
             attachmentID: attachment, target: fixture.target)
         let request = try await fixture.coordinator.requestControl(
-            peer: fixture.remote, attachmentID: attachment)
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: UUID())
         #expect(try await fixture.coordinator.status(owner: fixture.owner)
             .pendingControl.count == 1)
 
@@ -184,7 +288,7 @@ struct RemoteControlCoordinatorTests {
             attachmentID: remoteAttachment, target: fixture.target) == false)
 
         let request = try await fixture.coordinator.requestControl(
-            peer: fixture.remote, attachmentID: remoteAttachment)
+            peer: fixture.remote, attachmentID: remoteAttachment, requestEnvelopeID: UUID())
         let status = try await fixture.coordinator.status(owner: fixture.owner)
         #expect(status.pendingControl.first?.currentController?.deviceID == nil)
         #expect(status.pendingControl.first?.currentController?.attachmentID == localAttachment)
@@ -238,7 +342,7 @@ struct RemoteControlCoordinatorTests {
             peer: remote, terminalID: attachment.terminalID,
             attachmentID: remoteAttachment, target: terminal) == false)
         let request = try await coordinator.requestControl(
-            peer: remote, attachmentID: remoteAttachment)
+            peer: remote, attachmentID: remoteAttachment, requestEnvelopeID: UUID())
         let grant = try await coordinator.approve(
             requestID: request.id, owner: owner)
 
@@ -271,7 +375,7 @@ struct RemoteControlCoordinatorTests {
             peer: fixture.remote, terminalID: fixture.target.terminalID,
             attachmentID: attachment, target: fixture.target)
         let request = try await fixture.coordinator.requestControl(
-            peer: fixture.remote, attachmentID: attachment)
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: UUID())
         let grant = try await fixture.coordinator.approve(
             requestID: request.id, owner: fixture.owner)
 
@@ -482,6 +586,36 @@ struct RemoteControlCoordinatorTests {
             peer: fixture.remote, terminalID: fixture.target.terminalID) == nil)
     }
 
+    @Test func disconnectLeavesAnotherPeersPendingApprovalOnTheSameTerminal() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let coordinator = fixture.coordinator
+        let terminalID = fixture.target.terminalID
+        let retiring = UUID()
+        _ = try await coordinator.register(peer: fixture.remote, terminalID: terminalID,
+                                           attachmentID: retiring, target: fixture.target)
+        let first = try await coordinator.requestControl(
+            peer: fixture.remote, attachmentID: retiring, requestEnvelopeID: UUID())
+        _ = try await coordinator.approve(requestID: first.id, owner: fixture.owner)
+
+        let device = try DeviceID(spkiSHA256: Data(repeating: 9, count: 32))
+        let waiting = HostPeer.injectedRemoteForTesting(deviceID: device, trust: ControlTrust([device]))
+        let attachment = UUID()
+        _ = try await coordinator.register(peer: waiting, terminalID: terminalID,
+                                           attachmentID: attachment, target: fixture.target)
+        let second = try await coordinator.requestControl(
+            peer: waiting, attachmentID: attachment, requestEnvelopeID: UUID())
+
+        await coordinator.disconnect(peer: fixture.remote)
+        let status = try await coordinator.status(owner: fixture.owner)
+        #expect(status.activeControllers.isEmpty)
+        #expect(status.pendingControl.map(\.request) == [second])
+        #expect(fixture.target.detached == [retiring])
+        let grant = try await coordinator.approve(requestID: second.id, owner: fixture.owner)
+        #expect(grant.attachmentID == attachment)
+    }
+
     @Test func generationLossAndSharingDisableStopServingImmediately() async throws {
         let fixture = try await ControlFixture.make()
         defer { fixture.finish() }
@@ -491,7 +625,7 @@ struct RemoteControlCoordinatorTests {
             peer: fixture.remote, terminalID: fixture.target.terminalID,
             attachmentID: attachment, target: fixture.target)
         let request = try await fixture.coordinator.requestControl(
-            peer: fixture.remote, attachmentID: attachment)
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: UUID())
         let grant = try await fixture.coordinator.approve(
             requestID: request.id, owner: fixture.owner)
 
@@ -543,6 +677,7 @@ private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
         var grid: (columns: Int, rows: Int)?
         var detached: [UUID] = []
         var controlAttachment: UUID?
+        var controlEpochs: [UUID] = []
     }
     let terminalID: TerminalSessionID
     private let state = Mutex(State())
@@ -556,13 +691,16 @@ private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
     var focused: Bool? { state.withLock { $0.focused } }
     var grid: (columns: Int, rows: Int)? { state.withLock { $0.grid } }
     var detached: [UUID] { state.withLock { $0.detached } }
+    var controlEpochs: [UUID] { state.withLock { $0.controlEpochs } }
     var isLive: Bool { live }
 
     func detach(_ id: UUID) { state.withLock { $0.detached.append(id) } }
-    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool) {
+    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool,
+                             admitsRemoteInput: (@Sendable () -> Bool)?) {
         state.withLock {
             if $0.controlAttachment != nil, attachment == nil { $0.focused = false }
             $0.controlAttachment = attachment
+            if let epoch { $0.controlEpochs.append(epoch) }
         }
     }
     func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,

@@ -206,6 +206,32 @@ struct OpenCodeTabsAdmissionTests {
             await legacy.disconnect()
         }
     }
+    /// A duplicate or post-termination detach of a passive LAN viewer must not
+    /// drain unrelated local tab admission or its presentation timer. Once the
+    /// id is absent, detach returns before any tab arbitration and leaves the
+    /// held legacy admission to its own expiry timer.
+    @Test func duplicatePassiveDetachDoesNotDrainLocalTabAdmission() async throws {
+        try await TabAdmissionFixture.run { f in
+            let retained = try await f.hidden(); defer { withExtendedLifetime(retained) {} }
+            let control = try await f.local.remoteControlTerminal(f.terminal)
+            let terminal = try #require(control as? HostedTerminal)
+            // A legacy local attachment keeps its tab admission pending on the
+            // serial queue until its two-second admission deadline expires.
+            let local = try terminal.withStateForTesting { try $0.attach() }
+            // A passive LAN viewer enters and leaves without local tab arbitration.
+            let passive = try await f.host.attachRemote(f.terminal)
+            await f.host.detachRemote(passive.attachment.id)
+            #expect(terminal.withStateForTesting { $0.attachments[passive.attachment.id] == nil })
+            // Hold the queue past the admission deadline so only the timer can
+            // expire it; a duplicate detach of the released passive id must run
+            // before it and leave the legacy admission intact.
+            try terminal.withStateForTesting {
+                Thread.sleep(forTimeInterval: 2.1)
+                $0.detach(passive.attachment.id)
+                #expect($0.attachments[local.id] != nil)
+            }
+        }
+    }
     @Test func missingOutputFenceFailsOnlyTheNewAttachment() async throws {
         try await TabAdmissionFixture.run { f in
             let retained = try await f.hidden(); defer { withExtendedLifetime(retained) {} }
@@ -263,6 +289,48 @@ struct OpenCodeTabsAdmissionTests {
             #expect(await f.local.sessions().first?.process.isLive == true)
             #expect(await f.local.sessions().first?.id == f.terminal)
             await viewer.disconnect()
+        }
+    }
+    /// A LAN viewer is a passive observer of an existing PTY. It must not enter
+    /// the local OpenCode tab-presentation negotiation: doing so would restore
+    /// the native strip for a viewer that never renders it, and could delay or
+    /// fail the viewer while the local owner deliberately keeps tabs external.
+    @Test func passiveLANObserverDoesNotJoinLocalOpenCodeTabArbitration() async throws {
+        try await TabAdmissionFixture.run { f in
+            let retained = try await f.hidden()
+            defer { withExtendedLifetime(retained) {} }
+            #expect(await f.local.sessions().first { $0.id == f.terminal }?.openCodeNativeTabs?.presentation == .external)
+            // This is the production LAN source seam, not the Unix-RPC local attach.
+            let passive = try await f.host.attachRemote(f.terminal)
+            let grid = passive.grid
+            #expect(passive.attachment.controlling == false)
+            var passiveIterator = passive.attachment.updates.makeAsyncIterator()
+            let first = try #require(await passiveIterator.next())
+            guard case .bytes = first else { Issue.record("Passive attach must start with canonical bytes"); return }
+            // The viewer's attachment must not emit a native-restoration request.
+            do {
+                _ = try await f.peer.read(timeout: .milliseconds(200))
+                Issue.record("Passive LAN attach negotiated the local tab strip")
+            } catch is POSIXError {}
+            #expect(await f.local.sessions().first { $0.id == f.terminal }?.openCodeNativeTabs?.presentation == .external)
+            // While the passive viewer stays attached, an ordinary local attach must
+            // still drive the same native restoration and wait for its output fence.
+            let local = RemoteTerminalHost(paths: f.paths)
+            let joining = Task { try await local.attach(f.terminal) }
+            guard case .presentation(let restore) = try await f.peer.read() else { throw POSIXError(.EPROTO) }
+            #expect(restore.mode == .native)
+            try f.reply(restore, restored: true, hidden: false)
+            try await f.outputFence(restore, content: "\u{1B}[2J\u{1B}[HLOCAL_CHROME\r\n")
+            let attachment = try await joining.value
+            #expect(await f.local.sessions().first { $0.id == f.terminal }?.openCodeNativeTabs?.presentation == .native)
+            #expect(await f.local.sessions().first { $0.id == f.terminal }?.title == "Fixture-ready")
+            // Removing the passive observer does not change that local mode.
+            await f.host.detachRemote(passive.attachment.id)
+            #expect(await f.local.sessions().first { $0.id == f.terminal }?.openCodeNativeTabs?.presentation == .native)
+            #expect(await f.local.sessions().first { $0.id == f.terminal }?.process.isLive == true)
+            #expect(passive.currentGrid() == grid)
+            await local.detach(attachment.id)
+            await local.disconnect()
         }
     }
     @Test func grantRevocationCancelsAnInFlightOperation() async throws {

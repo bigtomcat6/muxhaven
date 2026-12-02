@@ -1,0 +1,1069 @@
+#if os(macOS)
+import Foundation
+import Synchronization
+import MuxHavenCore
+
+/// Runs the nonblocking submission at the transport's acceptance boundary, or throws
+/// without submitting. Acceptance is not delivery; it does not permit later retraction.
+public typealias LANGatewayWriteAdmission = @Sendable (_ submit: () throws -> Void) throws -> Void
+
+/// The narrow transport a gateway accepts. Production passes a mutually authenticated
+/// `TLSChannel`; tests pass a deterministic in-memory channel. The peer evidence is
+/// verifier-produced and is rechecked against the durable trust store at admission.
+public protocol LANGatewayChannel: Sendable {
+    var peer: TLSPeerEvidence { get }
+    func read(maxBytes: Int) async throws -> Data?
+    func write(_ bytes: Data, admitting: @escaping LANGatewayWriteAdmission) async throws
+    func close() async
+}
+
+extension TLSChannel: LANGatewayChannel {}
+
+/// Durable admission state consumed before a remote session can be served. Sharing
+/// enablement and the exact owner stay separate: this store never chooses an owner.
+public protocol LANGatewayTrust: TLSCurrentTrust {
+    var isAccessDisabled: Bool { get }
+    /// The connection's immediate revocation fence, complementary to the durable lookup.
+    func writeAdmission(for deviceID: DeviceID) -> LANGatewayWriteAdmission
+    /// Bounded durable-store lifecycle notifications. The gateway subscribes once and
+    /// fails closed when the stream ends while it is still serving, so revocation cannot
+    /// silently stop being observed.
+    func accessChanges() -> AsyncStream<RemoteAccessChange>
+}
+
+extension RemoteAccessStore: LANGatewayTrust {
+    public func accessChanges() -> AsyncStream<RemoteAccessChange> { changes() }
+}
+
+public enum LANGatewayError: Error, Equatable, Sendable {
+    case unsupported, unauthenticated, capacity, invalidMessage, sessionUnavailable
+    case snapshotTooLarge, snapshotInProgress, closed
+}
+
+/// The presentation/grid boundary owned by the Host. Implemented by the persistent
+/// catalogue owner; a test fixture supplies the same values without PTYs or Keychain.
+protocol LANHostSessionSource: Sendable {
+    func sessions() async -> [TerminalSession]
+    func previewRemote(_ id: TerminalSessionID, lines: Int) async throws -> [String]
+    func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment
+    func detachRemote(_ attachmentID: UUID) async
+}
+
+struct LANHostAttachment: Sendable {
+    let attachment: TerminalAttachment
+    let control: any RemoteControlTerminal
+    let grid: TerminalGrid
+    /// The canonical emulator grid can change only from the owning Host. A viewer never
+    /// resizes it; a grid change is surfaced as a fresh snapshot rather than a delta.
+    let currentGrid: @Sendable () -> TerminalGrid?
+}
+
+extension PersistentTerminalHost: LANHostSessionSource {
+    func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment {
+        let recordID = policy == nil ? nil : try store.record(terminalID: id)?.id
+        guard policy == nil || recordID != nil else { throw LANGatewayError.sessionUnavailable }
+        // Resolve the control target first so a terminal without a canonical grid fails
+        // before a presentation attachment is created.
+        let control = try await remoteControlTerminal(id)
+        guard let terminal = control as? HostedTerminal, let grid = terminal.currentGrid() else {
+            throw LANGatewayError.sessionUnavailable
+        }
+        // A LAN viewer observes the canonical presentation only. The passive seam keeps
+        // it out of local OpenCode tab admission and never makes it the local focus or
+        // grid owner; a later control grant still targets this exact attachment.
+        let attachment = try await local.attachPassive(id, expected: terminal)
+        do {
+            if let barrier = managedRemoteAttachBarrier { try await barrier(attachment) }
+            if let policy, let recordID {
+                // Local metadata can follow a HostID across restarts. A LAN attachment
+                // needs the exact executing generation and a fresh record after the route await.
+                let owner = HostReference(hostID: hostID, generation: generation)
+                let attempt = HostedTerminalReference(host: owner, terminalID: id)
+                guard policy.reference == owner,
+                      try await policy.route(recordID: recordID)?.current == attempt,
+                      let durable = try store.record(terminalID: id),
+                      durable.id == recordID, durable.generation == owner.generation,
+                      durable.terminal.id == id, durable.terminal.recordID == recordID,
+                      try !store.isAttemptTransferred(terminalID: id) else {
+                    throw LANGatewayError.sessionUnavailable
+                }
+            }
+            guard !stopped else { throw LANGatewayError.sessionUnavailable }
+        } catch {
+            // The allocating terminal may already have left the Local registry.
+            terminal.detach(attachment.id)
+            throw LANGatewayError.sessionUnavailable
+        }
+        return LANHostAttachment(attachment: attachment, control: control, grid: grid,
+                                 currentGrid: { terminal.currentGrid() })
+    }
+
+    func detachRemote(_ attachmentID: UUID) async { await detach(attachmentID) }
+}
+
+/// Monotonic time source. Heartbeat cadence and liveness deadlines use this clock,
+/// never a peer wall clock. Tests inject a manually advanced clock.
+protocol LANGatewayClock: Sendable {
+    func now() -> ContinuousClock.Instant
+    func sleep(until deadline: ContinuousClock.Instant) async throws
+}
+
+struct SystemLANGatewayClock: LANGatewayClock {
+    func now() -> ContinuousClock.Instant { .now }
+    func sleep(until deadline: ContinuousClock.Instant) async throws {
+        try await Task.sleep(until: deadline, clock: .continuous)
+    }
+}
+
+/// One writer per connection. Frames are admitted by the existing bounded scheduler and
+/// written in scheduler order; a failed or uncertain write closes the transport instead
+/// of retrying or replaying a frame.
+actor LANOutbound {
+    private let channel: any LANGatewayChannel
+    private let peer: HostPeer
+    private let coordinator: HostAccessCoordinator
+    private let admitTrust: LANGatewayWriteAdmission
+    private let onFailure: @Sendable () async -> Void
+    private var scheduler = RemoteOutputScheduler()
+    private var writer: Task<Void, Never>?
+    private var failed = false
+    private var presentationWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+
+    init(channel: any LANGatewayChannel, peer: HostPeer,
+         coordinator: HostAccessCoordinator, admitTrust: @escaping LANGatewayWriteAdmission,
+         onFailure: @escaping @Sendable () async -> Void) {
+        self.channel = channel
+        self.peer = peer
+        self.coordinator = coordinator
+        self.admitTrust = admitTrust
+        self.onFailure = onFailure
+    }
+
+    func register(_ attachmentID: UUID) throws {
+        guard !failed else { throw LANGatewayError.closed }
+        try scheduler.registerAttachment(attachmentID)
+    }
+
+    func enqueue(_ message: RemoteMessage, attachmentID: UUID?) throws {
+        guard !failed, peer.admitsWork else { throw LANGatewayError.closed }
+        try scheduler.enqueue(message, attachmentID: attachmentID)
+        kick()
+    }
+
+    func remove(_ attachmentID: UUID) {
+        scheduler.removeAttachment(attachmentID)
+        resumePresentationWaiters(attachmentID)
+        kick()
+    }
+
+    /// Used to serialize snapshots across attachments. The scheduler charges active writes.
+    func waitForPresentationDrain(_ attachmentID: UUID) async {
+        guard scheduler.presentationBytes(for: attachmentID) > 0 else { return }
+        await withCheckedContinuation { presentationWaiters[attachmentID, default: []].append($0) }
+    }
+
+    /// A payload-free diagnostic is best effort on an idle transport only. Never drain
+    /// queued work or wait for a previous write when admission has been closed.
+    func sendTerminalError(_ message: RemoteMessage) async throws {
+        guard case .error = message.payload, !failed, writer == nil,
+              scheduler.totalByteCount == 0 else { return }
+        failed = true
+        try scheduler.enqueue(message, attachmentID: nil)
+        guard let frame = try scheduler.nextFrame() else { return }
+        try await channel.write(frame, admitting: { try $0() })
+    }
+
+    func close() {
+        failed = true
+        scheduler.cancel()
+        writer?.cancel()
+        writer = nil
+        resumeAll()
+    }
+
+    private func kick() {
+        guard writer == nil, !failed, scheduler.totalByteCount > 0 else { return }
+        writer = Task { [weak self] in await self?.drain() }
+    }
+
+    private func drain() async {
+        defer { writer = nil }
+        do {
+            while !failed, let frame = try scheduler.nextFrame() {
+                // Bounds include this selected frame while its durable trust check and
+                // write are outstanding. The transport rechecks the revocation fences
+                // on its own queue, not before hopping to it.
+                try await coordinator.validateRemoteView(peer)
+                guard !failed else { return }
+                try await channel.write(frame) { [admitTrust, coordinator, peer] submit in
+                    try admitTrust { try coordinator.withRemoteViewAdmission(peer, submit) }
+                }
+                guard !failed else { return }
+                scheduler.completeWrite()
+                resumeDrainedPresentations()
+            }
+        } catch {
+            guard !failed else { return } // Explicit close already owns teardown.
+            peer.closeAdmission()
+            failed = true
+            scheduler.cancel()
+            resumeAll()
+            await onFailure()
+        }
+    }
+
+    private func resumeDrainedPresentations() {
+        for (id, waiters) in presentationWaiters where scheduler.presentationBytes(for: id) == 0 {
+            presentationWaiters.removeValue(forKey: id)
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    private func resumePresentationWaiters(_ id: UUID) {
+        guard let waiters = presentationWaiters.removeValue(forKey: id) else { return }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func resumeAll() {
+        for waiters in presentationWaiters.values {
+            for waiter in waiters { waiter.resume() }
+        }
+        presentationWaiters.removeAll()
+    }
+}
+
+/// Serializes complete snapshot streams on one connection. The bounded scheduler permits
+/// one in-progress snapshot; holding this gate until the last chunk is written keeps a
+/// second attachment from being rejected while the first is still draining.
+actor LANGatewaySnapshotGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !busy { busy = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().resume() }
+    }
+}
+
+/// Authenticated network admission for exactly one owning Host generation.
+///
+/// Authority is minted only from TLS evidence plus the durable trust lookup. The gateway
+/// never constructs a local-owner context and never maps wire fields to local operations.
+/// It owns per-connection read/heartbeat tasks, and releases attachments without ending
+/// PTYs. Local-owner admission stays in the existing Unix RPC path.
+public actor LANHostGateway {
+    private struct AttachmentState {
+        let session: RemoteSessionReference
+        let attachment: TerminalAttachment
+        let currentGrid: @Sendable () -> TerminalGrid?
+        var grid: TerminalGrid
+        var pump: Task<Void, Never>?
+        var synchronized = false
+    }
+
+    private final class ConnectionState: @unchecked Sendable {
+        let id: UUID
+        let peer: HostPeer
+        let channel: any LANGatewayChannel
+        let outbound: LANOutbound
+        let gate = LANGatewaySnapshotGate()
+        var attachments: [UUID: AttachmentState] = [:]
+        var negotiatedConnectionID: UUID
+        var lastSequence: UInt64 = 0
+        var outstandingPing: UUID?
+        var changeTask: Task<Void, Never>?
+        var reader: Task<Void, Never>?
+        var heartbeatTask: Task<Void, Never>?
+        var livenessTask: Task<Void, Never>?
+        var helloTimer: Task<Void, Never>?
+        var pumpTasks: [UUID: Task<Void, Never>] = [:]
+        var helloSeen = false
+        var closed = false
+        var retirement: Task<Void, Never>?
+
+        init(id: UUID, peer: HostPeer, channel: any LANGatewayChannel,
+             coordinator: HostAccessCoordinator, admitTrust: @escaping LANGatewayWriteAdmission,
+             onWriteFailure: @escaping @Sendable () async -> Void) {
+            self.id = id
+            self.peer = peer
+            self.channel = channel
+            self.outbound = LANOutbound(channel: channel, peer: peer, coordinator: coordinator,
+                                        admitTrust: admitTrust, onFailure: onWriteFailure)
+            self.negotiatedConnectionID = peer.connectionID
+        }
+    }
+
+    private let owner: HostReference
+    private let trust: any LANGatewayTrust
+    private let coordinator: HostAccessCoordinator
+    private let source: any LANHostSessionSource
+    private let clock: any LANGatewayClock
+    private var connections: [UUID: ConnectionState] = [:]
+    private var stopped = false
+    private var trustTask: Task<Void, Never>?
+
+    /// Service-facing entry for the owning Host and its durable trust store. The exact
+    /// owner is taken from the persistent Host; no active-pointer or catalogue lookup is
+    /// consulted. Tests use the internal initializer with synthetic sources/clocks.
+    public init(host: PersistentTerminalHost, trust: RemoteAccessStore) {
+        self.init(owner: HostReference(hostID: host.hostID, generation: host.generation),
+                  trust: trust, coordinator: host.accessCoordinator, source: host,
+                  clock: SystemLANGatewayClock())
+    }
+
+    init(owner: HostReference, trust: any LANGatewayTrust,
+         coordinator: HostAccessCoordinator, source: any LANHostSessionSource,
+         clock: any LANGatewayClock = SystemLANGatewayClock()) {
+        self.owner = owner
+        self.trust = trust
+        self.coordinator = coordinator
+        self.source = source
+        self.clock = clock
+    }
+
+    /// Accepts one already-verified transport. A peer rejected by trust, capacity or
+    /// shutdown is closed before any application frame is read.
+    public func accept(_ channel: any LANGatewayChannel) async {
+        let admitTrust = trust.writeAdmission(for: channel.peer.deviceID)
+        guard !stopped, coordinator.owner == owner, !trust.isAccessDisabled,
+              (try? trust.isCurrentlyTrusted(channel.peer.deviceID)) == true,
+              connections.count < RemoteProtocolLimits.maximumClients else {
+            await channel.close()
+            return
+        }
+        let peer: HostPeer
+        do { peer = try HostPeer.authenticatedTLS(evidence: channel.peer, trust: trust) }
+        catch {
+            await channel.close()
+            return
+        }
+        startTrustObserverIfNeeded()
+        peer.startLiveness(now: { [clock] in clock.now() })
+        let id = UUID()
+        let state = ConnectionState(id: id, peer: peer, channel: channel,
+                                    coordinator: coordinator, admitTrust: admitTrust) { [weak self] in
+            await self?.transportFailed(id)
+        }
+        connections[state.id] = state
+        startHelloDeadline(state)
+        state.reader = Task { await self.serve(state) }
+    }
+
+    /// Durable revocation closes every connection for that device immediately. The
+    /// coordinator removes grants/synchronization; the owning PTYs stay alive.
+    public func disconnect(deviceID: DeviceID) async {
+        let retirements = connections.values.filter { $0.peer.deviceID == deviceID }.map(close)
+        for retirement in retirements { await retirement.value }
+    }
+
+    public func stop() async {
+        stopped = true
+        trustTask?.cancel(); trustTask = nil
+        let retirements = connections.values.map(close)
+        for retirement in retirements { await retirement.value }
+    }
+
+    /// Subscribes to durable trust/access changes exactly once. The stream ending while
+    /// the gateway is still serving is treated as loss of the authorization fence: the
+    /// gateway stops admitting and closes every connection. A pending or failed
+    /// revocation must never become silently unobservable.
+    private func startTrustObserverIfNeeded() {
+        guard trustTask == nil, !stopped else { return }
+        // Subscribe before serving: a change published between hello admission and the
+        // observer task starting would otherwise be missed by this connection's fence.
+        let changes = trust.accessChanges()
+        trustTask = Task { [weak self] in
+            for await change in changes {
+                guard let self else { return }
+                await self.handle(trustChange: change)
+            }
+            await self?.trustObserverEnded()
+        }
+    }
+
+    private func handle(trustChange change: RemoteAccessChange) {
+        switch change {
+        case .revokedInbound(let deviceID):
+            // Exact-peer fence for every connection of that device, including an
+            // authenticated peer that only sent hello and never registered an attachment.
+            for state in connections.values where state.peer.deviceID == deviceID {
+                close(state)
+            }
+        case .accessDisabled:
+            for state in connections.values { close(state) }
+        case .forgotOutbound:
+            // Removing a saved outbound device changes A's view of B, not B's inbound grants.
+            break
+        }
+    }
+
+    private func trustObserverEnded() {
+        guard !stopped else { return }
+        stopped = true
+        for state in connections.values { close(state) }
+    }
+
+    /// A post-TLS peer that never reaches a valid hello holds only a bounded application
+    /// slot. The TLS listener's own pre-authentication counters remain separate.
+    private func startHelloDeadline(_ state: ConnectionState) {
+        state.helloTimer = Task { [weak self, clock] in
+            let deadline = clock.now() + .seconds(Int64(RemoteProtocolLimits.heartbeatInterval))
+            do { try await clock.sleep(until: deadline) } catch { return }
+            guard let self else { return }
+            await self.expireHello(state)
+        }
+    }
+
+    private func expireHello(_ state: ConnectionState) {
+        guard !state.helloSeen, !state.closed else { return }
+        close(state)
+    }
+
+    private func serve(_ state: ConnectionState) async {
+        do {
+            try await run(state)
+        } catch {
+            await sendTerminalError(state, failure(for: error))
+        }
+        close(state)
+    }
+
+    private func run(_ state: ConnectionState) async throws {
+        var decoder = RemoteWireDecoder(deferPresentationValidation: true)
+        var helloSeen = false
+        while !state.closed {
+            guard let bytes = try await state.channel.read(maxBytes: RemoteWireCodec.maximumReadBytes) else {
+                break
+            }
+            guard state.peer.admitsWork else { return }
+            let messages = try decoder.append(bytes)
+            for message in messages {
+                guard state.peer.admitsWork else { return }
+                let active = Set(state.attachments.keys)
+                _ = try decoder.validatePresentation(message, activeAttachmentIDs: active)
+                if !helloSeen {
+                    try await acceptHello(state, message: message)
+                    decoder.switchIdentity(connectionID: state.negotiatedConnectionID,
+                                           generation: owner.generation)
+                    helloSeen = true
+                    continue
+                }
+                guard message.connectionID == state.negotiatedConnectionID,
+                      message.generation == owner.generation,
+                      message.sequence > state.lastSequence else {
+                    throw LANGatewayError.invalidMessage
+                }
+                state.lastSequence = message.sequence
+                try await dispatch(state, message: message)
+            }
+        }
+        try decoder.finish()
+    }
+
+    private func acceptHello(_ state: ConnectionState, message: RemoteMessage) async throws {
+        guard case .hello(let hello) = message.payload,
+              hello.minimumVersion <= RemoteProtocolLimits.version,
+              hello.maximumVersion >= RemoteProtocolLimits.version,
+              hello.hostID == owner.hostID,
+              hello.capabilities.contains(.view) else {
+            throw LANGatewayError.unsupported
+        }
+        // Durable opt-in plus the in-memory exact-owner switch. A verified device with
+        // sharing off gets no catalogue, attachment or control surface.
+        // Subscribe atomically with registration so hello cannot miss retirement.
+        let changes = try await coordinator.registerRemotePeer(state.peer)
+        guard state.peer.admitsWork else { throw LANGatewayError.closed }
+        startChangeListener(state, changes: changes)
+        state.helloSeen = true
+        state.helloTimer?.cancel()
+        state.helloTimer = nil
+        state.lastSequence = message.sequence
+        let reply = try RemoteMessage(
+            requestID: message.requestID,
+            connectionID: state.negotiatedConnectionID,
+            generation: owner.generation,
+            sequence: 1,
+            payload: .hello(RemoteHello(minimumVersion: RemoteProtocolLimits.version,
+                                        maximumVersion: RemoteProtocolLimits.version,
+                                        hostID: owner.hostID, build: .current,
+                                        capabilities: [.view, .requestControl])))
+        try await send(state, reply)
+        guard state.peer.admitsWork else { close(state); throw LANGatewayError.closed }
+        startHeartbeat(state)
+    }
+
+    private func startHeartbeat(_ state: ConnectionState) {
+        // Pings advertise the peer's liveness deadline. Expiry is owned by a separate task
+        // below, so a stalled ping write, backpressure or a slow clock waiter can never
+        // postpone or extend the twenty-second deadline.
+        state.heartbeatTask = Task { [weak self, clock] in
+            while !Task.isCancelled {
+                let deadline = clock.now() + .seconds(Int64(RemoteProtocolLimits.heartbeatInterval))
+                do { try await clock.sleep(until: deadline) } catch { return }
+                guard let self else { return }
+                if await self.heartbeat(state) { return }
+            }
+        }
+        startLivenessDeadline(state)
+    }
+
+    /// Returns true when the connection must stop. A ping envelope failure also closes this
+    /// peer: an unsuccessful write is never retried or replayed.
+    private func heartbeat(_ state: ConnectionState) async -> Bool {
+        guard state.peer.admitsWork else {
+            close(state)
+            return true
+        }
+        let challenge = UUID()
+        state.outstandingPing = challenge
+        do {
+            try await send(state, try RemoteMessage(
+                requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                generation: owner.generation, sequence: 1,
+                payload: .heartbeat(.ping(challenge))))
+        } catch {
+            close(state)
+            return true
+        }
+        return false
+    }
+
+    /// Expiry is scheduled at exactly twenty seconds after the last valid response,
+    /// independently of the five-second ping cadence. The sleep follows the exact instant
+    /// recorded on pong admission; it is never derived from a ping envelope write.
+    private func startLivenessDeadline(_ state: ConnectionState) {
+        state.livenessTask?.cancel()
+        guard let deadline = state.peer.livenessDeadline else { return }
+        state.livenessTask = Task { [weak self, clock] in
+            do { try await clock.sleep(until: deadline) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.expireLiveness(state, deadline: deadline)
+        }
+    }
+
+    private func expireLiveness(_ state: ConnectionState,
+                                deadline: ContinuousClock.Instant) {
+        guard !state.closed, state.peer.livenessDeadline == deadline else { return }
+        close(state)
+    }
+
+    private func startChangeListener(_ state: ConnectionState,
+                                     changes: AsyncStream<HostAccessCoordinator.ControlChange>) {
+        state.changeTask = Task { [weak self] in
+            for await change in changes {
+                guard let self else { return }
+                if await self.handle(change, state: state) { return }
+            }
+            if !Task.isCancelled { await self?.transportFailed(state.id) }
+        }
+    }
+
+    /// Returns true when this change closes the connection.
+    private func handle(_ change: HostAccessCoordinator.ControlChange,
+                        state: ConnectionState) async -> Bool {
+        guard change.connectionID == state.peer.connectionID, !state.closed else { return false }
+        if change.connectionClosed {
+            close(state)
+            return true
+        }
+        guard state.peer.admitsWork else { return false }
+        if let grant = change.grant {
+            // The grant must answer the exact peer ask the coordinator captured. A missing
+            // envelope is a broken invariant, not consent to reuse another request or a
+            // grant epoch; close so the grant is revoked and the client reconnects read-only.
+            guard let requestEnvelopeID = change.requestEnvelopeID else {
+                close(state)
+                return true
+            }
+            do {
+                try await send(state, try RemoteMessage(
+                    requestID: requestEnvelopeID, connectionID: state.negotiatedConnectionID,
+                    generation: owner.generation, sequence: 1,
+                    payload: .ack(.controlGranted(grant))), attachmentID: grant.attachmentID)
+            } catch {
+                close(state)
+                return true
+            }
+            return false
+        }
+        guard !change.controlling else { return false }
+        if let failure = change.failure {
+            // An approval outcome is not loss of the connection or of another grant.
+            do {
+                try await send(state, try RemoteMessage(
+                    requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                    generation: owner.generation, sequence: 1, payload: .error(failure)))
+                return false
+            } catch {
+                close(state)
+                return true
+            }
+        }
+        // The coordinator marks only the loss actually caused by a peer release/detach.
+        if change.voluntaryLoss { return false }
+        // Local reclaim, revocation, sharing disable or generation change. Keep the
+        // connection fail-closed: the client must reconnect read-only and request again.
+        await sendTerminalError(state, .accessDenied)
+        close(state)
+        return true
+    }
+
+    /// Exact current authority for one connection: this owner generation has not been
+    /// invalidated, local sharing is still explicitly on, the transport has not lost
+    /// admission, and the durable trust record still admits this device. Called before a
+    /// view operation is dispatched and again after every source/transport suspension, so
+    /// a revocation, sharing disable or generation end that lands mid-read can never be
+    /// followed by catalogue, preview or presentation data.
+    private func revalidate(_ state: ConnectionState) async throws {
+        guard !stopped, !state.closed, coordinator.owner == owner,
+              state.peer.admitsWork else {
+            throw LANGatewayError.closed
+        }
+        try await coordinator.validateRemoteView(state.peer)
+    }
+
+    private func dispatch(_ state: ConnectionState, message: RemoteMessage) async throws {
+        switch message.payload {
+        case .catalogue(.subscribe):
+            try await revalidate(state)
+            let sessions = await source.sessions()
+            try await revalidate(state)
+            let records = try catalogueRecords(sessions)
+            try await send(state, try RemoteMessage(
+                requestID: message.requestID, connectionID: state.negotiatedConnectionID,
+                generation: owner.generation, sequence: 1,
+                payload: .catalogue(.update(records))))
+        case .catalogue(.request(let cursor)):
+            try await revalidate(state)
+            let sessions = await source.sessions()
+            try await revalidate(state)
+            try await sendCataloguePage(state, requestID: message.requestID,
+                                        sessions: sessions, cursor: cursor)
+        case .history(.request(let cursor, let limit)):
+            try await revalidate(state)
+            let sessions = await source.sessions()
+            try await revalidate(state)
+            try await sendHistoryPage(state, requestID: message.requestID,
+                                      sessions: sessions, cursor: cursor, limit: limit)
+        case .preview(.request(let session, let lines)):
+            try await preview(state, requestID: message.requestID, session: session, lines: lines)
+        case .attach(.request(let session)):
+            try await attach(state, requestID: message.requestID, session: session)
+        case .detach(let reference):
+            try await detach(state, requestID: message.requestID, reference: reference)
+        case .requestControl(let request):
+            try await requestControl(state, requestID: message.requestID, request: request)
+        case .release(let grant):
+            try await release(state, requestID: message.requestID, grant: grant)
+        case .input(let value):
+            try await submitInput(state, requestID: message.requestID, input: value)
+        case .heartbeat(.pong(let challenge)):
+            if state.outstandingPing == challenge {
+                guard state.peer.refreshLiveness() else { close(state); return }
+                state.outstandingPing = nil
+                // Re-anchor the independent expiry at this exact response.
+                startLivenessDeadline(state)
+            }
+        case .heartbeat(.ping(let challenge)):
+            try await send(state, try RemoteMessage(
+                requestID: message.requestID, connectionID: state.negotiatedConnectionID,
+                generation: owner.generation, sequence: 1,
+                payload: .heartbeat(.pong(challenge))))
+        default:
+            // Server-to-client tags, unknown shapes and omitted operations are never
+            // dispatched as local work.
+            throw LANGatewayError.invalidMessage
+        }
+    }
+
+    private func catalogueRecords(_ sessions: [TerminalSession]) throws -> [RemoteSessionDescriptor] {
+        var records: [RemoteSessionDescriptor] = []
+        records.reserveCapacity(min(sessions.count, RemoteProtocolLimits.maximumHistoryRecords))
+        for session in sessions.prefix(RemoteProtocolLimits.maximumHistoryRecords) {
+            records.append(try descriptor(for: session))
+        }
+        return records
+    }
+
+    /// Display-only projection. A valid but oversized local label is clipped at a Character
+    /// boundary with an ellipsis; the terminal ID and local metadata stay unchanged.
+    private func descriptor(for session: TerminalSession) throws -> RemoteSessionDescriptor {
+        let process: RemoteProcessState
+        switch session.process {
+        case .starting: process = .starting
+        case .running: process = .running
+        case .interrupted: process = .interrupted
+        case .terminating: process = .terminating
+        case .exited: process = .exited
+        case .failedToStart: process = .failedToStart
+        case .unavailable: process = .unavailable
+        }
+        let exitCode: Int32?
+        if case .exited(let code) = session.process { exitCode = code } else { exitCode = nil }
+        return try RemoteSessionDescriptor(
+            reference: RemoteSessionReference(hostID: owner.hostID, terminalID: session.id),
+            title: clipLabel(session.metadata?.customName ?? session.title),
+            groupDisplay: nil,
+            workingDirectoryDisplay: session.workingDirectory,
+            activity: displayActivity(session.activity), process: process, exitCode: exitCode,
+            createdAt: session.createdAt, lastActivityAt: session.lastActivityAt)
+    }
+
+    /// Approved catalogue projection: typed health signals only. The attention hint,
+    /// provider/session IDs, evidence strings, outcomes and turn results stay on the
+    /// Host. Extend this projection only with typed fields proven safe for remote viewing.
+    private func displayActivity(_ activity: HarnessActivity?) -> HarnessActivity? {
+        guard let activity else { return nil }
+        return HarnessActivity(
+            harness: activity.harness, capabilities: activity.capabilities,
+            status: TerminalStatus(
+                agent: activity.status.agent, monitoring: activity.status.monitoring,
+                isStale: activity.status.isStale, since: activity.status.since),
+            ended: activity.ended)
+    }
+
+    private func clipLabel(_ value: String) -> String {
+        let limit = RemoteProtocolLimits.maximumLabelBytes
+        guard value.utf8.count > limit else { return value }
+        let ellipsis = "…"
+        let budget = limit - ellipsis.utf8.count
+        var result = ""
+        result.reserveCapacity(budget)
+        var used = 0
+        for character in value {
+            let size = String(character).utf8.count
+            guard used + size <= budget else { break }
+            result.append(character)
+            used += size
+        }
+        return result + ellipsis
+    }
+
+    private func sendCataloguePage(_ state: ConnectionState, requestID: UUID,
+                                   sessions: [TerminalSession], cursor: String) async throws {
+        let records = try page(sessions: sessions, cursor: cursor)
+        try await send(state, try RemoteMessage(
+            requestID: requestID, connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1,
+            payload: .catalogue(.page(revision: owner.generation, records: records.records,
+                                      nextCursor: records.next))))
+    }
+
+    private func sendHistoryPage(_ state: ConnectionState, requestID: UUID,
+                                 sessions: [TerminalSession],
+                                 cursor: String?, limit: Int) async throws {
+        let bounded = min(max(limit, 1), RemoteProtocolLimits.maximumHistoryRecords)
+        let records = try page(sessions: sessions, cursor: cursor, limit: bounded)
+        try await send(state, try RemoteMessage(
+            requestID: requestID, connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1,
+            payload: .history(.page(records: records.records, nextCursor: records.next))))
+    }
+
+    private func page(sessions: [TerminalSession], cursor: String?,
+                      limit: Int = RemoteProtocolLimits.maximumHistoryRecords)
+        throws -> (records: [RemoteSessionDescriptor], next: String?) {
+        let offset = try parseCursor(cursor)
+        guard offset <= sessions.count else { throw LANGatewayError.invalidMessage }
+        let end = min(offset + limit, sessions.count)
+        var records: [RemoteSessionDescriptor] = []
+        for session in sessions[offset..<end] {
+            records.append(try descriptor(for: session))
+        }
+        return (records, end < sessions.count ? String(end) : nil)
+    }
+
+    private func parseCursor(_ cursor: String?) throws -> Int {
+        guard let cursor else { return 0 }
+        guard !cursor.isEmpty, cursor.utf8.count <= 128, cursor.allSatisfy({ $0.isNumber }),
+              let value = Int(cursor), value >= 0 else { throw LANGatewayError.invalidMessage }
+        return value
+    }
+
+    private func preview(_ state: ConnectionState, requestID: UUID,
+                         session: RemoteSessionReference, lines: Int) async throws {
+        guard session.hostID == owner.hostID else { throw LANGatewayError.sessionUnavailable }
+        // Catalogue membership is only a filter. The source must prove the same managed
+        // attempt as attach before reading terminal content.
+        try await revalidate(state)
+        let sessions = await source.sessions()
+        try await revalidate(state)
+        guard sessions.contains(where: { $0.id == session.terminalID }) else {
+            throw LANGatewayError.sessionUnavailable
+        }
+        let bounded = min(max(lines, 1), RemoteProtocolLimits.maximumPreviewLines)
+        let text = try await source.previewRemote(session.terminalID, lines: bounded)
+        try await revalidate(state)
+        try await send(state, try RemoteMessage(
+            requestID: requestID, connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1,
+            payload: .preview(.lines(session: session, lines: text))))
+    }
+
+    private func attach(_ state: ConnectionState, requestID: UUID,
+                        session: RemoteSessionReference) async throws {
+        guard session.hostID == owner.hostID,
+              state.attachments.count < RemoteProtocolLimits.maximumAttachmentsPerClient else {
+            throw LANGatewayError.capacity
+        }
+        // Revalidate this exact owner generation, the local sharing switch and the durable
+        // trust record before dispatch, after the source read and after the source attach,
+        // so a sharing disable, revocation or generation change cannot be followed by a
+        // catalogue, attachment or control surface.
+        try await revalidate(state)
+        let sessions = await source.sessions()
+        try await revalidate(state)
+        guard sessions.contains(where: { $0.id == session.terminalID }) else {
+            throw LANGatewayError.sessionUnavailable
+        }
+        let sourceAttachment = try await source.attachRemote(session.terminalID)
+        do {
+            try await revalidate(state)
+            _ = try await coordinator.register(
+                peer: state.peer, terminalID: session.terminalID,
+                attachmentID: sourceAttachment.attachment.id,
+                target: sourceAttachment.control)
+            try await state.outbound.register(sourceAttachment.attachment.id)
+            try await revalidate(state)
+        } catch {
+            await source.detachRemote(sourceAttachment.attachment.id)
+            throw error
+        }
+        state.attachments[sourceAttachment.attachment.id] = AttachmentState(
+            session: session, attachment: sourceAttachment.attachment,
+            currentGrid: sourceAttachment.currentGrid, grid: sourceAttachment.grid)
+        let pump = Task { await self.pump(state, attachmentID: sourceAttachment.attachment.id) }
+        state.attachments[sourceAttachment.attachment.id]?.pump = pump
+        state.pumpTasks[sourceAttachment.attachment.id] = pump
+    }
+
+    private func pump(_ state: ConnectionState, attachmentID: UUID) async {
+        guard var attachment = state.attachments[attachmentID] else { return }
+        var first = true
+        for await update in attachment.attachment.updates {
+            // Any authority loss closes admission in memory before its hook runs, so this
+            // fence covers backpressure and suspension windows without a durable read per
+            // presentation update.
+            if Task.isCancelled || state.closed || !state.peer.admitsWork { return }
+            guard case .bytes(let bytes) = update else { continue }
+            let grid = attachment.currentGrid() ?? attachment.grid
+            do {
+                if first || grid != attachment.grid {
+                    try await snapshot(state, attachmentID: attachmentID,
+                                       session: attachment.session,
+                                       bytes: bytes, grid: grid)
+                    attachment.grid = grid
+                    attachment.synchronized = true
+                    first = false
+                } else {
+                    try await send(state, try RemoteMessage(
+                        requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                        generation: owner.generation, sequence: 1,
+                        payload: .delta(RemotePresentationDelta(
+                            session: attachment.session, attachmentID: attachmentID,
+                            bytes: Data(bytes)))), attachmentID: attachmentID)
+                }
+                state.attachments[attachmentID]?.grid = attachment.grid
+                state.attachments[attachmentID]?.synchronized = attachment.synchronized
+            } catch {
+                if Task.isCancelled || state.closed { return }
+                await sendTerminalError(state, .accessDenied)
+                close(state)
+                return
+            }
+        }
+        // The Host ended this presentation lifetime. Release the authority slot without
+        // closing the connection; a later attach starts a new read-only snapshot.
+        if !state.closed { await detach(state, attachmentID: attachmentID) }
+    }
+
+    /// Maps adapter failures to the small wire failure vocabulary. An incompatible hello is
+    /// distinguishable from an authorization failure; transport errors remain access denied.
+    private func failure(for error: any Error) -> RemoteConnectionFailure {
+        if let failure = error as? RemoteConnectionFailure { return failure }
+        if let value = error as? LANGatewayError, value == .unsupported { return .incompatible }
+        return .accessDenied
+    }
+
+    private func snapshot(_ state: ConnectionState, attachmentID: UUID,
+                          session: RemoteSessionReference,
+                          bytes: [UInt8], grid: TerminalGrid) async throws {
+        guard bytes.count <= RemoteProtocolLimits.maximumSnapshotBytes else {
+            throw LANGatewayError.snapshotTooLarge
+        }
+        await state.gate.acquire()
+        do {
+            let snapshotID = UUID()
+            try await send(state, try RemoteMessage(
+                requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                generation: owner.generation, sequence: 1,
+                payload: .attach(.attached(RemoteAttachment(
+                    session: session, attachmentID: attachmentID, grid: grid,
+                    snapshotID: snapshotID, baselineSequence: 1)))), attachmentID: attachmentID)
+            let chunkSize = RemoteProtocolLimits.maximumSnapshotChunkBytes
+            var offset = 0
+            var index = 0
+            repeat {
+                let end = min(offset + chunkSize, bytes.count)
+                let chunk = Data(bytes[offset..<end])
+                let last = end == bytes.count
+                try await send(state, try RemoteMessage(
+                    requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                    generation: owner.generation, sequence: 1,
+                    payload: .snapshot(RemoteSnapshotChunk(
+                        session: session, attachmentID: attachmentID, snapshotID: snapshotID,
+                        grid: grid, chunkIndex: index, totalBytes: bytes.count,
+                        bytes: chunk, isLast: last))), attachmentID: attachmentID)
+                offset = end
+                index += 1
+            } while offset < bytes.count
+            try await send(state, try RemoteMessage(
+                requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                generation: owner.generation, sequence: 1,
+                payload: .ack(.synchronized(attachmentID: attachmentID, snapshotID: snapshotID))),
+                attachmentID: attachmentID)
+            // The snapshot is complete and the synchronization ACK is ordered after every
+            // chunk for this attachment. Admit control requests from this point; the client
+            // still cannot input without a separate current grant.
+            state.attachments[attachmentID]?.synchronized = true
+            // Keep the gate until the last chunk and synchronization ACK have left the
+            // scheduler, so a second attachment's snapshot cannot collide with this one.
+            await state.outbound.waitForPresentationDrain(attachmentID)
+        } catch {
+            await state.gate.release()
+            throw error
+        }
+        await state.gate.release()
+    }
+
+    private func detach(_ state: ConnectionState, requestID: UUID,
+                        reference: RemoteAttachmentReference) async throws {
+        guard reference.session.hostID == owner.hostID,
+              let attachment = state.attachments[reference.attachmentID],
+              attachment.session == reference.session else {
+            throw LANGatewayError.invalidMessage
+        }
+        await detach(state, attachmentID: reference.attachmentID, voluntary: true)
+        try await send(state, try RemoteMessage(
+            requestID: requestID, connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1, payload: .ack(.accepted)))
+    }
+
+    private func detach(_ state: ConnectionState, attachmentID: UUID,
+                        voluntary: Bool = false) async {
+        guard let attachment = state.attachments.removeValue(forKey: attachmentID) else { return }
+        attachment.pump?.cancel()
+        state.pumpTasks.removeValue(forKey: attachmentID)?.cancel()
+        await coordinator.detach(peer: state.peer, attachmentID: attachmentID,
+                                 voluntary: voluntary)
+        // The coordinator's target detach is the canonical presentation owner in the
+        // production source; this explicit source hook keeps cleanup symmetric for an
+        // injected source and is idempotent for the persistent Host.
+        await source.detachRemote(attachmentID)
+        await state.outbound.remove(attachmentID)
+    }
+
+    private func requestControl(_ state: ConnectionState, requestID: UUID,
+                                request: ControlRequest) async throws {
+        guard request.session.hostID == owner.hostID,
+              let attachment = state.attachments[request.attachmentID],
+              attachment.session == request.session,
+              attachment.synchronized else {
+            throw LANGatewayError.invalidMessage
+        }
+        // Client-supplied device/connection/generation fields are descriptive only. The
+        // coordinator mints the authoritative request from the authenticated peer and
+        // records this exact ask envelope before publishing the pending approval.
+        _ = try await coordinator.requestControl(peer: state.peer,
+                                                 attachmentID: request.attachmentID,
+                                                 requestEnvelopeID: requestID)
+    }
+
+    private func release(_ state: ConnectionState, requestID: UUID,
+                         grant: ControlGrant) async throws {
+        try await coordinator.release(peer: state.peer, grant: grant)
+        try await send(state, try RemoteMessage(
+            requestID: requestID, connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1, payload: .ack(.accepted)))
+    }
+
+    private func submitInput(_ state: ConnectionState, requestID: UUID,
+                             input: RemoteInput) async throws {
+        guard state.attachments[input.grant.attachmentID]?.synchronized == true else {
+            throw LANGatewayError.invalidMessage
+        }
+        let accepted = try await coordinator.submit(
+            peer: state.peer, grant: input.grant, sequence: input.inputSequence,
+            event: input.event)
+        try await send(state, try RemoteMessage(
+            requestID: requestID, connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1,
+            payload: .ack(.input(attachmentID: input.grant.attachmentID,
+                                 epoch: input.grant.epoch,
+                                 acceptedSequence: accepted))),
+            attachmentID: input.grant.attachmentID)
+    }
+
+    private func send(_ state: ConnectionState, _ message: RemoteMessage,
+                      attachmentID: UUID? = nil) async throws {
+        try await state.outbound.enqueue(message, attachmentID: attachmentID)
+    }
+
+    private func sendTerminalError(_ state: ConnectionState, _ failure: RemoteConnectionFailure) async {
+        guard !state.closed, state.peer.closeAdmission() else { return }
+        // Best effort only. The independent deadline/close still owns teardown.
+        try? await state.outbound.sendTerminalError(RemoteMessage(
+            requestID: UUID(), connectionID: state.negotiatedConnectionID,
+            generation: owner.generation, sequence: 1, payload: .error(failure)))
+    }
+
+    private func transportFailed(_ id: UUID) {
+        if let state = connections[id] { close(state) }
+    }
+
+    @discardableResult
+    private func close(_ state: ConnectionState) -> Task<Void, Never> {
+        if let retirement = state.retirement { return retirement }
+        let peer = state.peer
+        peer.closeAdmission()
+        state.closed = true
+        state.outstandingPing = nil
+        state.changeTask?.cancel(); state.changeTask = nil
+        state.heartbeatTask?.cancel(); state.heartbeatTask = nil
+        state.livenessTask?.cancel(); state.livenessTask = nil
+        state.helloTimer?.cancel(); state.helloTimer = nil
+        for task in state.pumpTasks.values { task.cancel() }
+        state.pumpTasks.removeAll()
+        let attachments = Array(state.attachments.keys)
+        state.attachments.removeAll()
+
+        let id = state.id, outbound = state.outbound, channel = state.channel
+        let reader = state.reader
+        state.reader = nil
+        // Socket close does not wait for the terminal queue. Lifecycle callers can still
+        // join both paths; do not remove this retirement until they are both complete.
+        let retirement = Task { [weak self, coordinator, source] in
+            async let transport: Void = Self.closeTransport(outbound, channel)
+            await coordinator.disconnect(peer: peer)
+            for id in attachments { await source.detachRemote(id) }
+            await transport
+            await reader?.value
+            await self?.finishRetirement(id)
+        }
+        state.retirement = retirement
+        return retirement
+    }
+
+    private static func closeTransport(_ outbound: LANOutbound, _ channel: any LANGatewayChannel) async {
+        await outbound.close()
+        await channel.close()
+    }
+
+    private func finishRetirement(_ id: UUID) { connections.removeValue(forKey: id) }
+}
+#endif
