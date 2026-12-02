@@ -261,6 +261,16 @@ struct ClaudePermissionHookTests {
                 "In-process work must leave launch room inside the 250 ms Claude budget")
     }
 
+    /// Slow stdin cannot consume a harness's request forever: the helper arms
+    /// its admission deadline before it reads stdin and exits fail-open when
+    /// stdin never reaches EOF. The status listener stays unread, so no partial
+    /// request may be forwarded. This is deterministic because the fixture never
+    /// releases EOF: the helper's own deadline decides the outcome, not the
+    /// parent/child scheduling race that made a timed EOF release flaky.
+    ///
+    /// The send side of the same shared budget is covered at its seam by
+    /// `StatusIngressTests.clientWriteToNonReadingPeerHasWholeDeadline`; the
+    /// helper's watchdog keeps the whole attempt inside the admission window.
     @Test func slowStdinAndUnreadStatusSocketShareTheFailOpenBudget() throws {
         let runtime = try makeRuntime()
         defer { cleanup(runtime) }
@@ -273,40 +283,59 @@ struct ClaudePermissionHookTests {
         let payload = Data((#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":""#
             + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
 
-        // The helper arms one 225 ms deadline after launch. Withhold stdin for
-        // the first 50 ms after spawn, then release EOF with most of that
-        // post-launch budget still left. Releasing early matters: a delayed test
-        // process must still deliver EOF before the helper's deadline, or the
-        // helper fails open before forwarding. The unread status socket then
-        // holds the helper until the one shared deadline; a fresh status budget
-        // would instead keep it alive for a full admission window after EOF.
+        // The payload arrives, but EOF is withheld for the whole admission
+        // window. No bytes may be forwarded before EOF, and the helper must end
+        // the wait at its own deadline rather than wait for more stdin.
         let start = ContinuousClock.now
-        let releaseAt = start + ClaudePermissionIngress.admissionWorkTimeout - .milliseconds(175)
-        let child = try startHook(input: payload, environment: environment,
-                                  stdinFeed: .deferred(until: releaseAt))
+        let child = try startHook(input: payload, environment: environment, leaveStdinOpen: true)
+        // The child is reaped by finishHook; this only releases the parent's
+        // write end if the test fails before that point.
+        defer { if let stdinWriter = child.stdinWriter { close(stdinWriter) } }
         defer { if child.isRunning { child.terminate() } }
-        let released = try #require(child.releasedAt)
         let result = try finishHook(child)
-        let exited = ContinuousClock.now
-        let releaseToExit = exited - released
-        let elapsed = start.duration(to: exited)
+        let elapsed = start.duration(to: .now)
+        #expect(result.status == 0, "Unfinished stdin must stay fail-open")
+        #expect(result.output.isEmpty, "Unfinished stdin must not invent a decision")
+        #expect(result.error.isEmpty, "Unfinished stdin must stay silent")
+        #expect(!SocketSandbox.hasPendingConnection(statusListener),
+                "Unfinished stdin must not forward a partial request")
+        // Launch is outside the helper's clock; this only rejects an unbounded
+        // stdin wait or a fresh user-visible budget, not normal scheduling.
+        #expect(elapsed < .seconds(1), "The admission deadline must end an unfinished stdin wait")
+        #expect(elapsed >= ClaudePermissionIngress.admissionWorkTimeout,
+                "An unfinished stdin must consume the admission deadline, not return early")
+    }
 
-        #expect(result.status == 0, "The fail-open permission helper must exit 0")
-        #expect(result.output.isEmpty, "The helper must not invent a decision")
-        #expect(result.error.isEmpty, "The helper must stay silent")
-        // A pending connection proves the helper attempted forwarding with the
-        // budget left by stdin; the unread peer keeps that send blocked.
-        #expect(SocketSandbox.hasPendingConnection(statusListener),
-                "No status forwarding (release lag \(released - start), elapsed \(elapsed))")
-        SocketSandbox.drainPendingConnections(statusListener)
-        // 200 ms sits between the 175 ms left after EOF (plus launch jitter) and
-        // the 225 ms a fresh status budget would grant.
-        #expect(releaseToExit < .milliseconds(200),
-                "Status forwarding must not restart the admission budget after EOF")
-        // The unread listener holds the helper until its one shared deadline, so
-        // an early exit would prove the budget was not awaited.
-        #expect(elapsed >= .milliseconds(220),
-                "The helper must wait out the admission budget")
+    /// A large stdin delivered with an immediate EOF must still be forwarded
+    /// whole to the legacy status socket before failing open. EOF is queued with
+    /// the payload, so this fixture does not race the helper's monotonic
+    /// admission clock or depend on the watchdog.
+    @Test func largeStdinForwardsTheWholeEnvelopeBeforeFailOpen() throws {
+        let runtime = try makeRuntime()
+        defer { cleanup(runtime) }
+        let statusSocket = runtime.appendingPathComponent("status.sock")
+        let statusListener = try SocketSandbox.listen(at: statusSocket)
+        defer { close(statusListener) }
+        let terminalID = TerminalSessionID()
+        let environment = [MuxHavenEnvironment.terminalID: terminalID.rawValue.uuidString,
+                           MuxHavenEnvironment.statusSocket: statusSocket.path]
+        let payload = Data((#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":""#
+            + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
+
+        let child = try startHook(input: payload, environment: environment)
+        defer { if child.isRunning { child.terminate() } }
+        let statusPeer = try SocketSandbox.accept(statusListener, until: .now + .seconds(2))
+        defer { close(statusPeer) }
+        // Reading the peer completes the forwarding send, so this assertion does
+        // not depend on the unread-socket deadline.
+        let statusBytes = try SocketSandbox.readAll(statusPeer, until: .now + .seconds(2))
+        let forwarded = try JSONDecoder().decode(StatusIngressMessage.self, from: statusBytes)
+        #expect(forwarded.terminalID == terminalID)
+        #expect(forwarded.payload == payload, "The helper must forward the whole stdin payload")
+        let result = try finishHook(child)
+        #expect(result.status == 0, "A missing Host must stay fail-open")
+        #expect(result.output.isEmpty, "A missing Host must not invent a decision")
+        #expect(result.error.isEmpty, "A missing Host must stay silent")
     }
 
     enum IdentityFailure: String, Sendable, CaseIterable {
@@ -643,20 +672,13 @@ struct ClaudePermissionHookTests {
                 ClaudePermissionIngress.hostIdentityEnvironmentKey: identity]
     }
 
-    private enum StdinFeed {
-        case immediate
-        /// Withholds stdin and EOF until `releaseAt`, then delivers the whole
-        /// payload. The absolute release target leaves the helper's one admission
-        /// deadline most of its window for status forwarding.
-        case deferred(until: ContinuousClock.Instant)
-    }
-
     private struct HookProcess {
         let pid: pid_t
         let output: Int32
         let error: Int32
-        /// EOF release instant; non-nil only for deferred stdin delivery.
-        let releasedAt: ContinuousClock.Instant?
+        /// The parent's stdin write end when the fixture intentionally keeps
+        /// stdin open; nil otherwise.
+        let stdinWriter: Int32?
         var isRunning: Bool { kill(pid, 0) == 0 }
         func terminate() {
             _ = kill(pid, SIGTERM)
@@ -674,7 +696,7 @@ struct ClaudePermissionHookTests {
     /// Uses `posix_spawn` rather than Foundation `Process`: many short-lived helpers
     /// in one test process can otherwise hit a `waitUntilExit` run-loop deadlock.
     private func startHook(input: Data, environment: [String: String],
-                           stdinFeed: StdinFeed = .immediate) throws -> HookProcess {
+                           leaveStdinOpen: Bool = false) throws -> HookProcess {
         try #require(FileManager.default.isExecutableFile(atPath: Self.executable.path),
                      "Build muxhaven-hook before executable tests")
         var inputPair: [Int32] = [-1, -1], outputPipe: [Int32] = [-1, -1], errorPipe: [Int32] = [-1, -1]
@@ -727,13 +749,16 @@ struct ClaudePermissionHookTests {
         close(errorPipe[1])
         var one: Int32 = 1
         _ = setsockopt(inputPair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
-        var releasedAt: ContinuousClock.Instant?
         do {
-            switch stdinFeed {
-            case .immediate:
-                try SocketSandbox.writeAll(input, to: inputPair[0])
-            case let .deferred(releaseAt):
-                releasedAt = try feedStdinDeferred(input, to: inputPair[0], until: releaseAt)
+            // Deliver the request before deciding about EOF: a fixture that keeps
+            // stdin open still exercises a real unanswered payload, not an idle one.
+            try SocketSandbox.writeAll(input, to: inputPair[0])
+            if leaveStdinOpen {
+                // The fixture keeps stdin open so the helper's admission deadline,
+                // not a parent/child scheduling race, decides the outcome. The
+                // caller owns this fd and must close it on failure paths.
+                return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0],
+                                   stdinWriter: inputPair[0])
             }
             close(inputPair[0])
         } catch {
@@ -745,29 +770,7 @@ struct ClaudePermissionHookTests {
             close(errorPipe[0])
             throw error
         }
-        return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0], releasedAt: releasedAt)
-    }
-
-    /// Withholds the request and EOF until `releaseAt`, then delivers the whole
-    /// payload. The helper spends the wait in its single admission budget; EOF
-    /// arrives with most of that budget left for status forwarding. The release
-    /// instant is captured after the payload was written and immediately before
-    /// EOF, so descheduling the parent after it cannot shorten the measured
-    /// release-to-exit span.
-    private func feedStdinDeferred(_ input: Data, to fd: Int32,
-                                   until releaseAt: ContinuousClock.Instant) throws -> ContinuousClock.Instant {
-        let remaining = ContinuousClock.now.duration(to: releaseAt)
-        if remaining > .zero { Thread.sleep(forTimeInterval: seconds(remaining)) }
-        try SocketSandbox.writeAll(input, to: fd)
-        let released = ContinuousClock.now
-        _ = shutdown(fd, SHUT_WR)
-        return released
-    }
-
-    private func seconds(_ duration: Duration) -> TimeInterval {
-        let components = duration.components
-        return TimeInterval(components.seconds)
-            + TimeInterval(components.attoseconds) / 1_000_000_000_000_000_000
+        return HookProcess(pid: pid, output: outputPipe[0], error: errorPipe[0], stdinWriter: nil)
     }
 
     private func finishHook(_ hook: HookProcess) throws -> HookResult {
@@ -874,15 +877,6 @@ private enum SocketSandbox {
     static func hasPendingConnection(_ listener: Int32) -> Bool {
         var item = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
         return poll(&item, 1, 0) > 0
-    }
-
-    /// Closes connections a reaped helper left in the listen backlog.
-    static func drainPendingConnections(_ listener: Int32) {
-        while hasPendingConnection(listener) {
-            let fd = Darwin.accept(listener, nil, nil)
-            if fd < 0 { return }
-            close(fd)
-        }
     }
 
     static func readAll(_ fd: Int32, until deadline: ContinuousClock.Instant) throws -> Data {

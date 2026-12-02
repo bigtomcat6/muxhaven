@@ -46,8 +46,11 @@ jobs:
           swift --version
       - name: Build Swift package
         run: swift build
+      # Preserve the serial command and its exit status. If it produces no
+      # output for 150 seconds, the wrapper samples only its owned process tree
+      # so the hosted stack survives the job timeout; it never retries or aborts.
       - name: Test Swift package
-        run: swift test --no-parallel
+        run: python3 -B scripts/ci/swift_test_stall_diagnostics.py -- swift test --no-parallel
 
   linux:
     name: Linux portable

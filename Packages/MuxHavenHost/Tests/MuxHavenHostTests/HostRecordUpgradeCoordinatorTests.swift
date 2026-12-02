@@ -1522,7 +1522,8 @@ struct HostRecordUpgradeCoordinatorTests {
             destination.configuration = configuration
             let coordinator = HostRecordUpgradeCoordinator(
                 directory: fixture.directory, peers: fixture.facade,
-                catalogueBase: fixture.base)
+                catalogueBase: fixture.base,
+                nativeRecoveryValidation: fixtureRecoveryValidation(home: history.directory))
             let operationID = UUID()
             let review = try await coordinator.prepareRecovery(
                 recordID: seeded.record.id, restoration: .openCode(destination),

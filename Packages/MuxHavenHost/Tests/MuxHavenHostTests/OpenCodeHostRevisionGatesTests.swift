@@ -241,7 +241,8 @@ private final class RevisionGateScenario {
         let versionResolver = RevisionVersionResolver(version: version)
         let coordinator = HostRecordUpgradeCoordinator(
             directory: directory, peers: facade, catalogueBase: files.root,
-            resolveOpenCodeVersion: { await versionResolver.resolve($0) })
+            resolveOpenCodeVersion: { await versionResolver.resolve($0) },
+            nativeRecoveryValidation: fixtureRecoveryValidation(home: release.directory))
         self.files = files
         self.release = release
         self.directory = directory
