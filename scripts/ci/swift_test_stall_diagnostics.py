@@ -19,6 +19,7 @@ import time
 
 
 STALL_SECONDS = 150.0
+FINAL_DRAIN_SECONDS = 2.0
 MAX_SAMPLE_LINES = 240
 MAX_TREE_ROWS = 40
 
@@ -163,6 +164,24 @@ def main(argv=None, stall_seconds=STALL_SECONDS):
     os.set_blocking(fd, False)
     try:
         while True:
+            # Check the owned command on every pass. A descendant can inherit
+            # stdout and keep the pipe readable forever, so exit detection must
+            # not depend on the pipe ever going idle.
+            if child.poll() is not None:
+                # Do not wait for an inherited pipe to close once the owned
+                # command has exited. Forward output that is still queued, but
+                # bound the drain because a descendant may keep writing forever.
+                deadline = time.monotonic() + FINAL_DRAIN_SECONDS
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    last_output = time.monotonic()
+                    _write(chunk)
+                break
             ready, _, _ = select.select([fd], [], [], 0.5)
             if ready:
                 try:
@@ -173,19 +192,6 @@ def main(argv=None, stall_seconds=STALL_SECONDS):
                     break
                 last_output = time.monotonic()
                 _write(chunk)
-            elif child.poll() is not None:
-                # A descendant may inherit stdout and stay alive; never wait for
-                # it once the owned command has exited.
-                while True:
-                    try:
-                        chunk = os.read(fd, 65536)
-                    except BlockingIOError:
-                        break
-                    if not chunk:
-                        break
-                    last_output = time.monotonic()
-                    _write(chunk)
-                break
             else:
                 now = time.monotonic()
                 if now - last_output >= stall_seconds and now >= next_diagnostic:

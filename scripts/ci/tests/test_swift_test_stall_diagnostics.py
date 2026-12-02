@@ -5,7 +5,9 @@ import io
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 
@@ -43,6 +45,31 @@ class SwiftTestStallDiagnosticsTests(unittest.TestCase):
             ["/bin/sh", "-c", "printf 'partial\\n'; exit 23"])
         self.assertEqual(code, 23)
         self.assertEqual(output, "partial\n")
+
+    def test_exited_command_returns_while_descendant_keeps_writing(self):
+        # A live descendant inherits stdout, so continuous output keeps
+        # select() ready. Exit detection must not wait for the pipe to go idle.
+        child = (
+            "import os, time\n"
+            "os.write(1, b'before\\n')\n"
+            "if os.fork() == 0:\n"
+            "    try:\n"
+            "        while True:\n"
+            "            os.write(1, b'descendant\\n')\n"
+            "            time.sleep(0.01)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    os._exit(0)\n"
+            "os._exit(23)\n")
+        started = time.monotonic()
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "--", sys.executable, "-c", child],
+            capture_output=True, timeout=8)
+        elapsed = time.monotonic() - started
+        self.assertEqual(
+            completed.returncode, 23, completed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"before\n", completed.stdout)
+        self.assertLess(elapsed, 8)
 
     def test_quiet_owned_child_emits_bounded_stacks_without_changing_result(self):
         with tempfile.TemporaryDirectory() as temporary:
