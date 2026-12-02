@@ -146,12 +146,14 @@ struct LocalizationTests {
         }
     }
 
-    /// Outdated-Host problems and the one operations-guidance sentence are split:
-    /// Settings names per-terminal `Upgrade terminal…` and the reviewed destructive
-    /// all-terminal update exactly once. Old Host wire reasons keep their raw English
-    /// keys for compatibility, but their localized values describe only the problem.
-    /// The confirmed-dead resolver/button/abstract-guidance keys are gone.
-    @Test func outdatedHostGuidanceNamesReachableActions() throws {
+    /// Outdated-Host problems and the one operations-guidance sentence are split.
+    /// The guidance names only behavior that still exists: existing terminals stay
+    /// on their owner, new terminals use the available service, and old Hosts
+    /// retire at their own safe-idle boundary. It never points at the removed
+    /// End All entry, the removed Update Background Host button, or asks the user
+    /// to end a terminal. Old Host wire reasons keep their raw English keys for
+    /// compatibility, but their localized values describe only the problem.
+    @Test func outdatedHostGuidanceNamesOnlyReachableBehavior() throws {
         let appDirectory = Self.appDirectory
         let source = try String(contentsOf: appDirectory.appending(path: "Strings.swift"),
                                 encoding: .utf8)
@@ -159,6 +161,10 @@ struct LocalizationTests {
                 "the unreferenced Update Background Host resolver is still declared")
         #expect(!source.contains("static var endAllAndUpdate"),
                 "the unreferenced End All Terminals and Update resolver is still declared")
+        #expect(!source.contains("static var reviewEndAllAndUpdate"),
+                "the removed End All entry point is still declared as a resolver")
+        #expect(!source.contains("static var confirmHostUpdate"),
+                "the removed destructive all-terminal confirmation is still declared")
         #expect(!source.contains("Upgrade terminal or end all terminals to update guidance"),
                 "the abstract guidance key is still declared")
 
@@ -168,41 +174,46 @@ struct LocalizationTests {
             path: "Resources/zh-Hans.lproj/Localizable.strings")) as? [String: String])
         #expect(english["Update Background Host…"] == nil)
         #expect(english["End All Terminals and Update"] == nil)
+        #expect(english["Review End All Terminals and Update…"] == nil)
         #expect(chinese["Update Background Host…"] == nil)
         #expect(chinese["End All Terminals and Update"] == nil)
+        #expect(chinese["Review End All Terminals and Update…"] == nil)
 
         for retiredGuideKey in [
             "Upgrade terminal or end all terminals to update guidance",
             "To move a terminal to the updated Host, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings.",
+            "Existing terminals keep running; new terminals use the updated Host. Per terminal, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings.",
         ] {
             #expect(english[retiredGuideKey] == nil, "retired guidance remains in en: \(retiredGuideKey)")
             #expect(chinese[retiredGuideKey] == nil, "retired guidance remains in zh-Hans: \(retiredGuideKey)")
         }
 
-        let guideKey = "Existing terminals keep running; new terminals use the updated Host. Per terminal, choose Upgrade terminal…; after finishing all work, use Review End All Terminals and Update… in Settings."
+        let guideKey = "Existing terminals keep running on the Host that owns them; new terminals use the available background service. Old Hosts retire after their own safe-idle check; no terminal needs to end."
         let enGuide = try #require(english[guideKey], "missing en guidance: \(guideKey)")
         let zhGuide = try #require(chinese[guideKey], "missing zh-Hans guidance: \(guideKey)")
         #expect(enGuide == guideKey, "the English guidance value must be its literal sentence: \(enGuide)")
         #expect(guideKey.contains("terminal"),
                 "the guidance key is not a true English sentence containing terminal: \(guideKey)")
-        #expect(enGuide.contains("Existing terminals keep running"),
-                "en guidance does not state that existing terminals keep running: \(enGuide)")
-        #expect(enGuide.contains("new terminals use the updated Host"),
+        #expect(enGuide.contains("Existing terminals keep running on the Host that owns them"),
+                "en guidance does not state that existing terminals stay on their owner: \(enGuide)")
+        #expect(enGuide.contains("new terminals use the available background service"),
                 "en guidance does not state the effect on new terminals: \(enGuide)")
-        #expect(enGuide.contains("Upgrade terminal…"),
-                "en guidance lost the per-terminal action: \(enGuide)")
-        #expect(enGuide.contains("Review End All Terminals and Update…"),
-                "en guidance lost the reviewed all-terminal action: \(enGuide)")
-        #expect(zhGuide.contains("现有终端保持运行"),
-                "zh guidance does not state that existing terminals keep running: \(zhGuide)")
-        #expect(zhGuide.contains("新终端使用更新后的 Host"),
+        #expect(enGuide.contains("Old Hosts retire after their own safe-idle check"),
+                "en guidance does not state how old Hosts retire: \(enGuide)")
+        #expect(!enGuide.contains("Review End All"),
+                "en guidance points at the removed End All entry: \(enGuide)")
+        #expect(!enGuide.contains("Update Background Host"),
+                "en guidance points at the removed update button: \(enGuide)")
+        #expect(zhGuide.contains("现有终端会在拥有它们的 Host 上继续运行"),
+                "zh guidance does not state that existing terminals stay on their owner: \(zhGuide)")
+        #expect(zhGuide.contains("新终端使用可用的后台服务"),
                 "zh guidance does not state the effect on new terminals: \(zhGuide)")
-        #expect(zhGuide.contains("升级终端…"),
-                "zh guidance lost the per-terminal action: \(zhGuide)")
-        #expect(zhGuide.contains("结束所有终端并更新"),
-                "zh guidance lost the reviewed all-terminal action: \(zhGuide)")
-        #expect(zhGuide.contains("在“设置”中"),
-                "zh guidance does not place the reviewed action in Settings: \(zhGuide)")
+        #expect(zhGuide.contains("旧 Host 只会在自身安全检查空闲后退役"),
+                "zh guidance does not state how old Hosts retire: \(zhGuide)")
+        #expect(!zhGuide.contains("结束所有终端并更新"),
+                "zh guidance points at the removed End All entry: \(zhGuide)")
+        #expect(!zhGuide.contains("更新后台 Host"),
+                "zh guidance points at the removed update button: \(zhGuide)")
 
         let appProblems = [
             "This Host does not support worktree launch.",

@@ -29,6 +29,23 @@ public enum LegacyAdoptionState: Equatable, Sendable {
     case blocked(HostLifecycleIssue)
 }
 
+/// Read-only classification of the legacy catalogue location. Discovery uses it
+/// before composition allocates anything; it never creates or migrates the
+/// directory, database or sidecars.
+public enum LegacyCatalogueEvidence: Equatable, Sendable {
+    /// No catalogue database and no sidecar or foreign entry.
+    case absent
+    /// A valid schema-1 catalogue, including one with zero records.
+    case schema1(hostID: UUID, recordCount: Int)
+    /// The adoption sentinel version is present. Only the managed directory's
+    /// adoption row may authorize it; without that row it is foreign state.
+    case sentinel
+    /// The catalogue may need WAL replay. Not schema, identity or content proof.
+    case walRecoveryRequired
+    /// The location exists but cannot be verified as either state.
+    case unresolved
+}
+
 /// Archives, imports and retires the former singleton exactly once.
 ///
 /// `adoptStopped` requires positive source unregistration evidence and the
@@ -114,6 +131,223 @@ public actor LegacyHostAdoption {
         } catch {
             return .blocked(Self.issue(error))
         }
+    }
+
+    /// Classify the catalogue without creating, opening for write or migrating
+    /// it. An empty or absent location is not installation evidence; a
+    /// zero-record schema-1 database is.
+    public static func catalogueEvidence(at catalogue: URL) -> LegacyCatalogueEvidence {
+        let database = catalogue.appendingPathComponent(sourceDatabaseName)
+        var info = stat()
+        if lstat(database.path, &info) != 0 {
+            guard errno == ENOENT, catalogueAncestorsAreTrusted(catalogue) else {
+                return .unresolved
+            }
+            return directoryIsAbsentOrEmpty(catalogue) ? .absent : .unresolved
+        }
+        guard catalogueAncestorsAreTrusted(catalogue),
+              let directory = try? IngressDirectory(catalogue, create: false),
+              let before = catalogueProbeSnapshot(directory, named: catalogue),
+              before.database == CatalogueProbeFile(info) else {
+            return .unresolved
+        }
+        let result: LegacyCatalogueEvidence
+        if let wal = before.wal, wal.info.st_size > 0 {
+            result = plausibleWAL(in: directory, file: wal)
+                ? immutableEvidence(in: directory, needsWALRecovery: true) : .unresolved
+        } else {
+            result = immutableEvidence(in: directory, needsWALRecovery: false)
+        }
+        // Immutable SQLite deliberately ignores concurrent edits. Discard a
+        // read if the database, directory or any sidecar changed around it.
+        guard catalogueProbeSnapshot(directory, named: catalogue) == before else {
+            return .unresolved
+        }
+        return result
+    }
+
+    private struct CatalogueProbeFile: Equatable {
+        let info: stat
+
+        init(_ info: stat) { self.info = info }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            let a = lhs.info, b = rhs.info
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_gen == b.st_gen
+                && a.st_size == b.st_size && a.st_mode == b.st_mode
+                && a.st_uid == b.st_uid && a.st_nlink == b.st_nlink
+                && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec
+                && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+                && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec
+                && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct CatalogueProbeSnapshot: Equatable {
+        let directory: CatalogueProbeFile
+        let database: CatalogueProbeFile
+        let wal: CatalogueProbeFile?
+        let sharedMemory: CatalogueProbeFile?
+    }
+
+    private static func catalogueProbeSnapshot(_ directory: IngressDirectory, named catalogue: URL)
+        -> CatalogueProbeSnapshot? {
+        var pinned = stat(), named = stat(), journal = stat()
+        guard catalogueAncestorsAreTrusted(catalogue), fstat(directory.fd, &pinned) == 0,
+              pinned.st_mode & S_IFMT == S_IFDIR, pinned.st_uid == geteuid(),
+              pinned.st_mode & 0o7777 == 0o700,
+              fstatat(directory.fd, sourceDatabaseName + "-journal", &journal, AT_SYMLINK_NOFOLLOW) != 0,
+              errno == ENOENT else { return nil }
+
+        func file(_ suffix: String) throws -> CatalogueProbeFile? {
+            var info = stat()
+            if fstatat(directory.fd, sourceDatabaseName + suffix, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return nil }
+                throw HostLifecycleIssue.storageUnavailable
+            }
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_nlink == 1, info.st_mode & 0o7777 == 0o600 else {
+                throw HostLifecycleIssue.storageUnavailable
+            }
+            return CatalogueProbeFile(info)
+        }
+
+        do {
+            guard let database = try file("") else { return nil }
+            let wal = try file("-wal"), sharedMemory = try file("-shm")
+            guard wal != nil || sharedMemory == nil,
+                  lstat(catalogue.path, &named) == 0,
+                  CatalogueProbeFile(pinned) == CatalogueProbeFile(named) else { return nil }
+            return CatalogueProbeSnapshot(directory: CatalogueProbeFile(named), database: database,
+                                          wal: wal, sharedMemory: sharedMemory)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Recognize a possible SQLite WAL, not a valid replay. Only independent
+    /// registration evidence can make this routable; SQLite on the owner will
+    /// validate and recover the log. No frames are interpreted here.
+    private static func plausibleWAL(in directory: IngressDirectory, file: CatalogueProbeFile) -> Bool {
+        let fd = openat(directory.fd, sourceDatabaseName + "-wal", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        var header = [UInt8](repeating: 0, count: 32)
+        guard fstat(fd, &info) == 0, CatalogueProbeFile(info) == file,
+              pread(fd, &header, header.count, 0) == header.count else { return false }
+        func word(at offset: Int) -> UInt32 {
+            header[offset..<(offset + 4)].reduce(0) { ($0 << 8) | UInt32($1) }
+        }
+        let magic = word(at: 0), pageSize = word(at: 8)
+        return (magic == 0x377f0682 || magic == 0x377f0683) && word(at: 4) == 3_007_000
+            && (512...65_536).contains(pageSize) && pageSize.nonzeroBitCount == 1
+            && info.st_size >= 32 + 24 + Int64(pageSize)
+    }
+
+    /// Even a WAL-mode database with no sidecars can cause ordinary read-only
+    /// SQLite to create them. Immutable mode never opens a shared-memory index
+    /// or takes locks. If frames may exist, the base version can only veto
+    /// routing (e.g. a foreign sentinel); it cannot certify the catalogue.
+    private static func immutableEvidence(in directory: IngressDirectory, needsWALRecovery: Bool)
+        -> LegacyCatalogueEvidence {
+        let uri = directory.url.appendingPathComponent(sourceDatabaseName).absoluteString + "?immutable=1"
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(uri, &handle,
+                              SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX |
+                              SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
+            return .unresolved
+        }
+        defer { sqlite3_close(handle) }
+        guard sqlite3_exec(handle, "PRAGMA temp_store=MEMORY", nil, nil, nil) == SQLITE_OK else {
+            return .unresolved
+        }
+        guard let version = scalarInt64(handle, "PRAGMA user_version") else { return .unresolved }
+        if needsWALRecovery { return version == 0 || version == 1 ? .walRecoveryRequired : .unresolved }
+        if version == sentinelVersion { return .sentinel }
+        guard version == 1 else { return .unresolved }
+        do { try SessionStore.verifySchemaVersion1(handle) }
+        catch { return .unresolved }
+        guard let count = scalarInt64(handle, "SELECT count(*) FROM records"),
+              count >= 0, count <= Int64(maximumImportRecords) else {
+            return .unresolved
+        }
+        do {
+            for payload in try payloadPage(handle, count: Int(count)) {
+                _ = try JSONDecoder().decode(RetainedSession.self, from: payload)
+            }
+        } catch {
+            return .unresolved
+        }
+        let identities = strings(handle, "SELECT value FROM meta WHERE key = 'hostID'")
+        guard identities.count == 1, let hostID = UUID(uuidString: identities[0]) else {
+            return .unresolved
+        }
+        return .schema1(hostID: hostID, recordCount: Int(count))
+    }
+
+    private static func payloadPage(_ database: OpaquePointer, count: Int) throws -> [Data] {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, """
+              SELECT payload FROM records
+              ORDER BY active DESC, updated DESC, id LIMIT ?
+              """, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw HostLifecycleIssue.storageUnavailable
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int64(statement, 1, Int64(min(max(count, 1), 200))) == SQLITE_OK else {
+            throw HostLifecycleIssue.storageUnavailable
+        }
+        var payloads: [Data] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let bytes = sqlite3_column_blob(statement, 0) else {
+                    throw HostLifecycleIssue.incompatibleSchema
+                }
+                payloads.append(Data(bytes: bytes,
+                                     count: Int(sqlite3_column_bytes(statement, 0))))
+            case SQLITE_DONE:
+                return payloads
+            default:
+                throw HostLifecycleIssue.storageUnavailable
+            }
+        }
+    }
+
+    /// A missing catalogue is affirmative absence only when every existing
+    /// ancestor below the `MuxHaven` root is one of our private directories. A
+    /// dangling `Instances`/`Sessions` symlink otherwise turns the final
+    /// `lstat` into ENOENT and would be mistaken for a fresh install.
+    private static func catalogueAncestorsAreTrusted(_ catalogue: URL) -> Bool {
+        var current = catalogue.deletingLastPathComponent()
+        var checks: [URL] = []
+        while true {
+            checks.append(current)
+            if current.lastPathComponent == "MuxHaven" { break }
+            let parent = current.deletingLastPathComponent()
+            guard parent.path != current.path else { return false }
+            current = parent
+        }
+        for check in checks.reversed() {
+            var info = stat()
+            if lstat(check.path, &info) != 0 { return errno == ENOENT }
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+                  info.st_mode & 0o7777 == 0o700 else { return false }
+        }
+        return true
+    }
+
+    private static func directoryIsAbsentOrEmpty(_ url: URL) -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) != 0 { return errno == ENOENT }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+              info.st_mode & 0o7777 == 0o700 else { return false }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path) else {
+            return false
+        }
+        return entries.isEmpty
     }
 
     private func inspectExisting(_ row: HostDirectoryStore.LegacyAdoptionRow,

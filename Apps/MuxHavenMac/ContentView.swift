@@ -36,14 +36,20 @@ struct ContentView: View {
                 if let notice = model.openCodeSurfaceNotice {
                     NoticeBar(.info, symbol: "info.circle", text: notice)
                 }
-                switch model.route {
-                case .home:
-                    HomeView(model: model)
-                case .settings:
-                    SettingsView(model: model)
-                case .session(let id):
-                    SessionPageView(model: model, terminalID: id).id(id)
+                Group {
+                    switch model.route {
+                    case .home:
+                        HomeView(model: model)
+                    case .settings:
+                        SettingsView(model: model)
+                    case .session(let id):
+                        SessionPageView(model: model, terminalID: id).id(id)
+                    }
                 }
+                // The informational upgrade result floats over the current
+                // page. It is not a layout row, so showing it never changes a
+                // live terminal's viewport or resizes its PTY.
+                .overlay(alignment: .top) { HostUpgradeNoticeOverlay(model: model) }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { model.openCodeTabsDetailWidth = $0 }
             .modifier(DetailCard(model: model, color: model.detailCardColor(for: model.route)))
@@ -130,9 +136,6 @@ struct ContentView: View {
         } message: { Text(Strings.restoreFoundHelp) }
         .sheet(item: $model.recoveryTarget) { session in
             RecoveryForm(model: model, session: session)
-        }
-        .sheet(item: $model.hostUpgradePresentation) { _ in
-            HostUpgradeReview(model: model)
         }
         .sheet(item: $model.launchPanel) { context in
             LaunchPanel(model: model, context: context)

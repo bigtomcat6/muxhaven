@@ -33,7 +33,7 @@ struct SessionActions: View {
         Button(Strings.newConfiguredSession) { model.showOpenCodeLaunchPanel(from: session) }
         if model.canOfferHostUpgrade(session) {
             Button(Strings.hostUpgradeTerminal) {
-                Task { await model.reviewHostUpgrade(session) }
+                model.explainHostUpgrade(session)
             }
             .help(Strings.hostUpgradeTerminalHelp)
         }

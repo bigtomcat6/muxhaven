@@ -1376,6 +1376,21 @@ extension HostDirectoryStore {
         try readTransaction { try readUpgrade(id)?.plan }
     }
 
+    /// Diagnostics for durable upgrades even when their owner cannot publish a
+    /// catalogue row. Recovery-only operations without an upgrade row are not included.
+    func retainedUpgrades() throws -> [(recordID: SessionRecordID, status: HostUpgradeStatus)] {
+        try readTransaction {
+            let upgrades = try rows("SELECT id, record_id, plan, status FROM upgrades ORDER BY id") { statement in
+                let id = try uuid(statement, 0)
+                let recordID = SessionRecordID(try uuid(statement, 1))
+                let row = try decodeUpgrade(id, plan: data(statement, 2), status: data(statement, 3))
+                guard row.plan.route.recordID == recordID else { throw HostLifecycleIssue.incompatibleSchema }
+                return (recordID: recordID, status: row.status)
+            }
+            return upgrades.filter { $0.status.phase != .cancelled && $0.status.phase != .committed }
+        }
+    }
+
     /// Narrow durable lookup for reopening a record's retained replacement. A
     /// cancelled pre-effect plan is not authority and is returned only when no
     /// pending/failed/committed operation exists. The newest non-cancelled row
@@ -2061,13 +2076,17 @@ extension HostDirectoryStore {
     func readUpgrade(_ id: UUID) throws -> UpgradeRow? {
         try row("SELECT plan, status FROM upgrades WHERE id = ?",
                 [.text(id.uuidString)]) { statement in
-            let plan = try decode(HostUpgradePlan.self, from: data(statement, 0))
-            let status = try decode(HostUpgradeStatus.self, from: data(statement, 1))
-            guard plan.id == id, status.id == id, status.source == plan.route.current else {
-                throw HostLifecycleIssue.incompatibleSchema
-            }
-            return UpgradeRow(plan: plan, status: status)
+            try decodeUpgrade(id, plan: data(statement, 0), status: data(statement, 1))
         }
+    }
+
+    private func decodeUpgrade(_ id: UUID, plan planData: Data, status statusData: Data) throws -> UpgradeRow {
+        let plan = try decode(HostUpgradePlan.self, from: planData)
+        let status = try decode(HostUpgradeStatus.self, from: statusData)
+        guard plan.id == id, status.id == id, status.source == plan.route.current else {
+            throw HostLifecycleIssue.incompatibleSchema
+        }
+        return UpgradeRow(plan: plan, status: status)
     }
 
     func writeUpgrade(_ upgrade: UpgradeRow) throws {
@@ -2221,40 +2240,54 @@ extension HostDirectoryStore {
     // MARK: - One-time legacy adoption
 
     public func legacyAdoption() throws -> LegacyAdoptionRow? {
+        try readTransaction { try readLegacyAdoptionRow() }
+    }
+
+    /// One atomic read of the durable managed origin. Callers decide selection
+    /// from this value before resolving any pre-managed endpoint, so a damaged
+    /// legacy lock cannot block an authenticated managed owner.
+    public func managedOrigin() throws -> ManagedOrigin {
         try readTransaction {
-            try row("""
-                SELECT adoption_id, phase, target_key, source_host_id, source_record_count,
-                       archive_path, archive_sha256, archive_size
-                FROM legacy_adoption WHERE id = 1
-                """, []) { statement in
-                guard let id = UUID(uuidString: try text(statement, 0)),
-                      let phase = LegacyAdoptionPhase(rawValue: try text(statement, 1)),
-                      let target = try? HostBuildKey(rawValue: try text(statement, 2)) else {
-                    throw HostLifecycleIssue.incompatibleSchema
-                }
-                let sourceHost: UUID?
-                if let value = try optionalText(statement, 3) {
-                    guard let parsed = UUID(uuidString: value) else {
-                        throw HostLifecycleIssue.incompatibleSchema
-                    }
-                    sourceHost = parsed
-                } else {
-                    sourceHost = nil
-                }
-                let rawCount: Int64 = try integer(statement, 4)
-                let count: UInt = try Self.unsigned(rawCount)
-                guard count <= UInt(Int.max) else { throw HostLifecycleIssue.incompatibleSchema }
-                let archiveSize = try optionalInteger(statement, 7)
-                guard archiveSize.map({ $0 >= 0 }) ?? true else {
-                    throw HostLifecycleIssue.incompatibleSchema
-                }
-                return LegacyAdoptionRow(
-                    id: id, phase: phase, target: target, sourceHostID: sourceHost,
-                    sourceRecordCount: Int(count),
-                    archiveRelativePath: try optionalText(statement, 5),
-                    archiveSHA256: try optionalText(statement, 6),
-                    archiveSize: archiveSize)
+            let adoption = try readLegacyAdoptionRow()
+            return ManagedOrigin(
+                isCleanBootstrap: supportsSurfaceLifecycle && adoption == nil,
+                adoption: adoption)
+        }
+    }
+
+    private func readLegacyAdoptionRow() throws -> LegacyAdoptionRow? {
+        try row("""
+            SELECT adoption_id, phase, target_key, source_host_id, source_record_count,
+                   archive_path, archive_sha256, archive_size
+            FROM legacy_adoption WHERE id = 1
+            """, []) { statement in
+            guard let id = UUID(uuidString: try text(statement, 0)),
+                  let phase = LegacyAdoptionPhase(rawValue: try text(statement, 1)),
+                  let target = try? HostBuildKey(rawValue: try text(statement, 2)) else {
+                throw HostLifecycleIssue.incompatibleSchema
             }
+            let sourceHost: UUID?
+            if let value = try optionalText(statement, 3) {
+                guard let parsed = UUID(uuidString: value) else {
+                    throw HostLifecycleIssue.incompatibleSchema
+                }
+                sourceHost = parsed
+            } else {
+                sourceHost = nil
+            }
+            let rawCount: Int64 = try integer(statement, 4)
+            let count: UInt = try Self.unsigned(rawCount)
+            guard count <= UInt(Int.max) else { throw HostLifecycleIssue.incompatibleSchema }
+            let archiveSize = try optionalInteger(statement, 7)
+            guard archiveSize.map({ $0 >= 0 }) ?? true else {
+                throw HostLifecycleIssue.incompatibleSchema
+            }
+            return LegacyAdoptionRow(
+                id: id, phase: phase, target: target, sourceHostID: sourceHost,
+                sourceRecordCount: Int(count),
+                archiveRelativePath: try optionalText(statement, 5),
+                archiveSHA256: try optionalText(statement, 6),
+                archiveSize: archiveSize)
         }
     }
 

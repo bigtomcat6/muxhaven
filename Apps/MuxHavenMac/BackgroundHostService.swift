@@ -107,6 +107,17 @@ enum BackgroundHostService {
             try await controller.ensureSelectedHostRunning()
         case .adoptionPending:
             throw TerminalHostError.launchFailed("Legacy Host adoption is in progress. The old singleton will not be restarted.")
+        case .managedBootstrap:
+            // The verified clean bootstrap has no active owner. Candidate
+            // activation above is its only start authority, and its typed
+            // fault is reported separately from namespace authentication.
+            if case .failed(_, let issue) = activation {
+                throw TerminalHostError.launchFailed(Strings.hostLifecycleIssue(issue))
+            }
+            if case .approvalRequired = activation {
+                throw TerminalHostError.launchFailed(Strings.hostCandidateApproval)
+            }
+            throw TerminalHostError.launchFailed(Strings.hostLifecycleIssue(.unavailable))
         case .managed(let runtime, _, _):
             // The selected owner's own unresolved evidence blocks its start, but
             // an unrelated owner's issue does not. Global storage/authority
@@ -206,61 +217,139 @@ enum BackgroundHostService {
     }
 
     /// Testable composition boundary. The injected deployment owns the external
-    /// signature boundary; the access callback is inert in production.
+    /// signature boundary; the access callback is inert in production. Discovery
+    /// and registration evidence stay injectable so a disposable namespace can
+    /// prove clean bootstrap and fail-closed behavior without the live service.
+    /// The desktop namespace is authenticated independently of the bundled
+    /// replacement: an unavailable or malformed candidate must not hide an
+    /// existing managed or legacy owner. A positively mismatched candidate still
+    /// fails closed before any namespace storage is opened.
     static func prepareComposition(
         desktopNamespace: String,
         supportBundle: URL,
         applicationSupport: URL,
         cacheRoot: URL,
+        temporaryBase: URL = FileManager.default.temporaryDirectory,
         deployment: HostRuntimeDeployment,
-        onNamespaceAccess: (@Sendable (String) -> Void)? = nil
+        onNamespaceAccess: (@Sendable (String) -> Void)? = nil,
+        registrationEvidence: @escaping @Sendable (String) async -> HostServiceRegistration
+            = BackgroundHostService.observedLegacyRegistration
     ) async throws -> BackgroundHostComposition {
-        let candidate = try await deployment.inspectCandidate(supportBundle)
-        _ = try validateNamespaceBinding(
-            desktopBundleIdentifier: desktopNamespace,
-            candidateNamespace: candidate.namespace)
-        onNamespaceAccess?(candidate.namespace)
-        return try makeComposition(
-            candidate: candidate, supportBundle: supportBundle,
+        guard HostDeploymentNamespace.isSupported(desktopNamespace) else {
+            throw HostNamespaceBindingError.unsupported
+        }
+        let candidate: HostCandidateRuntime?
+        let discovery: HostServiceDiscovery
+        do {
+            let inspected = try await deployment.inspectCandidate(supportBundle)
+            // A positively mismatched support namespace is never accepted.
+            _ = try validateNamespaceBinding(
+                desktopBundleIdentifier: desktopNamespace,
+                candidateNamespace: inspected.namespace)
+            candidate = inspected
+            discovery = await HostServiceDiscovery.inspect(
+                namespace: desktopNamespace,
+                applicationSupport: applicationSupport,
+                cacheRoot: cacheRoot,
+                temporaryBase: temporaryBase,
+                registration: { await registrationEvidence(desktopNamespace) })
+        } catch let binding as HostNamespaceBindingError {
+            throw binding
+        } catch {
+            // Candidate authentication is a separate fault from the desktop's
+            // own namespace and its incumbent. Read the namespace read-only and
+            // continue only when evidence of an owner exists.
+            let observed = await HostServiceDiscovery.inspect(
+                namespace: desktopNamespace,
+                applicationSupport: applicationSupport,
+                cacheRoot: cacheRoot,
+                temporaryBase: temporaryBase,
+                registration: { await registrationEvidence(desktopNamespace) })
+            switch observed {
+            // Routing-only is positive evidence of an existing owner too: a
+            // damaged companion or a WAL that only the owner can recover keeps
+            // composition on that exact legacy route. It is never affirmative
+            // absence, so it cannot authorize the clean bootstrap below.
+            case .managed, .legacy, .legacyRoutingOnly:
+                candidate = nil
+                discovery = observed
+            case .unresolved(let issue):
+                throw issue
+            case .clean:
+                // A clean namespace has no owner to serve; do not create the
+                // managed directory on an unauthenticated candidate.
+                throw error
+            }
+        }
+        onNamespaceAccess?(desktopNamespace)
+        return try await makeComposition(
+            candidate: candidate, desktopNamespace: desktopNamespace,
+            discovery: discovery, supportBundle: supportBundle,
             applicationSupport: applicationSupport, cacheRoot: cacheRoot,
-            deployment: deployment)
+            temporaryBase: temporaryBase, deployment: deployment,
+            registrationEvidence: registrationEvidence)
+    }
+
+    /// Production registration evidence is meaningful only for a plist that
+    /// itself belongs to this desktop namespace.
+    nonisolated static func observedLegacyRegistration(
+        namespace: String
+    ) async -> HostServiceRegistration {
+        legacyRegistrationStatus(namespace: namespace)
     }
 
     private static func makeComposition(
-        candidate: HostCandidateRuntime,
+        candidate: HostCandidateRuntime?,
+        desktopNamespace: String,
+        discovery: HostServiceDiscovery,
         supportBundle: URL,
         applicationSupport: URL,
         cacheRoot: URL,
-        deployment: HostRuntimeDeployment
-    ) throws -> BackgroundHostComposition {
-        let desktopNamespace = candidate.namespace
+        temporaryBase: URL,
+        deployment: HostRuntimeDeployment,
+        registrationEvidence: @escaping @Sendable (String) async -> HostServiceRegistration
+    ) async throws -> BackgroundHostComposition {
         let base = applicationSupport.appendingPathComponent("MuxHaven", isDirectory: true)
-        // Probe before creating legacy/managed paths. No `directory.sqlite`
-        // alone cannot rule out a singleton (or a missing managed authority).
-        let layout = try directoryBootstrap(namespace: desktopNamespace, base: base, cacheRoot: cacheRoot)
+        // Discovery already probed every pre-managed source read-only before
+        // creating legacy or managed paths. A clean bootstrap is allowed only on
+        // affirmative absence; damaged or contradictory evidence fails closed.
+        let layout: (create: Bool, fresh: Bool)
+        switch discovery {
+        case .managed: layout = (false, false)
+        case .clean: layout = (true, true)
+        case .legacy, .legacyRoutingOnly: layout = (true, false)
+        case .unresolved(let issue): throw issue
+        }
         let directory = try HostDirectoryStore(
             directory: try HostServicePaths.managedHostDirectory(
                 namespace: desktopNamespace, base: applicationSupport),
             create: layout.create, verifiedFreshNamespace: layout.fresh)
-        let legacyPaths = try HostServicePaths.current(
-            namespace: desktopNamespace, cacheRoot: cacheRoot)
-        let legacyCatalogue = try HostServicePaths.catalogueDirectory(
+        // Describe the legacy singleton's canonical locations without
+        // preparing them. `legacyEndpoints` resolves what actually exists on
+        // every operation; a clean namespace must not gain a pre-upgrade
+        // directory, lock or catalogue merely by composing the App.
+        let legacyPaths = try HostServicePaths.prospective(
+            namespace: desktopNamespace,
+            base: try HostServicePaths.runtimeBaseURL(cacheRoot: cacheRoot))
+        let legacyCatalogue = try HostServicePaths.cataloguePath(
             namespace: desktopNamespace, base: applicationSupport)
         let adoption = LegacyHostAdoption(
             directory: directory,
-            registrationEvidence: { await MainActor.run { legacyRegistrationStatus(namespace: desktopNamespace) } },
+            registrationEvidence: { await registrationEvidence(desktopNamespace) },
             targetPaths: { target in
                 try HostServicePaths.managedEndpoints(
                     namespace: target.namespace, build: target.key,
-                    cacheRoot: cacheRoot)
+                    temporaryBase: temporaryBase, cacheRoot: cacheRoot)
             })
         let managedPaths: HostLifecycleController.ManagedPaths = { namespace, key in
             try HostServicePaths.currentManaged(
-                namespace: namespace, build: key, cacheRoot: cacheRoot)
+                namespace: namespace, build: key,
+                temporaryBase: temporaryBase, cacheRoot: cacheRoot)
         }
         let legacyEndpoints: HostLifecycleController.LegacyEndpoints = {
-            try HostServicePaths.existingEndpoints(namespace: desktopNamespace,
-                                                   cacheRoot: cacheRoot)
+            try HostServicePaths.existingEndpoints(
+                namespace: desktopNamespace, temporaryBase: temporaryBase,
+                cacheRoot: cacheRoot)
                 ?? HostServiceEndpoints(primary: legacyPaths, companions: [])
         }
         let controller = HostLifecycleController(
@@ -271,7 +360,7 @@ enum BackgroundHostService {
             baseDirectory: base,
             managedPaths: managedPaths,
             legacyEndpoints: legacyEndpoints,
-            authenticatedBundledKey: candidate.key,
+            authenticatedBundledKey: candidate?.key,
             targetProvider: {
                 let published = try await deployment.stage(supportBundle)
                 return try await deployment.inspectPublished(published)
@@ -292,7 +381,7 @@ enum BackgroundHostService {
                     // location to manufacture restore authority.
                     guard let endpoints = try HostServicePaths.managedExistingEndpoints(
                         namespace: runtime.namespace, build: runtime.key,
-                        cacheRoot: cacheRoot) else {
+                        temporaryBase: temporaryBase, cacheRoot: cacheRoot) else {
                         throw HostServiceOwnershipError.missingOriginalLock
                     }
                     return try HostServiceOwnership.acquireExistingForRetirement(
@@ -323,7 +412,8 @@ enum BackgroundHostService {
         let legacy = RemoteTerminalHost(
             resolvePaths: {
                 try HostServicePaths.current(
-                    namespace: desktopNamespace, cacheRoot: cacheRoot)
+                    namespace: desktopNamespace, temporaryBase: temporaryBase,
+                    cacheRoot: cacheRoot)
             },
             catalogueDirectory: legacyCatalogue,
             ensureService: { try await ensureSelectedHost(using: controller) },
@@ -331,42 +421,13 @@ enum BackgroundHostService {
                 try await reconcileConnectionOnly(using: controller)
             })
         let host = BackgroundHostSwitch(
-            controller: controller, facade: facade, legacy: legacy,
-            bundledSupport: supportBundle, deployment: deployment,
-            desktopNamespace: desktopNamespace)
+            controller: controller, facade: facade, legacy: legacy)
         let upgrades = HostRecordUpgradeCoordinator(directory: directory, peers: facade)
         let preferences = preferencesStore(
             authenticatedNamespace: desktopNamespace,
             applicationSupport: applicationSupport)
         return BackgroundHostComposition(host: host, lifecycle: controller,
                                          upgrades: upgrades, preferences: preferences)
-    }
-
-    private static func directoryBootstrap(namespace: String, base: URL, cacheRoot: URL) throws
-        -> (create: Bool, fresh: Bool) {
-        func absent(_ url: URL) throws -> Bool {
-            var info = stat()
-            if lstat(url.path, &info) == 0 { return false }
-            guard errno == ENOENT else { throw HostLifecycleIssue.storageUnavailable }
-            return true
-        }
-        let managed = base.appendingPathComponent("Hosts/\(namespace)", isDirectory: true)
-        if try !absent(managed.appendingPathComponent("directory.sqlite")) { return (false, false) }
-        // A missing DB beside existing per-build state is not a fresh install.
-        if try !absent(managed), try HostDirectoryStore.hasNonBootstrapEntries(in: managed) {
-            if try !absent(managed.appendingPathComponent("directory.sqlite")) { return (false, false) }
-            throw HostLifecycleIssue.storageUnavailable
-        }
-        let production = namespace == HostDeploymentNamespace.production
-        let published = production ? "Runtimes" : "Development/\(namespace)/Runtimes"
-        if try !absent(base.appendingPathComponent(published, isDirectory: true)) {
-            throw HostLifecycleIssue.storageUnavailable
-        }
-        let legacy = production ? "Sessions" : "Instances/\(namespace)"
-        let fresh = try absent(base.appendingPathComponent(legacy, isDirectory: true))
-            && HostServicePaths.existingEndpoints(namespace: namespace, cacheRoot: cacheRoot) == nil
-            && legacyRegistrationStatus(namespace: namespace) == .notRegistered
-        return (true, fresh)
     }
 
     /// Automatic promotion is limited to the production channel and numeric
@@ -544,16 +605,13 @@ enum BackgroundHostService {
 }
 
 /// Resolves the durable selection once per app run. Before adoption it serves
-/// the original legacy endpoint and catalogue; only the durable adopted marker
-/// selects the multiplexed facade. The authenticated support bundle is checked
-/// before either path can read or mutate Host state.
+/// the original legacy endpoint and catalogue; only durable managed authority
+/// selects the multiplexed facade. The replacement candidate is never consulted
+/// to resolve an already-authenticated owner.
 actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
     private let controller: HostLifecycleController
     private let facade: MultiplexedTerminalHost
     private let legacy: any TerminalHost
-    private let bundledSupport: URL
-    private let deployment: HostRuntimeDeployment
-    private let desktopNamespace: String
     private var resolved: (any TerminalHost)?
     private var resolvedLegacy = false
     private var resolutionProblem: String?
@@ -565,15 +623,11 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
     }
 
     init(controller: HostLifecycleController, facade: MultiplexedTerminalHost,
-         legacy: any TerminalHost, bundledSupport: URL,
-         deployment: HostRuntimeDeployment, desktopNamespace: String,
+         legacy: any TerminalHost,
          initialLegacySelectionForTesting: Bool = false) {
         self.controller = controller
         self.facade = facade
         self.legacy = legacy
-        self.bundledSupport = bundledSupport
-        self.deployment = deployment
-        self.desktopNamespace = desktopNamespace
         if initialLegacySelectionForTesting {
             // Test-only initial state: model the pre-adoption legacy endpoint
             // without running a signed support-bundle inspection. It performs no
@@ -588,32 +642,45 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
             guard resolvedLegacy else { return host }
             // Adoption is an explicit transition after launch. A legacy choice
             // cached before adoption must not pin the app to the old endpoint.
-            if case .managed = await controller.hostSelection() {
+            switch await controller.hostSelection() {
+            case .managed, .managedBootstrap:
                 resolved = nil
                 resolvedLegacy = false
-            } else {
+            case .legacy, .adoptionPending, .blocked:
                 return host
             }
         }
         do {
-            let candidate = try await deployment.inspectCandidate(bundledSupport)
-            _ = try BackgroundHostService.validateNamespaceBinding(
-                desktopBundleIdentifier: desktopNamespace,
-                candidateNamespace: candidate.namespace)
-            switch await controller.activateBundledCandidate() {
-            case .skipped, .current, .activated:
-                break
-            case .approvalRequired:
-                await facade.blockNewWorkForHostCandidate(Strings.hostCandidateApproval)
-            case .failed(_, let issue):
-                await facade.blockNewWorkForHostCandidate(Strings.hostLifecycleIssue(issue))
+            var selection = await controller.hostSelection()
+            if case .managedBootstrap = selection {
+                // A verified clean first launch has no incumbent. Its bounded
+                // candidate attempt is the only start authority; a fault is
+                // reported as the candidate's issue, never as namespace loss.
+                let activation = await controller.activateBundledCandidate()
+                switch activation {
+                case .activated, .current:
+                    break
+                case .failed(_, let issue):
+                    resolutionProblem = Strings.hostLifecycleIssue(issue)
+                    throw TerminalHostError.launchFailed(Strings.hostLifecycleIssue(issue))
+                case .approvalRequired:
+                    resolutionProblem = Strings.hostCandidateApproval
+                    throw TerminalHostError.launchFailed(Strings.hostCandidateApproval)
+                case .skipped:
+                    throw TerminalHostError.launchFailed(
+                        Strings.hostLifecycleIssue(.unavailable))
+                }
+                selection = await controller.hostSelection()
             }
-            switch await controller.hostSelection() {
+            switch selection {
             case .legacy:
                 resolved = legacy
                 resolvedLegacy = true
             case .managed:
                 resolved = facade
+            case .managedBootstrap:
+                throw TerminalHostError.launchFailed(
+                    Strings.hostLifecycleIssue(.unavailable))
             case .adoptionPending:
                 throw TerminalHostError.launchFailed(Strings.hostAdoptionPending)
             case .blocked(let issue):
@@ -889,7 +956,7 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         switch await controller.hostSelection() {
         case .managed: return await facade.latestSessionCatalogue()
         case .legacy: return rows.map { SessionCatalogue(sessions: $0) }
-        case .adoptionPending, .blocked: return nil
+        case .managedBootstrap, .adoptionPending, .blocked: return nil
         }
     }
     func blockNewWorkForHostCandidate(_ reason: String) async {
@@ -900,8 +967,13 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         switch error {
         case .launchFailed(let reason) where reason == Strings.hostAdoptionPending:
             return reason
-        case .launchFailed(let reason): return Strings.hostLifecycleIssue(
-            HostLifecycleIssue(rawValue: reason) ?? .unavailable)
+        case .launchFailed(let reason):
+            // Selection faults are thrown as HostLifecycleIssue raw tokens and
+            // need the localized table. Candidate faults already carry their
+            // own localized sentence and must be reported as such, never
+            // collapsed into a generic namespace message.
+            guard let issue = HostLifecycleIssue(rawValue: reason) else { return reason }
+            return Strings.hostLifecycleIssue(issue)
         default: return Strings.hostNamespaceUnavailable
         }
     }
@@ -945,7 +1017,7 @@ actor EndpointStreamOwner {
         case .legacy:
             next = .legacy
             host = legacy
-        case .adoptionPending, .blocked:
+        case .managedBootstrap, .adoptionPending, .blocked:
             return
         }
         guard next != endpoint else { return }

@@ -8,7 +8,7 @@ import MuxHavenIngress
 /// pre-upgrade location that could still hold a writer of the same identity.
 /// `primary` is the one the operation pins for inspect/stop/adoption; companions
 /// only broaden the ownership/exit proof.
-public struct HostServiceEndpoints: Sendable {
+public struct HostServiceEndpoints: Equatable, Sendable {
     public let primary: HostServicePaths
     public let companions: [HostServicePaths]
 
@@ -20,7 +20,7 @@ public struct HostServiceEndpoints: Sendable {
     public var all: [HostServicePaths] { [primary] + companions }
 }
 
-public struct HostServicePaths: Sendable {
+public struct HostServicePaths: Equatable, Sendable {
     public let namespace: String
     public let directory: URL
     public var socket: URL { directory.appendingPathComponent("c") }
@@ -96,6 +96,18 @@ public struct HostServicePaths: Sendable {
         return try HostServicePaths(namespace: namespace, preparedDirectory: directory)
     }
 
+    /// Name the durable runtime location for a plain (pre-managed) namespace
+    /// without creating, opening or replacing it. A caller may use this only to
+    /// describe the location it would open later: existence is not implied and
+    /// the value is not ownership evidence.
+    public static func prospective(namespace: String, base: URL? = nil) throws -> HostServicePaths {
+        try validate(namespace: namespace)
+        let base = try base ?? runtimeBaseURL()
+        let requested = base.appendingPathComponent(directoryName(namespace))
+        try validateSocketPath(requested.appendingPathComponent("c"))
+        return try HostServicePaths(namespace: namespace, preparedDirectory: requested)
+    }
+
     /// Every existing endpoint for this identity, in preference order: the
     /// durable location first, the pre-upgrade temporary location as a
     /// companion. `nil` when neither exists.
@@ -118,6 +130,14 @@ public struct HostServicePaths: Sendable {
             [try HostServicePaths(namespace: namespace, preparedDirectory: $0)]
         } ?? []
         return HostServiceEndpoints(primary: primary, companions: companions)
+    }
+
+    /// Discovery fallback when the full exclusion set cannot be resolved.
+    /// A routing hint is not a `HostServiceEndpoints` value for safe stop.
+    static func heldDurableEndpoint(namespace: String, cacheRoot: URL) throws -> HostServicePaths? {
+        guard let paths = try existing(namespace: namespace, base: runtimeBaseURL(cacheRoot: cacheRoot)),
+              HostServiceOwnership.executionState(paths: paths) == .held else { return nil }
+        return paths
     }
 
     /// The endpoint this operation must use. A held durable endpoint wins even
@@ -286,22 +306,41 @@ public struct HostServicePaths: Sendable {
         return try PrivateRuntimeDirectory.prepare(at: hosts.appendingPathComponent(namespace))
     }
 
+    /// The managed host directory for a namespace without preparing or creating
+    /// any component. Discovery uses it to prove whether a managed directory
+    /// database already exists.
+    public static func managedHostDirectoryPath(namespace: String, base: URL) throws -> URL {
+        try validate(namespace: namespace)
+        return base.appendingPathComponent("MuxHaven", isDirectory: true)
+            .appendingPathComponent("Hosts", isDirectory: true)
+            .appendingPathComponent(namespace, isDirectory: true)
+    }
+
     public static func catalogueDirectory(namespace: String) throws -> URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return try catalogueDirectory(namespace: namespace, base: support)
     }
 
     public static func catalogueDirectory(namespace: String, base: URL) throws -> URL {
+        try validate(namespace: namespace)
         let root = try PrivateRuntimeDirectory.prepare(at: base.appendingPathComponent("MuxHaven"))
-        if namespace == "org.muxhaven.local.app" {
+        if namespace == HostDeploymentNamespace.production {
             return try PrivateRuntimeDirectory.prepare(at: root.appendingPathComponent("Sessions"))
         }
         let instances = try PrivateRuntimeDirectory.prepare(at: root.appendingPathComponent("Instances"))
-        guard !namespace.isEmpty, namespace.utf8.count <= 150,
-              namespace.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0) }) else {
-            throw StatusIngressError.unsafeDirectory
-        }
         return try PrivateRuntimeDirectory.prepare(at: instances.appendingPathComponent(namespace))
+    }
+
+    /// Canonical legacy catalogue location without creating any parent. An
+    /// absent path is not an installation; callers must classify it read-only.
+    public static func cataloguePath(namespace: String, base: URL) throws -> URL {
+        try validate(namespace: namespace)
+        let root = base.appendingPathComponent("MuxHaven", isDirectory: true)
+        if namespace == HostDeploymentNamespace.production {
+            return root.appendingPathComponent("Sessions", isDirectory: true)
+        }
+        return root.appendingPathComponent("Instances", isDirectory: true)
+            .appendingPathComponent(namespace, isDirectory: true)
     }
 
     private static func validate(namespace: String) throws {

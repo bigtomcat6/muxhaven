@@ -390,6 +390,10 @@ public actor HostRecordUpgradeCoordinator {
 
     // MARK: - Status and cancellation
 
+    public func retainedUpgrades() async throws -> [(recordID: SessionRecordID, status: HostUpgradeStatus)] {
+        try await directory.retainedUpgrades()
+    }
+
     /// The exact retained operation for a record, used to reopen a failed or
     /// uncertain replacement without minting a second operation UUID. The
     /// durable directory remains the source of truth across GUI/window loss.

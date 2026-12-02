@@ -456,9 +456,7 @@ struct HostLifecycleConnectionTests {
                                                    connect: { _ in throw TerminalHostError.notRunning })
             let host = BackgroundHostSwitch(
                 controller: fixture.controller(probe: MaintenanceProbe()), facade: facade, legacy: peer,
-                bundledSupport: fixture.targetVerified.published.bundleURL,
-                deployment: HostRuntimeDeployment(baseDirectory: fixture.baseDirectory),
-                desktopNamespace: fixture.namespace, initialLegacySelectionForTesting: true)
+                initialLegacySelectionForTesting: true)
             let request = OpenCodeConversationRequest(workingDirectory: "/tmp")
             let terminal = try await host.createConversation(request)
             let create = UUID(), replacement = UUID()
@@ -493,9 +491,7 @@ struct HostLifecycleConnectionTests {
                                                  connect: { _ in throw TerminalHostError.notRunning })
             let host = BackgroundHostSwitch(
                 controller: fixture.controller(probe: MaintenanceProbe()), facade: facade, legacy: peer,
-                bundledSupport: fixture.targetVerified.published.bundleURL,
-                deployment: HostRuntimeDeployment(baseDirectory: fixture.baseDirectory),
-                desktopNamespace: fixture.namespace, initialLegacySelectionForTesting: true)
+                initialLegacySelectionForTesting: true)
             let service = OpenCodeAutomationService(
                 hostID: UUID(), hostGeneration: UUID(), serviceGeneration: UUID(),
                 version: "2.4.3", serverDirectory: "/tmp")

@@ -6,11 +6,13 @@ import MuxHavenHost
 
 /// The owned background-Host choice before the UI is wired to the eventual
 /// multiplexed facade. `legacy` is display-only compatibility while waiting;
-/// `adoptionReady` forbids automatic singleton registration; `managed` names
-/// the exact verified support runtime.
+/// `adoptionReady` forbids automatic singleton registration; `managedBootstrap`
+/// names a verified clean first managed directory that has not committed an
+/// owner yet; `managed` names the exact verified support runtime.
 enum HostLifecycleSelection: Sendable {
     case legacy(paths: HostServicePaths, catalogue: URL)
     case adoptionPending
+    case managedBootstrap
     case managed(runtime: HostRuntimeRecord, paths: HostServicePaths, catalogue: URL)
     case blocked(HostLifecycleIssue)
 }
@@ -380,6 +382,58 @@ actor HostLifecycleController {
 
     func hostSelection() async -> HostLifecycleSelection {
         if adoptionInProgress { return .adoptionPending }
+        // Durable managed authority is decided before any pre-managed endpoint
+        // is resolved. A damaged legacy lock is not evidence about a managed
+        // owner, and a verified clean bootstrap never needs one.
+        let origin: HostDirectoryStore.ManagedOrigin
+        do { origin = try await directory.managedOrigin() }
+        catch { return .blocked(mapIssue(error)) }
+        if adoptionInProgress { return .adoptionPending }
+        if let row = origin.adoption {
+            guard row.phase == .adopted else { return .adoptionPending }
+            // Validate immutable adoption provenance against its saved target
+            // and archive, but pass the prospective source location so an
+            // unreadable legacy endpoint cannot gate the managed owner.
+            do {
+                guard case .adopted = try await adoption.inspect(
+                    paths: legacyPaths, catalogue: legacyCatalogue) else {
+                    return .blocked(.invalidRuntime)
+                }
+            } catch let issue as HostLifecycleIssue {
+                return .blocked(issue)
+            } catch {
+                return .blocked(mapIssue(error))
+            }
+            return await managedSelection(ownerless: .blocked(.invalidRuntime))
+        }
+        if origin.isCleanBootstrap {
+            return await managedSelection(ownerless: .managedBootstrap)
+        }
+        return await legacySelection()
+    }
+
+    /// The exact active managed owner, or the caller's documented ownerless
+    /// state. This never resolves, opens or registers a pre-managed endpoint.
+    private func managedSelection(ownerless: HostLifecycleSelection) async
+        -> HostLifecycleSelection {
+        guard let snapshot = try? await directory.snapshot() else {
+            return .blocked(.storageUnavailable)
+        }
+        guard let active = snapshot.active,
+              let runtime = snapshot.runtimes.first(where: { $0.key == active }),
+              runtime.phase != .retired else {
+            return ownerless
+        }
+        guard let paths = try? managedPaths(runtime.namespace, runtime.key) else {
+            return .blocked(.storageUnavailable)
+        }
+        guard let catalogue = try? targetCatalogue(runtime) else {
+            return .blocked(.storageUnavailable)
+        }
+        return .managed(runtime: runtime, paths: paths, catalogue: catalogue)
+    }
+
+    private func legacySelection() async -> HostLifecycleSelection {
         let endpoints: HostServiceEndpoints
         do { endpoints = try resolveLegacyEndpoints() }
         catch { return .blocked(.unavailable) }
@@ -396,18 +450,7 @@ actor HostLifecycleController {
             // its normal legacy start; only a durable adoption row closes that path.
             return .legacy(paths: endpoints.primary, catalogue: legacyCatalogue)
         case .adopted:
-            guard let snapshot = try? await directory.snapshot(),
-                  let active = snapshot.active,
-                  let target = snapshot.runtimes.first(where: { $0.key == active }) else {
-                return .blocked(.invalidRuntime)
-            }
-            guard let paths = try? managedPaths(target.namespace, target.key) else {
-                return .blocked(.storageUnavailable)
-            }
-            guard let catalogue = try? targetCatalogue(target) else {
-                return .blocked(.storageUnavailable)
-            }
-            return .managed(runtime: target, paths: paths, catalogue: catalogue)
+            return await managedSelection(ownerless: .blocked(.invalidRuntime))
         case .blocked(let issue):
             return .blocked(issue)
         }
@@ -440,10 +483,31 @@ actor HostLifecycleController {
     /// the active build. A same-key desktop release only advances distribution
     /// provenance; it never restarts or prompts for the running Host.
     func activateBundledCandidate(explicit: Bool = false) async -> HostCandidateActivation {
-        // Only a completed adoption closes the legacy path. A live or pending
-        // legacy owner keeps its own selection; candidate recovery never
-        // competes with the importer.
-        guard case .adopted = await adoptionState() else { return .skipped }
+        guard !adoptionInProgress else { return .skipped }
+        let origin: HostDirectoryStore.ManagedOrigin
+        do { origin = try await directory.managedOrigin() }
+        catch { return .failed(nil, mapIssue(error)) }
+        if let row = origin.adoption {
+            // Only a completed adoption closes the legacy path. A live or
+            // pending legacy owner keeps its own selection; candidate recovery
+            // never competes with the importer.
+            guard row.phase == .adopted else { return .skipped }
+            // The source catalogue proves immutable adoption provenance; the
+            // legacy endpoint lock is deliberately not resolved here.
+            do {
+                guard case .adopted = try await adoption.inspect(
+                    paths: legacyPaths, catalogue: legacyCatalogue) else {
+                    return .failed(nil, .invalidRuntime)
+                }
+            } catch {
+                return .failed(nil, mapIssue(error))
+            }
+        } else {
+            // A managed directory created from positive clean discovery is its
+            // own authority; a compatibility-layout directory still waits for
+            // the explicit legacy adoption.
+            guard origin.isCleanBootstrap else { return .skipped }
+        }
         // Retirement protects this read-only selected-target set. A retained
         // review whose target is missing or retired is inconsistent authority
         // and must refuse activation before any publication, start or selection
@@ -457,13 +521,24 @@ actor HostLifecycleController {
         let activation = await activateCandidate(explicit: explicit, dependencies: retirement)
         switch activation {
         case .approvalRequired(let key), .failed(let key, _):
-            do {
-                try await selectOriginalAdoptionTarget(failedCandidate: key, dependencies: retirement)
-            } catch {
-                return .failed(key, mapIssue(error))
+            // Only the saved adoption target is a recovery authority. A first
+            // managed bootstrap has no earlier import to fall back to.
+            if origin.adoption != nil {
+                do {
+                    try await selectOriginalAdoptionTarget(
+                        failedCandidate: key, dependencies: retirement)
+                } catch {
+                    return .failed(key, mapIssue(error))
+                }
             }
         case .skipped, .current, .activated:
             break
+        }
+        if case .current = activation {
+            // Another driver may have committed this owner while this process
+            // still observed the previous endpoint. Publish the authoritative
+            // selection so endpoint subscribers move without a user action.
+            await publishSelectionChange()
         }
         return activation
     }
@@ -502,23 +577,49 @@ actor HostLifecycleController {
                 }
                 return .current(target.key)
             }
-            guard explicit || distributionOrder != nil else {
+            let origin = try await directory.managedOrigin()
+            // A verified empty first managed directory may select its only
+            // authenticated build without a user choice. This does not create
+            // ordering authority for a later cross-channel or downgrade move.
+            let firstBootstrap = snapshot.active == nil && origin.isCleanBootstrap
+            guard explicit || firstBootstrap || distributionOrder != nil else {
                 return .approvalRequired(target.key)
             }
-            _ = try await readyTarget(target, dependencies: dependencies,
-                                      requireCapability: true)
-            let revision = try await directory.snapshot().revision
+            let ready = try await readyTarget(target, dependencies: dependencies,
+                                              requireCapability: true)
+            // The importer's durable row changes the directory revision and
+            // makes this activation stale. Recheck the authority before the
+            // CAS as well, so a candidate is not selected beside a transition
+            // that started during readiness.
+            let currentOrigin = try await directory.managedOrigin()
+            let authorityUnchanged = origin.adoption == nil
+                ? (currentOrigin.adoption == nil && currentOrigin.isCleanBootstrap)
+                : currentOrigin.adoption == origin.adoption
+            guard authorityUnchanged else {
+                throw HostLifecycleIssue.staleReview
+            }
             try await directory.activate(
                 target.key, order: distributionOrder,
-                expectedRevision: revision, explicit: explicit)
+                expectedRevision: ready.revision,
+                explicit: explicit || firstBootstrap)
             await publishSelectionChange()
             return .activated(target.key)
-        } catch let issue as HostLifecycleIssue {
-            if issue == .approvalRequired {
-                return .approvalRequired(candidateKey)
-            }
-            return .failed(candidateKey, issue)
         } catch {
+            // A concurrent driver may have committed this exact owner during
+            // readiness. The loser reads and uses that winner; it never
+            // restarts, retires or relabels it.
+            if let key = candidateKey,
+               let snapshot = try? await directory.snapshot(),
+               snapshot.active == key,
+               snapshot.runtimes.first(where: { $0.key == key })?.phase == .active {
+                return .current(key)
+            }
+            if let issue = error as? HostLifecycleIssue {
+                if issue == .approvalRequired {
+                    return .approvalRequired(candidateKey)
+                }
+                return .failed(candidateKey, issue)
+            }
             return .failed(candidateKey, mapIssue(error))
         }
     }
@@ -538,6 +639,10 @@ actor HostLifecycleController {
             defer { inFlightLegacyEnsures.remove(token) }
             try await legacyEnsure()
         case .adoptionPending:
+            throw HostLifecycleIssue.unavailable
+        case .managedBootstrap:
+            // The verified first bootstrap has no owner yet. Its candidate
+            // activation is the only start authority; never register legacy.
             throw HostLifecycleIssue.unavailable
         case .managed(let runtime, _, _):
             guard runtime.phase == .active || runtime.phase == .draining else {
@@ -612,7 +717,12 @@ actor HostLifecycleController {
     /// selection/start; the typed report is retained before the connection error.
     func reconcileOnConnection() async -> HostLifecycleReconciliation {
         let report = await reconciliationBeforeRetirement()
-        return await retireAfterReconciliation(report)
+        let completed = await retireAfterReconciliation(report)
+        // Observation is authoritative for this pass. A competing driver may
+        // have committed a different owner since the last notification, so
+        // endpoint subscribers get the current selection without a user action.
+        await publishSelectionChange()
+        return completed
     }
 
     /// The connection phase that must complete before the bundled candidate is
@@ -947,6 +1057,9 @@ actor HostLifecycleController {
         let runtime: HostRuntimeRecord
         let host: HostReference
         let publication: HostMaintenancePublicationIdentity
+        /// Revision observed together with the exact executing generation.
+        /// Activation compares-and-swaps against this value.
+        let revision: UInt64
     }
 
     private func readyTarget(_ runtime: HostRuntimeRecord,
@@ -965,7 +1078,8 @@ actor HostLifecycleController {
             throw HostLifecycleIssue.unsupported
         }
         let host = HostReference(hostID: hostID, generation: generation)
-        guard try await directory.executingGeneration(build: runtime.key) == host else {
+        let observed = try await directory.observedExecutingGeneration(build: runtime.key)
+        guard observed.host == host else {
             throw HostLifecycleIssue.staleReview
         }
         guard let verified = try await dependencies.published(runtime),
@@ -975,7 +1089,8 @@ actor HostLifecycleController {
             throw HostLifecycleIssue.invalidRuntime
         }
         return ReadyTarget(runtime: runtime, host: host,
-                           publication: try verified.maintenanceIdentity())
+                           publication: try verified.maintenanceIdentity(),
+                           revision: observed.revision)
     }
 
     private func currentTarget(_ reviewed: HostUpdateReview) async throws
@@ -1604,11 +1719,14 @@ actor HostLifecycleController {
         var info = stat()
         if lstat(url.path, &info) != 0 {
             guard create, errno == ENOENT else { throw HostLifecycleIssue.storageUnavailable }
-            do {
-                try FileManager.default.createDirectory(
-                    at: url, withIntermediateDirectories: false,
-                    attributes: [.posixPermissions: 0o700])
-            } catch { throw HostLifecycleIssue.storageUnavailable }
+            // `mkdir` reports an existing directory as EEXIST. A competing
+            // driver may have created it after our absence check; validate the
+            // node below instead of turning that first-bootstrap race into a
+            // storage fault.
+            let result = url.path.withCString { mkdir($0, 0o700) }
+            guard result == 0 || errno == EEXIST else {
+                throw HostLifecycleIssue.storageUnavailable
+            }
         }
         guard lstat(url.path, &info) == 0,
               info.st_mode & S_IFMT == S_IFDIR,
