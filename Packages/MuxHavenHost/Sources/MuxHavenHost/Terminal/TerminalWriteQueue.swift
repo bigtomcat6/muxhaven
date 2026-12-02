@@ -8,6 +8,8 @@ struct TerminalWriteQueue {
         let id = UUID()
         var bytes: [UInt8]
         let isReply: Bool
+        /// Monotonic submission time for tracing; replies remain untraced.
+        let enqueuedAt: UInt64?
         let completion: (@Sendable (Bool) -> Void)?
     }
     private var pending: [Write] = []
@@ -15,7 +17,7 @@ struct TerminalWriteQueue {
     private var replyBytes = 0
     private var stopped = false
 
-    mutating func enqueue(_ bytes: [UInt8], isReply: Bool,
+    mutating func enqueue(_ bytes: [UInt8], isReply: Bool, enqueuedAt: UInt64? = nil,
                           completion: (@Sendable (Bool) -> Void)? = nil) -> Bool {
         guard !stopped else { return false }
         if isReply {
@@ -26,7 +28,8 @@ struct TerminalWriteQueue {
         if isReply, let last = pending.indices.last, pending[last].isReply {
             pending[last].bytes += bytes
         } else {
-            pending.append(Write(bytes: bytes, isReply: isReply, completion: completion))
+            pending.append(Write(bytes: bytes, isReply: isReply, enqueuedAt: enqueuedAt,
+                                 completion: completion))
         }
         return true
     }

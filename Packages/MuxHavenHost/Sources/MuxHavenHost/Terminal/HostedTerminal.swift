@@ -354,13 +354,14 @@ final class HostedTerminal: @unchecked Sendable {
     }
 
     func sendInput(_ bytes: [UInt8]) async throws {
+        let submittedAt = DispatchTime.now().uptimeNanoseconds
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             queue.async { [self] in
                 guard let state, state.session.process == .running else {
                     continuation.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.state", terminal: initialSession.id, state: state?.session.process))
                     return
                 }
-                state.sendInput(bytes, completion: continuation)
+                state.sendInput(bytes, submittedAt: submittedAt, completion: continuation)
             }
         }
     }
@@ -385,7 +386,7 @@ final class HostedTerminal: @unchecked Sendable {
         private var focusedAttachments: Set<UUID> = []
         private var encodeScheduled = false
         private var presentationCadence = PresentationCadence()
-        private let performanceTrace = PresentationPerformanceTrace()
+        private let performanceTrace: PresentationPerformanceTrace
         private var finished = false
         private var writes = TerminalWriteQueue()
         private var writeFailed = false
@@ -473,6 +474,7 @@ final class HostedTerminal: @unchecked Sendable {
              baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
              control: OpenCodeBridgeControlServer? = nil, controlRoutes: OpenCodeControlRoutes? = nil,
              sourceEndAdmission: HostSourceEndAdmission = HostSourceEndAdmission(),
+             performanceTrace: PresentationPerformanceTrace = PresentationPerformanceTrace(),
              agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil,
              acquireMaster: (LocalProcess) -> Result<Int32?, LocalProcessError> = { $0.duplicatePrimaryDescriptor() }) throws {
             try Self.validateLaunch(spec)
@@ -481,6 +483,7 @@ final class HostedTerminal: @unchecked Sendable {
             self.changes = changes
             self.routes = routes
             self.sourceEndAdmission = sourceEndAdmission
+            self.performanceTrace = performanceTrace
             self.managedResumeSession = spec.startup?.resumeSessionID
             self.managedClaudeLaunch = spec.startup?.harness == .claudeCode
             self.monitorSession = monitorSession
@@ -1149,19 +1152,27 @@ final class HostedTerminal: @unchecked Sendable {
             return snapshot
         }
 
-        func sendInput(_ bytes: [UInt8], completion: CheckedContinuation<Void, any Error>) {
+        func sendInput(_ bytes: [UInt8], submittedAt: UInt64,
+                       completion: CheckedContinuation<Void, any Error>) {
+            let queueEnteredAt = DispatchTime.now().uptimeNanoseconds
             guard !sourceEndAdmission.hasContextPublication else {
                 completion.resume(throwing: SourceEndAdmissionFailure(issue: .staleReview)); return
             }
             let terminalID = session.id
-            guard !finished, !writeFailed, writes.enqueue(bytes, isReply: false, completion: { succeeded in
-                if succeeded { completion.resume() }
-                else { completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.writeFailed", terminal: terminalID)) }
-            }) else {
+            guard !finished, !writeFailed, writes.enqueue(bytes, isReply: false,
+                enqueuedAt: queueEnteredAt, completion: { succeeded in
+                    if succeeded { completion.resume() }
+                    else { completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.writeFailed", terminal: terminalID)) }
+                }) else {
                 completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.queueRejected", terminal: session.id, state: session.process, stopped: finished))
                 return
             }
-            if !bytes.isEmpty { statusRouter.noteUserInput() }
+            if !bytes.isEmpty {
+                statusRouter.noteUserInput()
+                performanceTrace.record(
+                    phase: .inputQueueWait, byteCount: bytes.count, rowCount: 0,
+                    durationNanoseconds: queueEnteredAt >= submittedAt ? queueEnteredAt - submittedAt : 0)
+            }
             activity()
             sendNextWrite()
         }
@@ -1183,11 +1194,25 @@ final class HostedTerminal: @unchecked Sendable {
             guard !finished, let write = writes.next() else { return }
             let id = write.id
             let count = write.bytes.count
+            let tracesUserInput = !write.isReply && count > 0
+            if tracesUserInput, let enqueuedAt = write.enqueuedAt {
+                let now = DispatchTime.now().uptimeNanoseconds
+                performanceTrace.record(
+                    phase: .inputWriteWait, byteCount: count, rowCount: 0,
+                    durationNanoseconds: now >= enqueuedAt ? now - enqueuedAt : 0)
+            }
+            let submittedAt = DispatchTime.now().uptimeNanoseconds
             process.send(data: write.bytes[...]) { [weak self] result in
+                let completedAt = DispatchTime.now().uptimeNanoseconds
                 guard let self else { return }
                 // LocalProcess can complete inline or on its writer queue; never synchronously join.
                 self.queue.async { [weak self] in
                     guard let self, !self.finished else { return }
+                    if tracesUserInput {
+                        self.performanceTrace.record(
+                            phase: .inputWrite, byteCount: count, rowCount: 0,
+                            durationNanoseconds: completedAt >= submittedAt ? completedAt - submittedAt : 0)
+                    }
                     let healthy = self.writes.complete(id, result: result, expectedBytes: count)
                     if healthy { self.sendNextWrite() }
                     else { self.stopWriting() }
