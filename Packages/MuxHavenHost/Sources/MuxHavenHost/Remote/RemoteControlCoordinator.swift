@@ -169,6 +169,12 @@ protocol RemoteControlTerminal: Sendable {
     func detach(_ id: UUID)
     func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool,
                              remoteAdmission: RemoteEffectAdmission?)
+    /// Discards queued input admitted before a presentation-lifetime cut while preserving the
+    /// exact controller epoch, focus ownership and monotone sequence. The active kernel write
+    /// still reports its own result and is never replayed. A nonmatching epoch/attachment is a
+    /// no-op.
+    func cutControlInput(epoch: UUID, attachment: UUID,
+                         remoteAdmission: RemoteEffectAdmission?)
     func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
                            completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws
 }
@@ -557,6 +563,24 @@ actor HostAccessCoordinator {
             throw error
         }
         return sequence
+    }
+
+    /// Fences the exact current grant's terminal input lane at a presentation-lifetime cut
+    /// without revoking the controller, its epoch or its monotone sequence. Work admitted for
+    /// the predecessor lane but not yet handed to the kernel is discarded, so no queued effect
+    /// can inherit the successor snapshot. A caller that is no longer controlling this exact
+    /// attachment is a no-op, never consent to cut another lane.
+    func cutInputLane(peer: HostPeer, attachmentID: UUID) {
+        guard !invalidated, peer.admitsWork,
+              let attachment = attachments[attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.target?.isLive == true,
+              let controller = controllers[attachment.terminalID],
+              controller.attachment == attachmentID,
+              controller.grant != nil,
+              let target = attachment.target else { return }
+        target.cutControlInput(epoch: controller.epoch, attachment: attachmentID,
+                               remoteAdmission: attachment.peer.remoteAdmission)
     }
 
     /// Local Unix RPC keeps completion-based input replies and no wire changes.

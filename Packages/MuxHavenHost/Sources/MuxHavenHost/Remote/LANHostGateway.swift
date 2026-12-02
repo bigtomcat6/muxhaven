@@ -40,6 +40,19 @@ public enum LANGatewayError: Error, Equatable, Sendable {
     case snapshotTooLarge, snapshotInProgress, closed
 }
 
+/// Internal selection of the dormant snapshot-continuity surface.
+///
+/// Production is always `.disabled`: the public initializer keeps that default, the gateway
+/// never advertises or negotiates `RemoteCapabilities.snapshotContinuity`, and every
+/// continuity record therefore fails closed on a served connection. `.synthetic` exists only
+/// so the Host transition fence and its cut validation can be exercised end to end against a
+/// synthetic channel until a real client renderer can prove snapshot application. Selecting
+/// it must never be reachable from configuration, the wire or the app.
+enum LANHostContinuitySeam: Equatable, Sendable {
+    case disabled
+    case synthetic
+}
+
 /// The presentation/grid boundary owned by the Host. Implemented by the persistent
 /// catalogue owner; a test fixture supplies the same values without PTYs or Keychain.
 protocol LANHostSessionSource: Sendable {
@@ -260,6 +273,9 @@ public actor LANHostGateway {
         var synchronized = false
         /// Both resets and deltas must be exactly one past the last passive event.
         var passiveSequence: UInt64 = 0
+        /// Dormant continuity fence. `nil` in production, so a served connection keeps its
+        /// legacy reset behavior unchanged.
+        var continuity: RemoteSnapshotContinuityFence?
     }
 
     private final class ConnectionState: @unchecked Sendable {
@@ -268,6 +284,7 @@ public actor LANHostGateway {
         let channel: any LANGatewayChannel
         let outbound: LANOutbound
         let gate = LANGatewaySnapshotGate()
+        let continuity: LANHostContinuitySeam
         var attachments: [UUID: AttachmentState] = [:]
         var negotiatedConnectionID: UUID
         var lastSequence: UInt64 = 0
@@ -284,10 +301,12 @@ public actor LANHostGateway {
 
         init(id: UUID, peer: HostPeer, channel: any LANGatewayChannel,
              coordinator: HostAccessCoordinator, admission: @escaping RemoteEffectAdmission,
+             continuity: LANHostContinuitySeam,
              onWriteFailure: @escaping @Sendable () async -> Void) {
             self.id = id
             self.peer = peer
             self.channel = channel
+            self.continuity = continuity
             self.outbound = LANOutbound(channel: channel, peer: peer, coordinator: coordinator,
                                         admission: admission, onFailure: onWriteFailure)
             self.negotiatedConnectionID = peer.connectionID
@@ -299,6 +318,7 @@ public actor LANHostGateway {
     private let coordinator: HostAccessCoordinator
     private let source: any LANHostSessionSource
     private let clock: any LANGatewayClock
+    private let continuity: LANHostContinuitySeam
     private var connections: [UUID: ConnectionState] = [:]
     private var stopped = false
     private var trustTask: Task<Void, Never>?
@@ -318,12 +338,14 @@ public actor LANHostGateway {
 
     init(owner: HostReference, trust: any LANGatewayTrust,
          coordinator: HostAccessCoordinator, source: any LANHostSessionSource,
-         clock: any LANGatewayClock = SystemLANGatewayClock()) {
+         clock: any LANGatewayClock = SystemLANGatewayClock(),
+         continuity: LANHostContinuitySeam = .disabled) {
         self.owner = owner
         self.trust = trust
         self.coordinator = coordinator
         self.source = source
         self.clock = clock
+        self.continuity = continuity
     }
 
     /// Accepts one already-verified transport. A peer rejected by trust, capacity or
@@ -353,7 +375,8 @@ public actor LANHostGateway {
         peer.startLiveness(now: { [clock] in clock.now() })
         let id = UUID()
         let state = ConnectionState(id: id, peer: peer, channel: channel,
-                                    coordinator: coordinator, admission: admission) { [weak self] in
+                                    coordinator: coordinator, admission: admission,
+                                    continuity: continuity) { [weak self] in
             await self?.transportFailed(id)
         }
         connections[state.id] = state
@@ -650,7 +673,18 @@ public actor LANHostGateway {
         case .requestControl(let request):
             guard request.appliedSnapshot == nil else { throw LANGatewayError.invalidMessage }
         case .input(let input):
-            guard input.appliedSnapshot == nil else { throw LANGatewayError.invalidMessage }
+            // Only the internal synthetic seam admits a binding, and only so the dormancy
+            // fence can be exercised end to end; it is still validated against the exact
+            // fence before admission. Production rejects it here, before any await.
+            if state.continuity == .disabled, input.appliedSnapshot != nil {
+                throw LANGatewayError.invalidMessage
+            }
+        case .appliedSnapshot:
+            guard state.continuity == .synthetic else { throw LANGatewayError.invalidMessage }
+        case .continuityTransition:
+            // The Host is the sole producer of transition records. A client record is never
+            // authority and never rewrites a lifetime.
+            throw LANGatewayError.invalidMessage
         default:
             break
         }
@@ -688,6 +722,8 @@ public actor LANHostGateway {
             try await release(state, requestID: message.requestID, grant: grant)
         case .input(let value):
             try await submitInput(state, requestID: message.requestID, input: value)
+        case .appliedSnapshot(let proof):
+            try await appliedSnapshot(state, proof: proof)
         case .heartbeat(.pong(let challenge)):
             if state.outstandingPing == challenge {
                 guard state.peer.refreshLiveness() else { close(state); return }
@@ -913,14 +949,26 @@ public actor LANHostGateway {
             // First event must be sequence 1 (passiveSequence starts at 0); any forward
             // jump is a lost event, not a permitted resync. Fail this attachment closed.
             guard sequence == attachment.passiveSequence + 1 else { throw LANGatewayError.invalidMessage }
+            let snapshotID = UUID()
+            let transition = try await recordContinuityReset(state, attachmentID: attachmentID,
+                                                             session: attachment.session,
+                                                             snapshotID: snapshotID,
+                                                             position: sequence)
             try await snapshot(state, attachmentID: attachmentID,
-                               session: attachment.session, bytes: bytes, grid: grid)
+                               session: attachment.session, bytes: bytes, grid: grid,
+                               snapshotID: snapshotID, transition: transition)
             state.attachments[attachmentID]?.passiveSequence = sequence
             state.attachments[attachmentID]?.synchronized = true
         case .passive(.delta(let sequence, let bytes)):
             guard attachment.synchronized,
                   sequence == attachment.passiveSequence + 1 else {
                 throw LANGatewayError.invalidMessage
+            }
+            // The fence records the exact delivered range; it never gates deltas, which stay
+            // best-effort presentation. Only the input lane waits for the applied proof.
+            if var fence = attachment.continuity {
+                try fence.deliver(position: sequence)
+                state.attachments[attachmentID]?.continuity = fence
             }
             try await send(state, try RemoteMessage(
                 requestID: UUID(), connectionID: state.negotiatedConnectionID,
@@ -941,6 +989,45 @@ public actor LANHostGateway {
         }
     }
 
+    /// Records the producer lifetime boundary a reset implies. A production connection has no
+    /// fence, so it emits no transition record and keeps the legacy reset behavior. Under the
+    /// synthetic seam the first passive reset opens position 1 (already proven by the attach
+    /// handshake) and every later reset cuts the current lifetime at its exact next position,
+    /// fencing the exact current grant's terminal input lane so no predecessor effect inherits
+    /// the successor snapshot.
+    private func recordContinuityReset(_ state: ConnectionState, attachmentID: UUID,
+                                       session: RemoteSessionReference, snapshotID: UUID,
+                                       position: UInt64) async throws -> SnapshotLifetimeTransition? {
+        guard state.continuity == .synthetic else { return nil }
+        guard let attachment = state.attachments[attachmentID] else { return nil }
+        if var fence = attachment.continuity {
+            let transition = try fence.cut(snapshotID: snapshotID, position: position)
+            state.attachments[attachmentID]?.continuity = fence
+            await coordinator.cutInputLane(peer: state.peer, attachmentID: attachmentID)
+            return transition
+        }
+        guard position == 1 else { throw LANGatewayError.invalidMessage }
+        state.attachments[attachmentID]?.continuity = RemoteSnapshotContinuityFence(
+            session: session, attachmentID: attachmentID, snapshotID: snapshotID)
+        return nil
+    }
+
+    /// Synthetic-seam only: records the client's proof that it applied an exact position of the
+    /// current successor lifetime. A proof naming a retired lifetime, a foreign attachment or
+    /// an undelivered position fails closed and closes this connection; it never unfences
+    /// another lifetime and never becomes an input or control acknowledgement.
+    private func appliedSnapshot(_ state: ConnectionState, proof: AppliedSnapshot) async throws {
+        guard let attachment = state.attachments[proof.attachmentID],
+              var fence = attachment.continuity,
+              proof.session == attachment.session,
+              proof.attachmentID == fence.attachmentID else {
+            throw LANGatewayError.invalidMessage
+        }
+        do { try fence.prove(proof.applied) }
+        catch { throw LANGatewayError.invalidMessage }
+        state.attachments[proof.attachmentID]?.continuity = fence
+    }
+
     /// Maps adapter failures to the small wire failure vocabulary. An incompatible hello is
     /// distinguishable from an authorization failure; transport errors remain access denied.
     private func failure(for error: any Error) -> RemoteConnectionFailure {
@@ -951,13 +1038,25 @@ public actor LANHostGateway {
 
     private func snapshot(_ state: ConnectionState, attachmentID: UUID,
                           session: RemoteSessionReference,
-                          bytes: [UInt8], grid: TerminalGrid) async throws {
+                          bytes: [UInt8], grid: TerminalGrid,
+                          snapshotID: UUID,
+                          transition: SnapshotLifetimeTransition?) async throws {
         guard bytes.count <= RemoteProtocolLimits.maximumSnapshotBytes else {
             throw LANGatewayError.snapshotTooLarge
         }
         await state.gate.acquire()
         do {
-            let snapshotID = UUID()
+            // The transition record names the exact retired and successor lifetimes and
+            // precedes the new descriptor plus every chunk for this attachment. The control
+            // lane cannot overtake an earlier frame that owns the same attachment, so a client
+            // observes the cut before the successor snapshot and can never pair old bytes with
+            // the new lifetime.
+            if let transition {
+                try await send(state, try RemoteMessage(
+                    requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                    generation: owner.generation, sequence: 1,
+                    payload: .continuityTransition(transition)), attachmentID: attachmentID)
+            }
             try await send(state, try RemoteMessage(
                 requestID: UUID(), connectionID: state.negotiatedConnectionID,
                 generation: owner.generation, sequence: 1,
@@ -1056,6 +1155,25 @@ public actor LANHostGateway {
                              input: RemoteInput) async throws {
         guard state.attachments[input.grant.attachmentID]?.synchronized == true else {
             throw LANGatewayError.invalidMessage
+        }
+        // Dormant fence: once a reset opened a successor lifetime, this attachment's input
+        // lane stays closed until the client proves it applied that exact lifetime. The
+        // control grant stays current; only input is fenced, and the proof can never stand in
+        // for an input acknowledgement. A binding attached to input is that proof: it is
+        // validated against the current fence before any coordinator sequence advance, and an
+        // unbound input still needs an already-proven seat.
+        if let fence = state.attachments[input.grant.attachmentID]?.continuity {
+            var updated = fence
+            if let binding = input.appliedSnapshot {
+                guard binding.session == fence.session,
+                      binding.attachmentID == fence.attachmentID else {
+                    throw LANGatewayError.invalidMessage
+                }
+                do { try updated.prove(binding.applied) }
+                catch { throw LANGatewayError.invalidMessage }
+            }
+            guard updated.permitsInput else { throw LANGatewayError.invalidMessage }
+            state.attachments[input.grant.attachmentID]?.continuity = updated
         }
         let accepted = try await coordinator.submit(
             peer: state.peer, grant: input.grant, sequence: input.inputSequence,

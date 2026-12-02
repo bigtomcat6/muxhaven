@@ -133,6 +133,16 @@ final class HostedTerminal: @unchecked Sendable {
         }
     }
 
+    /// Preserves the exact control epoch at a presentation cut while discarding queued
+    /// predecessor-lane input. Focus and the monotone sequence stay unchanged.
+    func cutControlInput(epoch: UUID, attachment: UUID,
+                         remoteAdmission: RemoteEffectAdmission? = nil) {
+        queue.sync {
+            state?.cutControlInput(epoch: epoch, attachment: attachment,
+                                   remoteAdmission: remoteAdmission)
+        }
+    }
+
     /// Test-only evidence for the exact epoch/attachment gate used by the
     /// permission verdict commit. The production commit reads the same state
     /// inside its terminal-queue turn.
@@ -1343,6 +1353,22 @@ final class HostedTerminal: @unchecked Sendable {
             }
             if let previous { writes.cancelPending(epoch: previous) }
             if let previousAttachment { setFocus(previousAttachment, focused: false) }
+        }
+
+        /// A presentation cut preserves the exact controller epoch and focus ownership while
+        /// discarding queued input that the previous snapshot lifetime admitted. Bytes the
+        /// kernel already accepted are never recalled or replayed; the active write reports
+        /// its own result.
+        func cutControlInput(epoch: UUID, attachment: UUID,
+                             remoteAdmission: RemoteEffectAdmission?) {
+            guard controlInputEpoch == epoch, controlInputAttachment == attachment else { return }
+            self.remoteAdmission = remoteAdmission
+            let cancelled = controlInputQueue
+            controlInputQueue.removeAll()
+            for item in cancelled {
+                completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+            }
+            writes.cancelPending(epoch: epoch)
         }
 
         /// Exact current grant check used by a permission verdict commit. The

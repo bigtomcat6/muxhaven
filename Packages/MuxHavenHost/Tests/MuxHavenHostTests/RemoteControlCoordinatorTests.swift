@@ -293,6 +293,47 @@ struct RemoteControlCoordinatorTests {
         }
     }
 
+    /// A presentation-lifetime cut preserves the exact current controller, grant epoch and
+    /// monotone sequence while fencing that terminal's input lane. It never revokes the grant,
+    /// never cuts another peer's lane and never resumes work after reclaim.
+    @Test func cutInputLanePreservesGrantAndDiscardsQueuedPredecessorWork() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let remoteAttachment = UUID()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: remoteAttachment, target: fixture.target) == false)
+
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: remoteAttachment, requestEnvelopeID: UUID())
+        let grant = try await fixture.coordinator.approve(requestID: request.id,
+                                                          owner: fixture.owner)
+
+        // An unknown attachment cannot cut another lane.
+        try await fixture.coordinator.cutInputLane(peer: fixture.remote,
+                                                   attachmentID: UUID())
+        #expect(fixture.target.cutEpochs.isEmpty)
+
+        try await fixture.coordinator.cutInputLane(peer: fixture.remote,
+                                                   attachmentID: remoteAttachment)
+        #expect(fixture.target.cutEpochs == [grant.epoch])
+        let status = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(status.activeControllers.map(\.identity.epoch) == [grant.epoch])
+        // The preserved grant continues one monotone sequence after the cut.
+        _ = try await fixture.coordinator.submit(peer: fixture.remote, grant: grant,
+                                                 sequence: 1,
+                                                 event: .input(Data([76])))
+        #expect(fixture.target.inputs == [[76]])
+
+        // After reclaim, the same peer can no longer cut this terminal's lane.
+        try await fixture.coordinator.reclaim(terminalID: fixture.target.terminalID,
+                                              owner: fixture.owner)
+        try await fixture.coordinator.cutInputLane(peer: fixture.remote,
+                                                   attachmentID: remoteAttachment)
+        #expect(fixture.target.cutEpochs == [grant.epoch])
+    }
+
     @Test func pendingApprovalExpiresOnTheOwnerMonotonicClock() async throws {
         let clock = ControlClock()
         let fixture = try await ControlFixture.make(now: { clock.now })
@@ -399,6 +440,65 @@ struct RemoteControlCoordinatorTests {
         try await direct.value
         #expect(writer.writes == [[76]])
         #expect(terminal.snapshot().process == .running)
+        withExtendedLifetime(remotePTYAttachment) {}
+        try? terminal.terminate()
+        await coordinator.disconnect(peer: remote)
+        await coordinator.disconnect(peer: local.peer)
+        local.finish()
+    }
+
+    @Test func cutInputLaneDiscardsQueuedInputAndPreservesTheSameGrant() async throws {
+        let writer = BlockingWriter()
+        let terminal = try HostedTerminal(
+            spec: TerminalLaunchSpec(executable: "/bin/cat", workingDirectory: "/tmp",
+                                     title: "continuity cut fixture", harness: .shell),
+            write: { bytes, completion in writer.send(bytes, completion: completion) })
+        let attachment = terminal.attach()
+        while terminal.snapshot().process != .running { await Task.yield() }
+        let local = try LocalPeerFixture()
+        let owner = try local.peer.localOwner()
+        let coordinator = HostAccessCoordinator(owner: HostReference(
+            hostID: UUID(), generation: UUID()))
+        #expect(try await coordinator.register(
+            peer: local.peer, terminalID: attachment.terminalID,
+            attachmentID: attachment.id, target: terminal) == true)
+        try await coordinator.configureSharing(enabled: true, owner: owner)
+
+        let deviceID = try DeviceID(spkiSHA256: Data(repeating: 9, count: 32))
+        let remote = ControlTrust([deviceID]).peer(deviceID, coordinator: coordinator)
+        let remotePTYAttachment = terminal.attach()
+        let remoteAttachment = remotePTYAttachment.id
+        #expect(try await coordinator.register(
+            peer: remote, terminalID: attachment.terminalID,
+            attachmentID: remoteAttachment, target: terminal) == false)
+        let request = try await coordinator.requestControl(
+            peer: remote, attachmentID: remoteAttachment, requestEnvelopeID: UUID())
+        let grant = try await coordinator.approve(requestID: request.id, owner: owner)
+        let epoch = try #require(await coordinator.controlEpoch(
+            peer: remote, terminalID: attachment.terminalID, attachmentID: remoteAttachment))
+
+        // An active ordinary write blocks the outbox. Remote input admitted behind it is still
+        // queued for the kernel when the presentation cut arrives, so the cut must discard it
+        // without revoking the grant, disturbing focus or touching the active write.
+        let direct = Task { try await terminal.sendInput([76]) }
+        while writer.writes.isEmpty { await Task.yield() }
+        _ = try await coordinator.submit(peer: remote, grant: grant, sequence: 1,
+                                         event: .input(Data([65])))
+        try await coordinator.cutInputLane(peer: remote, attachmentID: remoteAttachment)
+        #expect(await coordinator.controlEpoch(
+            peer: remote, terminalID: attachment.terminalID,
+            attachmentID: remoteAttachment) == epoch)
+        #expect(terminal.controlIsCurrentForTesting(epoch: epoch,
+                                                    attachment: remoteAttachment))
+        writer.complete()
+        try await direct.value
+        #expect(writer.writes == [[76]])
+        #expect(terminal.snapshot().process == .running)
+
+        // The preserved grant resumes at its exact next sequence.
+        _ = try await coordinator.submit(peer: remote, grant: grant, sequence: 2,
+                                         event: .input(Data([66])))
+        #expect(writer.writes == [[76], [66]])
         withExtendedLifetime(remotePTYAttachment) {}
         try? terminal.terminate()
         await coordinator.disconnect(peer: remote)
@@ -718,6 +818,7 @@ private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
         var detached: [UUID] = []
         var controlAttachment: UUID?
         var controlEpochs: [UUID] = []
+        var cutEpochs: [UUID] = []
     }
     let terminalID: TerminalSessionID
     private let state = Mutex(State())
@@ -732,6 +833,7 @@ private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
     var grid: (columns: Int, rows: Int)? { state.withLock { $0.grid } }
     var detached: [UUID] { state.withLock { $0.detached } }
     var controlEpochs: [UUID] { state.withLock { $0.controlEpochs } }
+    var cutEpochs: [UUID] { state.withLock { $0.cutEpochs } }
     var isLive: Bool { live }
 
     func detach(_ id: UUID) { state.withLock { $0.detached.append(id) } }
@@ -752,6 +854,14 @@ private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
             state.withLock { $0.grid = (grid.columns, grid.rows) }
         }
         completion?(.success(()))
+    }
+
+    func cutControlInput(epoch: UUID, attachment: UUID,
+                         remoteAdmission: RemoteEffectAdmission?) {
+        state.withLock {
+            guard $0.controlAttachment == attachment else { return }
+            $0.cutEpochs.append(epoch)
+        }
     }
 }
 
