@@ -571,4 +571,193 @@ struct RemoteWireTests {
         }
     }
 
+    // MARK: - Dormant T1 snapshot continuity
+
+    private func continuityTransition(_ attachment: UUID, predecessor: PassiveStreamPosition?,
+                                      successor: PassiveStreamPosition) throws -> RemoteMessage {
+        try message(.continuityTransition(SnapshotLifetimeTransition(
+            session: reference, attachmentID: attachment, predecessor: predecessor, successor: successor)))
+    }
+
+    private func appliedSnapshot(_ attachment: UUID, applied: PassiveStreamPosition,
+                                 sequence: UInt64 = 1) throws -> RemoteMessage {
+        try message(.appliedSnapshot(AppliedSnapshot(
+            session: reference, attachmentID: attachment, applied: applied)), sequence: sequence)
+    }
+
+    @Test func roundTripsDormantContinuityRecordsThroughFraming() throws {
+        let attachment = UUID(), predecessorID = UUID(), successorID = UUID()
+        let predecessor = PassiveStreamPosition(attachmentID: attachment, snapshotID: predecessorID, position: 3)
+        let successor = PassiveStreamPosition(attachmentID: attachment, snapshotID: successorID, position: 5)
+        let transition = try continuityTransition(attachment, predecessor: predecessor, successor: successor)
+        let applied = try appliedSnapshot(attachment, applied: successor, sequence: 2)
+        let initial = try continuityTransition(attachment, predecessor: nil,
+            successor: PassiveStreamPosition(attachmentID: attachment, snapshotID: successorID, position: 1))
+        #expect(transition.payload == .continuityTransition(SnapshotLifetimeTransition(
+            session: reference, attachmentID: attachment, predecessor: predecessor, successor: successor)))
+        #expect(applied.payload == .appliedSnapshot(AppliedSnapshot(
+            session: reference, attachmentID: attachment, applied: successor)))
+
+        let bytes = try RemoteWireCodec.encode(transition) + RemoteWireCodec.encode(applied)
+        for split in [0, 1, 4, 7, bytes.count / 2, bytes.count - 1, bytes.count] {
+            var decoder = RemoteWireDecoder()
+            let parsed = try decoder.append(bytes.prefix(split)) + decoder.append(bytes.dropFirst(split))
+            #expect(parsed == [transition, applied])
+            try decoder.finish()
+        }
+        var chunks = RemoteWireDecoder()
+        #expect(try appendInReadChunks(bytes, to: &chunks) == [transition, applied])
+        #expect(try RemoteMessage.decodeFrame(initial.encodedFrame()) == initial)
+        try chunks.finish()
+    }
+
+    @Test func rejectsMalformedContinuityRecordsBeforeDispatch() throws {
+        let attachment = UUID(), predecessorID = UUID(), successorID = UUID()
+        let successor = PassiveStreamPosition(attachmentID: attachment, snapshotID: successorID, position: 5)
+        let transition = try continuityTransition(attachment,
+            predecessor: PassiveStreamPosition(attachmentID: attachment, snapshotID: predecessorID, position: 3),
+            successor: successor)
+        func tampered(_ message: RemoteMessage,
+                      mutate: (inout [String: Any]) throws -> Void) throws -> Data {
+            var object = try #require(JSONSerialization.jsonObject(with: message.encodedFrame()) as? [String: Any])
+            var payload = try #require(object["payload"] as? [String: Any])
+            try mutate(&payload)
+            object["payload"] = payload
+            return framed(try JSONSerialization.data(withJSONObject: object))
+        }
+        let cases: [(Data) throws -> Void] = [
+            { data in var decoder = RemoteWireDecoder(); #expect(throws: (any Error).self) { try decoder.append(data) }; #expect(decoder.bufferedByteCount == 0) },
+        ]
+        let malformed: [Data] = [
+            try tampered(transition) { payload in
+                var value = try #require(payload["successor"] as? [String: Any])
+                value["position"] = 0
+                payload["successor"] = value
+            },
+            try tampered(transition) { payload in
+                var value = try #require(payload["predecessor"] as? [String: Any])
+                value["position"] = 5
+                payload["predecessor"] = value
+            },
+            try tampered(transition) { payload in
+                var value = try #require(payload["predecessor"] as? [String: Any])
+                value["snapshotID"] = successorID.uuidString
+                payload["predecessor"] = value
+            },
+            try tampered(transition) { payload in
+                var value = try #require(payload["predecessor"] as? [String: Any])
+                value["attachmentID"] = UUID().uuidString
+                payload["predecessor"] = value
+            },
+            try tampered(try appliedSnapshot(attachment, applied: successor)) { payload in
+                var value = try #require(payload["applied"] as? [String: Any])
+                value["position"] = 0
+                payload["applied"] = value
+            },
+            try tampered(try appliedSnapshot(attachment, applied: successor)) { payload in
+                var value = try #require(payload["applied"] as? [String: Any])
+                value["attachmentID"] = UUID().uuidString
+                payload["applied"] = value
+            }
+        ]
+        for data in malformed { try cases[0](data) }
+        // A complete, well-formed transition still decodes at the same boundary.
+        var valid = RemoteWireDecoder()
+        #expect(try valid.append(RemoteWireCodec.encode(transition)) == [transition])
+        try valid.finish()
+    }
+
+    @Test func continuityRecordsBindAppliedSnapshotIdentityAndBounds() throws {
+        var scheduler = RemoteOutputScheduler()
+        let attachment = UUID(), other = UUID(), successorID = UUID()
+        try scheduler.registerAttachment(attachment)
+        let successor = PassiveStreamPosition(attachmentID: attachment, snapshotID: successorID, position: 1)
+        let binding = AppliedSnapshot(session: reference, attachmentID: attachment, applied: successor)
+        let transition = try continuityTransition(attachment, predecessor: nil, successor: successor)
+        let applied = try appliedSnapshot(attachment, applied: successor, sequence: 2)
+        #expect(throws: RemoteOutputError.attachmentMismatch) {
+            try scheduler.enqueue(transition, attachmentID: other)
+        }
+        let otherTransition = try continuityTransition(other, predecessor: nil,
+            successor: PassiveStreamPosition(attachmentID: other, snapshotID: successorID, position: 1))
+        #expect(throws: RemoteOutputError.attachmentNotRegistered(other)) {
+            try scheduler.enqueue(otherTransition, attachmentID: other)
+        }
+        try scheduler.enqueue(transition, attachmentID: attachment)
+        try scheduler.enqueue(applied, attachmentID: attachment)
+        #expect(scheduler.controlByteCount > 0 && scheduler.bulkByteCount == 0)
+        #expect(scheduler.presentationBytes(for: attachment) == 0)
+        let first = try RemoteMessage.decodeFrame(#require(try scheduler.nextFrame()).dropFirst(4))
+        #expect(first.payload == transition.payload)
+        scheduler.completeWrite()
+        let second = try RemoteMessage.decodeFrame(#require(try scheduler.nextFrame()).dropFirst(4))
+        #expect(second.payload == applied.payload)
+        scheduler.completeWrite()
+        // A transition is not a snapshot chunk and must not open snapshot ownership that
+        // would reject another attachment's complete snapshot.
+        try scheduler.registerAttachment(other)
+        try scheduler.enqueue(transition, attachmentID: attachment)
+        try scheduler.enqueue(snapshot(other, id: UUID(), index: 0, total: 1, count: 1, last: true),
+                              attachmentID: other)
+        scheduler.removeAttachment(attachment)
+        #expect(throws: RemoteOutputError.attachmentNotRegistered(attachment)) {
+            try scheduler.enqueue(applied, attachmentID: attachment)
+        }
+        scheduler.cancel()
+
+        // The applied-snapshot binding travels on request-control and input; a mismatched
+        // attachment or Host session is rejected at the contract boundary before dispatch.
+        let device = try DeviceID(spkiSHA256: Data(repeating: 1, count: 32))
+        let grant = ControlGrant(deviceID: device, connectionID: connectionID, generation: generation,
+                                 session: reference, attachmentID: attachment, epoch: UUID(),
+                                 nextInputSequence: 1)
+        let wrongSession = AppliedSnapshot(
+            session: RemoteSessionReference(hostID: UUID(), terminalID: reference.terminalID),
+            attachmentID: attachment, applied: successor)
+        let wrongAttachment = AppliedSnapshot(
+            session: reference, attachmentID: other, applied: successor)
+        for wrong in [wrongSession, wrongAttachment] {
+            let request = ControlRequest(id: UUID(), deviceID: device, connectionID: connectionID,
+                                         generation: generation, session: reference,
+                                         attachmentID: attachment, appliedSnapshot: wrong)
+            #expect(throws: RemoteContractError.invalidPayload) {
+                try message(.requestControl(request))
+            }
+            let input = RemoteInput(grant: grant, inputSequence: 1, event: .focus(true),
+                                    appliedSnapshot: wrong)
+            #expect(throws: RemoteContractError.invalidPayload) {
+                try message(.input(input))
+            }
+        }
+        // Exact matching binding is admitted, and snapshot application is still not input.
+        let boundInput = RemoteInput(grant: grant, inputSequence: 1, event: .focus(true),
+                                     appliedSnapshot: binding)
+        _ = try message(.input(boundInput))
+        #expect(binding.applied.snapshotID == successorID && binding.applied.position == 1)
+    }
+
+    @Test func appliedSnapshotAcknowledgementIsNotInputAdmission() throws {
+        var scheduler = RemoteOutputScheduler()
+        let attachment = UUID()
+        try scheduler.registerAttachment(attachment)
+        let grant = ControlGrant(deviceID: try DeviceID(spkiSHA256: Data(repeating: 1, count: 32)),
+            connectionID: connectionID, generation: generation, session: reference,
+            attachmentID: attachment, epoch: UUID(), nextInputSequence: 1)
+        let focus = try message(.input(RemoteInput(grant: grant, inputSequence: 1, event: .focus(true))))
+        for _ in 0..<RemoteOutputScheduler.maximumInputEvents {
+            try scheduler.enqueue(focus, attachmentID: attachment)
+        }
+        let applied = try appliedSnapshot(attachment,
+            applied: PassiveStreamPosition(attachmentID: attachment, snapshotID: UUID(), position: 1))
+        // The snapshot application is control metadata, not an input event; enqueueing it at
+        // the exact input event cap must not overflow or admit any input.
+        try scheduler.enqueue(applied, attachmentID: attachment)
+        #expect(scheduler.controlByteCount > 0)
+        #expect(throws: RemoteOutputError.inputOverflow) {
+            try scheduler.enqueue(focus, attachmentID: attachment)
+        }
+        #expect(scheduler.isClosed)
+        scheduler.cancel()
+    }
+
 }

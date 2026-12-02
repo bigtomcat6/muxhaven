@@ -25,6 +25,59 @@ public struct RemoteCapabilities: OptionSet, Codable, Hashable, Sendable {
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let view = Self(rawValue: 1 << 0)
     public static let requestControl = Self(rawValue: 1 << 1)
+    /// Dormant snapshot-continuity negotiation bit. A peer that does not set this must never
+    /// send or accept `continuityTransition` / `appliedSnapshot` payloads; the gateway rejects
+    /// them as invalid messages on unnegotiated connections. The existing envelope sequence and
+    /// `baselineSequence` remain unrelated wire counters and are not reused as producer positions.
+    public static let snapshotContinuity = Self(rawValue: 1 << 2)
+}
+
+/// Identifies one snapshot lifetime on a specific attachment. `position` is the producer's own
+/// monotonic passive-stream counter, distinct from the resequenced envelope sequence and from
+/// `RemoteAttachment.baselineSequence`. It never resets inside one attachment lifetime.
+public struct PassiveStreamPosition: Equatable, Hashable, Codable, Sendable {
+    public let attachmentID: UUID
+    public let snapshotID: UUID
+    public let position: UInt64
+    public init(attachmentID: UUID, snapshotID: UUID, position: UInt64) {
+        self.attachmentID = attachmentID
+        self.snapshotID = snapshotID
+        self.position = position
+    }
+}
+
+/// Describes the exact predecessor/successor snapshot lifetimes at a continuity transition.
+/// Carried only inside the dormant `continuityTransition` payload; a connection that did not
+/// negotiate `snapshotContinuity` rejects it. The fields are fixed-size, so the existing frame
+/// and snapshot declaration bounds already bound this record.
+public struct SnapshotLifetimeTransition: Equatable, Hashable, Codable, Sendable {
+    public let session: RemoteSessionReference
+    public let attachmentID: UUID
+    public let predecessor: PassiveStreamPosition?
+    public let successor: PassiveStreamPosition
+    public init(session: RemoteSessionReference, attachmentID: UUID,
+                predecessor: PassiveStreamPosition?, successor: PassiveStreamPosition) {
+        self.session = session
+        self.attachmentID = attachmentID
+        self.predecessor = predecessor
+        self.successor = successor
+    }
+}
+
+/// Client acknowledgement that a specific snapshot was applied, or proof attached to a control
+/// request/input that the sender applied that snapshot. It is never an input admission: a future
+/// input lane resumes only at this exact applied position, and snapshot application is never
+/// promoted to accepted input. It carries exact attachment/Host session identity so the Host can
+/// bind future input and control to the proven reset.
+public struct AppliedSnapshot: Equatable, Hashable, Codable, Sendable {
+    public let session: RemoteSessionReference
+    public let attachmentID: UUID
+    public let applied: PassiveStreamPosition
+    public init(session: RemoteSessionReference, attachmentID: UUID, applied: PassiveStreamPosition) {
+        self.session = session
+        self.attachmentID = attachmentID
+        self.applied = applied
+    }
 }
 
 /// Connection ID and runtime generation are in the containing envelope.
@@ -120,6 +173,8 @@ public struct RemoteMessage: Equatable, Codable, Sendable {
         case hello(RemoteHello), catalogue(RemoteCatalogue), history(RemoteHistory), preview(RemotePreview)
         case attach(RemoteAttach), detach(RemoteAttachmentReference), snapshot(RemoteSnapshotChunk), delta(RemotePresentationDelta)
         case requestControl(ControlRequest), release(ControlGrant), input(RemoteInput)
+        case continuityTransition(SnapshotLifetimeTransition)
+        case appliedSnapshot(AppliedSnapshot)
         case ack(RemoteAcknowledgement), heartbeat(RemoteHeartbeat), error(RemoteConnectionFailure)
     }
     public let version: Int
@@ -150,6 +205,8 @@ public struct RemoteMessage: Equatable, Codable, Sendable {
     private enum Tag: String, Codable {
         case hello, catalogue, history, preview, attach, detach, snapshot, delta
         case requestControl = "request-control"
+        case continuityTransition = "continuity-transition"
+        case appliedSnapshot = "applied-snapshot"
         case release, input, ack, heartbeat, error
     }
     private enum CodingKeys: String, CodingKey { case version, requestID, connectionID, generation, sequence, tag, payload }
@@ -167,6 +224,8 @@ public struct RemoteMessage: Equatable, Codable, Sendable {
         case .snapshot: payload = .snapshot(try values.decode(RemoteSnapshotChunk.self, forKey: .payload))
         case .delta: payload = .delta(try values.decode(RemotePresentationDelta.self, forKey: .payload))
         case .requestControl: payload = .requestControl(try values.decode(ControlRequest.self, forKey: .payload))
+        case .continuityTransition: payload = .continuityTransition(try values.decode(SnapshotLifetimeTransition.self, forKey: .payload))
+        case .appliedSnapshot: payload = .appliedSnapshot(try values.decode(AppliedSnapshot.self, forKey: .payload))
         case .release: payload = .release(try values.decode(ControlGrant.self, forKey: .payload))
         case .input: payload = .input(try values.decode(RemoteInput.self, forKey: .payload))
         case .ack: payload = .ack(try values.decode(RemoteAcknowledgement.self, forKey: .payload))
@@ -197,6 +256,8 @@ public struct RemoteMessage: Equatable, Codable, Sendable {
         case .snapshot(let value): try encode(.snapshot, value)
         case .delta(let value): try encode(.delta, value)
         case .requestControl(let value): try encode(.requestControl, value)
+        case .continuityTransition(let value): try encode(.continuityTransition, value)
+        case .appliedSnapshot(let value): try encode(.appliedSnapshot, value)
         case .release(let value): try encode(.release, value)
         case .input(let value): try encode(.input, value)
         case .ack(let value): try encode(.ack, value)
@@ -237,8 +298,6 @@ public struct RemoteMessage: Equatable, Codable, Sendable {
             if chunk.chunkIndex == 0 && chunk.isLast { try require(chunk.bytes.count == chunk.totalBytes) }
         case .delta(let delta):
             try require(delta.bytes.count <= RemoteProtocolLimits.maximumFrameBytes)
-        case .requestControl(let request):
-            try require(request.connectionID == connectionID && request.generation == generation)
         case .release(let grant), .ack(.controlGranted(let grant)):
             try validateGrant(grant)
         case .input(let input):
@@ -252,8 +311,49 @@ public struct RemoteMessage: Equatable, Codable, Sendable {
             case .resize:
                 try require(input.grant.permissions.contains(.resize))
             }
+            try validateSnapshotBinding(input.appliedSnapshot, attachmentID: input.grant.attachmentID, session: input.grant.session)
+        case .requestControl(let request):
+            try require(request.connectionID == connectionID && request.generation == generation)
+            try validateSnapshotBinding(request.appliedSnapshot, attachmentID: request.attachmentID, session: request.session)
+        case .continuityTransition(let transition):
+            try validateContinuityTransition(transition)
+        case .appliedSnapshot(let acknowledgement):
+            try validateAppliedSnapshot(acknowledgement)
         case .catalogue, .attach, .detach, .ack, .heartbeat, .error:
             break
+        }
+    }
+
+    private func validateSnapshotBinding(_ binding: AppliedSnapshot?, attachmentID: UUID, session: RemoteSessionReference) throws {
+        guard let binding else { return }
+        guard binding.attachmentID == attachmentID, binding.session == session else {
+            throw RemoteContractError.invalidPayload
+        }
+        try validateAppliedPosition(binding.applied, attachmentID: attachmentID)
+    }
+
+    private func validateContinuityTransition(_ transition: SnapshotLifetimeTransition) throws {
+        try validateAppliedPosition(transition.successor, attachmentID: transition.attachmentID)
+        guard let predecessor = transition.predecessor else {
+            // A first lifetime starts at the producer's initial passive position. This is the
+            // existing per-attachment producer semantics, not the envelope sequence.
+            guard transition.successor.position == 1 else { throw RemoteContractError.invalidPayload }
+            return
+        }
+        try validateAppliedPosition(predecessor, attachmentID: transition.attachmentID)
+        guard predecessor.position < transition.successor.position,
+              predecessor.snapshotID != transition.successor.snapshotID else {
+            throw RemoteContractError.invalidPayload
+        }
+    }
+
+    private func validateAppliedSnapshot(_ acknowledgement: AppliedSnapshot) throws {
+        try validateAppliedPosition(acknowledgement.applied, attachmentID: acknowledgement.attachmentID)
+    }
+
+    private func validateAppliedPosition(_ position: PassiveStreamPosition, attachmentID: UUID) throws {
+        guard position.attachmentID == attachmentID, position.position > 0 else {
+            throw RemoteContractError.invalidPayload
         }
     }
 }

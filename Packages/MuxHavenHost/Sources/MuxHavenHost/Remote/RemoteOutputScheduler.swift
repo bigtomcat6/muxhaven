@@ -83,6 +83,8 @@ public struct RemoteOutputScheduler: Sendable {
         case .snapshot(let chunk): lane = .presentation; requiredAttachment = chunk.attachmentID
         case .delta(let delta): lane = .presentation; requiredAttachment = delta.attachmentID
         case .catalogue(.update), .catalogue(.page), .history(.page), .preview(.lines): lane = .bulk; requiredAttachment = nil
+        case .continuityTransition(let transition): lane = .control; requiredAttachment = transition.attachmentID
+        case .appliedSnapshot(let acknowledgement): lane = .control; requiredAttachment = acknowledgement.attachmentID
         case .input(let input):
             lane = .bulk; requiredAttachment = input.grant.attachmentID; inputKey = InputKey(input.grant)
             if case .input(let bytes) = input.event { decodedInputBytes = bytes.count }

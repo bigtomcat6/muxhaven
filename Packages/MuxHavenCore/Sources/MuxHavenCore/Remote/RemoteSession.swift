@@ -91,9 +91,16 @@ public struct ControlRequest: Equatable, Codable, Sendable, Identifiable {
     public let generation: UUID
     public let session: RemoteSessionReference
     public let attachmentID: UUID
-    public init(id: UUID, deviceID: DeviceID, connectionID: UUID, generation: UUID, session: RemoteSessionReference, attachmentID: UUID) {
+    /// Optional dormant T1 binding. When present, this request is scoped to the exact applied
+    /// snapshot position named here; the endpoint rejects it if the binding does not match the
+    /// current negotiated continuity state. Absent means the legacy unnegotiated path. This
+    /// field never grants authority by itself.
+    public let appliedSnapshot: AppliedSnapshot?
+    public init(id: UUID, deviceID: DeviceID, connectionID: UUID, generation: UUID,
+                session: RemoteSessionReference, attachmentID: UUID,
+                appliedSnapshot: AppliedSnapshot? = nil) {
         self.id = id; self.deviceID = deviceID; self.connectionID = connectionID; self.generation = generation
-        self.session = session; self.attachmentID = attachmentID
+        self.session = session; self.attachmentID = attachmentID; self.appliedSnapshot = appliedSnapshot
     }
 }
 
@@ -135,8 +142,15 @@ public struct RemoteInput: Equatable, Codable, Sendable {
     public let grant: ControlGrant
     public let inputSequence: UInt64
     public let event: RemoteInputEvent
-    public init(grant: ControlGrant, inputSequence: UInt64, event: RemoteInputEvent) {
+    /// Optional dormant T1 binding to the exact applied snapshot position. When present, the
+    /// endpoint checks it against the negotiated continuity state before admitting this input
+    /// event. Absent means the legacy unnegotiated path. This field never grants authority by
+    /// itself.
+    public let appliedSnapshot: AppliedSnapshot?
+    public init(grant: ControlGrant, inputSequence: UInt64, event: RemoteInputEvent,
+                appliedSnapshot: AppliedSnapshot? = nil) {
         self.grant = grant; self.inputSequence = inputSequence; self.event = event
+        self.appliedSnapshot = appliedSnapshot
     }
 }
 

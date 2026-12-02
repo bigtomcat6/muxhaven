@@ -155,4 +155,173 @@ struct RemoteContractTests {
         let legacy = try JSONDecoder().decode(LegacyHostInfo.self, from: JSONEncoder().encode(current))
         #expect(legacy.hostID == hostID && legacy.generation == generation)
     }
+
+    // MARK: - Dormant T1 snapshot continuity
+
+    private func continuityFixture() throws -> (session: RemoteSessionReference, attachment: UUID,
+                                                predecessor: UUID, successor: UUID) {
+        (RemoteSessionReference(hostID: UUID(), terminalID: TerminalSessionID()),
+         UUID(), UUID(), UUID())
+    }
+
+    @Test func roundTripsDormantSnapshotContinuityRecords() throws {
+        let fixture = try continuityFixture()
+        let predecessor = PassiveStreamPosition(attachmentID: fixture.attachment,
+                                                snapshotID: fixture.predecessor, position: 7)
+        let successor = PassiveStreamPosition(attachmentID: fixture.attachment,
+                                             snapshotID: fixture.successor, position: 9)
+        let transition = SnapshotLifetimeTransition(
+            session: fixture.session, attachmentID: fixture.attachment,
+            predecessor: predecessor, successor: successor)
+        let applied = AppliedSnapshot(
+            session: fixture.session, attachmentID: fixture.attachment, applied: successor)
+        let initial = SnapshotLifetimeTransition(
+            session: fixture.session, attachmentID: fixture.attachment, predecessor: nil,
+            successor: PassiveStreamPosition(attachmentID: fixture.attachment,
+                                             snapshotID: fixture.successor, position: 1))
+        let connection = UUID(), generation = UUID()
+        let payloads: [(String, RemoteMessage.Payload)] = [
+            ("continuity-transition", .continuityTransition(transition)),
+            ("applied-snapshot", .appliedSnapshot(applied))
+        ]
+        for (tag, payload) in payloads {
+            let message = try RemoteMessage(requestID: UUID(), connectionID: connection,
+                                            generation: generation, sequence: 1, payload: payload)
+            let data = try JSONEncoder().encode(message)
+            let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(object["tag"] as? String == tag)
+            #expect(object["authorization"] == nil)
+            #expect(try JSONDecoder().decode(RemoteMessage.self, from: data) == message)
+        }
+        _ = try RemoteMessage(requestID: UUID(), connectionID: connection, generation: generation,
+                              sequence: 1, payload: .continuityTransition(initial))
+
+        // The continuation capability is distinct and remains unadvertised by base version-1
+        // view/control negotiation in this checkpoint.
+        #expect(RemoteCapabilities.snapshotContinuity.rawValue == (1 << 2))
+        #expect(RemoteCapabilities.snapshotContinuity != .view)
+        #expect(RemoteCapabilities.snapshotContinuity != .requestControl)
+        #expect(!RemoteCapabilities([.view, .requestControl]).contains(.snapshotContinuity))
+    }
+
+    @Test func boundsSnapshotContinuityLifetimesAndIdentity() throws {
+        let fixture = try continuityFixture()
+        func envelope(_ payload: RemoteMessage.Payload) throws -> RemoteMessage {
+            try RemoteMessage(requestID: UUID(), connectionID: UUID(), generation: UUID(),
+                              sequence: 1, payload: payload)
+        }
+        let zero = PassiveStreamPosition(attachmentID: fixture.attachment,
+                                        snapshotID: fixture.successor, position: 0)
+        let otherAttachment = UUID()
+        let mismatched = PassiveStreamPosition(attachmentID: otherAttachment,
+                                               snapshotID: fixture.successor, position: 1)
+        #expect(throws: RemoteContractError.invalidPayload) {
+            try envelope(.appliedSnapshot(AppliedSnapshot(
+                session: fixture.session, attachmentID: fixture.attachment, applied: zero)))
+        }
+        #expect(throws: RemoteContractError.invalidPayload) {
+            try envelope(.appliedSnapshot(AppliedSnapshot(
+                session: fixture.session, attachmentID: fixture.attachment, applied: mismatched)))
+        }
+        let successor = PassiveStreamPosition(attachmentID: fixture.attachment,
+                                              snapshotID: fixture.successor, position: 4)
+        // The transition itself must name the same attachment in the record and in both
+        // lifetime positions; the predecessor position must strictly precede the successor.
+        #expect(throws: RemoteContractError.invalidPayload) {
+            try envelope(.continuityTransition(SnapshotLifetimeTransition(
+                session: fixture.session, attachmentID: fixture.attachment,
+                predecessor: PassiveStreamPosition(attachmentID: otherAttachment,
+                                                   snapshotID: fixture.predecessor, position: 1),
+                successor: successor)))
+        }
+        #expect(throws: RemoteContractError.invalidPayload) {
+            try envelope(.continuityTransition(SnapshotLifetimeTransition(
+                session: fixture.session, attachmentID: fixture.attachment,
+                predecessor: PassiveStreamPosition(attachmentID: fixture.attachment,
+                                                   snapshotID: fixture.predecessor, position: 4),
+                successor: successor)))
+        }
+        #expect(throws: RemoteContractError.invalidPayload) {
+            try envelope(.continuityTransition(SnapshotLifetimeTransition(
+                session: fixture.session, attachmentID: fixture.attachment,
+                predecessor: PassiveStreamPosition(attachmentID: fixture.attachment,
+                                                   snapshotID: fixture.successor, position: 1),
+                successor: successor)))
+        }
+        // A decoded record is validated before dispatch, including zero producer positions.
+        let valid = try envelope(.continuityTransition(SnapshotLifetimeTransition(
+            session: fixture.session, attachmentID: fixture.attachment, predecessor: nil,
+            successor: PassiveStreamPosition(attachmentID: fixture.attachment,
+                                             snapshotID: fixture.successor, position: 1))))
+        var object = try #require(JSONSerialization.jsonObject(with: valid.encodedFrame()) as? [String: Any])
+        var payload = try #require(object["payload"] as? [String: Any])
+        var successorObject = try #require(payload["successor"] as? [String: Any])
+        successorObject["position"] = 0
+        payload["successor"] = successorObject
+        object["payload"] = payload
+        #expect(throws: RemoteContractError.invalidPayload) {
+            try RemoteMessage.decodeFrame(JSONSerialization.data(withJSONObject: object))
+        }
+    }
+
+    @Test func bindsControlAndInputToAppliedSnapshotIdentity() throws {
+        let fixture = try continuityFixture()
+        let appliedPosition = PassiveStreamPosition(attachmentID: fixture.attachment,
+                                                    snapshotID: fixture.successor, position: 3)
+        let applied = AppliedSnapshot(
+            session: fixture.session, attachmentID: fixture.attachment, applied: appliedPosition)
+        let connection = UUID(), generation = UUID()
+        let device = try DeviceID(spkiSHA256: Data(repeating: 6, count: 32))
+        let request = ControlRequest(id: UUID(), deviceID: device, connectionID: connection,
+                                     generation: generation, session: fixture.session,
+                                     attachmentID: fixture.attachment, appliedSnapshot: applied)
+        let grant = ControlGrant(deviceID: device, connectionID: connection, generation: generation,
+                                 session: fixture.session, attachmentID: fixture.attachment,
+                                 epoch: UUID(), nextInputSequence: 1)
+        let input = RemoteInput(grant: grant, inputSequence: 1, event: .focus(true),
+                                appliedSnapshot: applied)
+        _ = try RemoteMessage(requestID: UUID(), connectionID: connection, generation: generation,
+                              sequence: 1, payload: .requestControl(request))
+        _ = try RemoteMessage(requestID: UUID(), connectionID: connection, generation: generation,
+                              sequence: 1, payload: .input(input))
+
+        let foreignSession = RemoteSessionReference(hostID: UUID(), terminalID: fixture.session.terminalID)
+        let wrongSession = AppliedSnapshot(
+            session: foreignSession, attachmentID: fixture.attachment, applied: appliedPosition)
+        let wrongAttachment = AppliedSnapshot(
+            session: fixture.session, attachmentID: UUID(), applied: appliedPosition)
+        for binding in [wrongSession, wrongAttachment] {
+            let wrongRequest = ControlRequest(id: UUID(), deviceID: device, connectionID: connection,
+                                              generation: generation, session: fixture.session,
+                                              attachmentID: fixture.attachment, appliedSnapshot: binding)
+            #expect(throws: RemoteContractError.invalidPayload) {
+                try RemoteMessage(requestID: UUID(), connectionID: connection, generation: generation,
+                                  sequence: 1, payload: .requestControl(wrongRequest))
+            }
+            let wrongInput = RemoteInput(grant: grant, inputSequence: 1, event: .focus(true),
+                                         appliedSnapshot: binding)
+            #expect(throws: RemoteContractError.invalidPayload) {
+                try RemoteMessage(requestID: UUID(), connectionID: connection, generation: generation,
+                                  sequence: 1, payload: .input(wrongInput))
+            }
+        }
+        // The undecorated legacy shapes stay byte-compatible: the optional binding is omitted.
+        let legacyRequest = ControlRequest(id: UUID(), deviceID: device, connectionID: connection,
+                                           generation: generation, session: fixture.session,
+                                           attachmentID: fixture.attachment)
+        let legacyInput = RemoteInput(grant: grant, inputSequence: 1, event: .focus(true))
+        for (value, key) in [(try JSONEncoder().encode(legacyRequest), "appliedSnapshot"),
+                             (try JSONEncoder().encode(legacyInput), "appliedSnapshot")] {
+            let object = try #require(JSONSerialization.jsonObject(with: value) as? [String: Any])
+            #expect(object[key] == nil)
+        }
+        // Old encoded inputs without the optional field still decode.
+        let requestID = UUID()
+        let legacyFrame = try RemoteMessage(requestID: requestID, connectionID: connection,
+                                            generation: generation, sequence: 1,
+                                            payload: .input(legacyInput)).encodedFrame()
+        #expect(try RemoteMessage.decodeFrame(legacyFrame) ==
+                RemoteMessage(requestID: requestID, connectionID: connection, generation: generation,
+                              sequence: 1, payload: .input(legacyInput)))
+    }
 }
