@@ -214,17 +214,21 @@ private final class GatewayTestClient {
 
     @discardableResult
     func requestControl(session: RemoteSessionReference, attachmentID: UUID,
-                        deviceID: DeviceID) throws -> UUID {
+                        deviceID: DeviceID,
+                        appliedSnapshot: AppliedSnapshot? = nil) throws -> UUID {
         let request = ControlRequest(id: UUID(), deviceID: deviceID,
                                      connectionID: connectionID, generation: generation,
-                                     session: session, attachmentID: attachmentID)
+                                     session: session, attachmentID: attachmentID,
+                                     appliedSnapshot: appliedSnapshot)
         let envelopeID = UUID()
         try send(payload: .requestControl(request), requestID: envelopeID)
         return envelopeID
     }
 
-    func sendInput(_ grant: ControlGrant, sequence: UInt64, event: RemoteInputEvent) throws {
-        try send(payload: .input(RemoteInput(grant: grant, inputSequence: sequence, event: event)))
+    func sendInput(_ grant: ControlGrant, sequence: UInt64, event: RemoteInputEvent,
+                   appliedSnapshot: AppliedSnapshot? = nil) throws {
+        try send(payload: .input(RemoteInput(grant: grant, inputSequence: sequence, event: event,
+                                             appliedSnapshot: appliedSnapshot)))
     }
 }
 
@@ -907,6 +911,90 @@ struct LANHostGatewayTests {
         #expect(records.allSatisfy { $0.reference.hostID == fixture.owner.hostID })
         await longGateway.stop()
         await fixture.gateway.stop()
+    }
+
+    /// Snapshot continuity is dormant: the Host neither advertises nor negotiates the bit.
+    /// A request that carries a continuity binding must fail closed at the gateway before the
+    /// coordinator records any ask, even though the binding matches this attachment.
+    @Test func boundRequestControlFailsClosedWithoutPendingApproval() async throws {
+        let fixture = try await GatewayFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let owner = try fixture.local.peer.localOwner()
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        let attachmentID = attached.attachment.attachmentID
+        let binding = AppliedSnapshot(
+            session: session, attachmentID: attachmentID,
+            applied: PassiveStreamPosition(attachmentID: attachmentID,
+                                           snapshotID: attached.attachment.snapshotID,
+                                           position: 1))
+        _ = try client.requestControl(session: session, attachmentID: attachmentID,
+                                      deviceID: fixture.deviceID, appliedSnapshot: binding)
+
+        let pending = try? await waitForPending(fixture, channel: channel)
+        let closed = await channel.isClosed
+        #expect(pending == nil)
+        #expect(closed)
+        if closed { try await expectAccessDeniedOrClosed(channel) }
+        let status = try await fixture.coordinator.status(owner: owner)
+        #expect(status.pendingControl.isEmpty)
+        #expect(status.activeControllers.isEmpty)
+        let target = fixture.source.target(fixture.strict.id)
+        #expect(target == nil || target?.controlAttachment == nil)
+        await fixture.gateway.stop()
+    }
+
+    /// The unbound legacy request/input path stays byte-compatible and admitted; only the
+    /// new bound input record is rejected, before any coordinator sequence advance or PTY
+    /// admission.
+    @Test func boundInputFailsClosedBeforeAdmissionWhileUnboundLegacyStillWorks() async throws {
+        let fixture = try await GatewayFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let owner = try fixture.local.peer.localOwner()
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                             terminalID: fixture.strict.id)
+        try client.attach(session)
+        let attached = try await readAttach(channel)
+        let attachmentID = attached.attachment.attachmentID
+        let binding = AppliedSnapshot(
+            session: session, attachmentID: attachmentID,
+            applied: PassiveStreamPosition(attachmentID: attachmentID,
+                                           snapshotID: attached.attachment.snapshotID,
+                                           position: 1))
+
+        _ = try client.requestControl(session: session, attachmentID: attachmentID,
+                                      deviceID: fixture.deviceID)
+        let pending = try await waitForPending(fixture, channel: channel)
+        let grant = try await fixture.coordinator.approve(requestID: pending.request.id,
+                                                         owner: owner)
+        let granted = try await channel.nextMessage()
+        guard case .ack(.controlGranted(let echoed)) = granted.payload, echoed == grant else {
+            throw GatewayTestError.unexpectedMessage
+        }
+
+        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
+        let accepted = try await channel.nextMessage()
+        guard case .ack(.input(let id, let epoch, let sequence)) = accepted.payload else {
+            throw GatewayTestError.unexpectedMessage
+        }
+        #expect(id == attachmentID && epoch == grant.epoch && sequence == 1)
+        let target = try requireTarget(fixture, fixture.strict.id)
+        #expect(target.inputs == [[65]])
+
+        try client.sendInput(grant, sequence: 2, event: .input(Data([66])),
+                             appliedSnapshot: binding)
+        let rejected = try await channel.nextMessageOrNil()
+        #expect(rejected?.payload == .error(.accessDenied))
+        let closed = await waitForClosed(channel)
+        #expect(closed)
+        #expect(target.inputs == [[65]])
+        #expect(target.grid == nil)
     }
 
     @Test func viewerCannotInputWithoutAGrantAndControlNeedsLocalApproval() async throws {

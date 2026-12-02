@@ -641,6 +641,19 @@ public actor LANHostGateway {
     }
 
     private func dispatch(_ state: ConnectionState, message: RemoteMessage) async throws {
+        // Snapshot continuity is dormant: this gateway never advertises or negotiates
+        // `snapshotContinuity`, so an applied-snapshot binding on request-control or input
+        // names a scope this connection never established. Reject it at the gateway before
+        // any operation dispatch, coordinator ask or input admission, instead of treating it
+        // as the legacy unbound path. The unbound shapes keep their existing behavior.
+        switch message.payload {
+        case .requestControl(let request):
+            guard request.appliedSnapshot == nil else { throw LANGatewayError.invalidMessage }
+        case .input(let input):
+            guard input.appliedSnapshot == nil else { throw LANGatewayError.invalidMessage }
+        default:
+            break
+        }
         switch message.payload {
         case .catalogue(.subscribe):
             try await revalidate(state)
