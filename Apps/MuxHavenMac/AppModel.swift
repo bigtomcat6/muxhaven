@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import Foundation
 import MuxHavenCore
 import MuxHavenHost
@@ -76,6 +77,10 @@ final class AppModel {
     var windowIsKey = false {
         didSet { markShownSessionRead() }
     }
+    /// The exact NSWindow hosting this local workspace, reported by ContentView's
+    /// window observer. App commands compare it with the live key window so a
+    /// remote device window or an unknown window can never route local mutations.
+    @ObservationIgnored weak var localWorkspaceWindow: NSWindow?
     /// Whether any part of the main window can be seen; continuous status effects pause otherwise.
     var windowIsVisible = true {
         didSet {
@@ -818,8 +823,13 @@ final class AppModel {
     }
 
     /// Asks for a folder, then starts a shell there; its group follows from that folder.
-    func newShellInFolder() async {
-        guard let directory = await FolderPicker.chooseDirectory(startingAt: suggestedDirectory) else { return }
+    func newShellInFolder(
+        chooseDirectory: @MainActor (URL) async -> URL? = { await FolderPicker.chooseDirectory(startingAt: $0) },
+        currentFocus: @MainActor (AppModel) -> LocalWorkspaceFocus = LocalWorkspaceFocus.current(for:)
+    ) async {
+        guard currentFocus(self).isFocused,
+              let directory = await chooseDirectory(suggestedDirectory),
+              currentFocus(self).isFocused else { return }
         await launchShell(in: directory)
     }
 

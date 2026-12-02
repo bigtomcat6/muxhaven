@@ -878,6 +878,8 @@
 "The running Host does not support device access. Use the explicit Background Host update when ready." = "正在运行的 Host 不支持设备访问。准备就绪后，请使用显式的后台 Host 更新。";
 "Select a remote session" = "选择远程会话";
 "Remote workspace" = "远程工作区";
+"Remote device access is unavailable until the authenticated Host composition and saved-device trust are installed in this build." = "在安装经过认证的 Host 组合与已保存设备信任之前，远程设备访问不可用。";
+"Devices" = "设备";
 "Request control" = "请求控制";
 "Release control" = "释放控制";
 "Waiting for approval" = "等待批准";

@@ -11,6 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// One window model for the app lifetime. Closing the window stops its polling, but an
     /// already-submitted mutation still owns and reports its outcome.
     lazy var automations = AutomationsModel(provider: HostAutomationsProvider(appModel: model))
+    /// Device-keyed remote workspaces. The default factory is intentionally unavailable:
+    /// pairing, Keychain identity and the owning Host's LAN listener are not part of this
+    /// checkpoint, so the window entry stays disabled and truthful instead of fabricating
+    /// a device or falling back to a local transport.
+    let remoteWindows = RemoteDeviceWindowModel()
 
     override init() {
         let demo = Self.isDemo
@@ -52,10 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                   event.charactersIgnoringModifiers == "w" else { return event }
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard let self, self.model.route != .home,
-                      self.model.windowIsKey,
-                      let window = NSApp.keyWindow, event.window === window,
-                      window.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+                guard let self, self.model.localWorkspaceCommandsFocused,
+                      self.model.route != .home,
+                      let window = NSApp.keyWindow, event.window === window else { return false }
                 self.model.goHome()
                 return true
             }
@@ -91,13 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if remoteWindows.isQuitting { return .terminateLater }
         let live = model.sessions.filter { $0.process.isLive }.map(\.id)
         if live.isEmpty {
-            Task {
-                do { try await model.prepareToQuit(ending: nil); NSApp.reply(toApplicationShouldTerminate: true) }
-                catch { model.launchError = Strings.quitFailed; NSApp.reply(toApplicationShouldTerminate: false) }
-            }
-            return .terminateLater
+            return acceptQuit(ending: nil, sender: sender)
         }
         let alert = NSAlert()
         alert.messageText = Strings.quitTitle
@@ -108,13 +109,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let response = alert.runModal()
         let end = !live.isEmpty && response == .alertSecondButtonReturn
         guard response == .alertFirstButtonReturn || end else { return .terminateCancel }
+        return acceptQuit(ending: end ? live : nil, sender: sender)
+    }
+
+    private func acceptQuit(ending ids: [TerminalSessionID]?, sender: NSApplication) -> NSApplication.TerminateReply {
+        Self.acceptQuit(remoteWindows: remoteWindows, prepareLocal: {
+            try await self.model.prepareToQuit(ending: ids)
+        }, reply: { accepted in
+            if !accepted { self.model.launchError = Strings.quitFailed }
+            sender.reply(toApplicationShouldTerminate: accepted)
+        })
+    }
+
+    static func acceptQuit(
+        remoteWindows: RemoteDeviceWindowModel,
+        prepareLocal: @escaping @MainActor () async throws -> Void,
+        reply: @escaping @MainActor (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        guard let quit = remoteWindows.beginQuit() else { return .terminateLater }
         Task {
             do {
-                try await model.prepareToQuit(ending: end ? live : nil)
-                NSApp.reply(toApplicationShouldTerminate: true)
+                try await prepareLocal()
+                // Remote clients own no local PTY; release their attachments and grants on exit.
+                guard await remoteWindows.finishQuit(quit) else { return }
+                reply(true)
             } catch {
-                model.launchError = Strings.quitFailed
-                NSApp.reply(toApplicationShouldTerminate: false)
+                guard remoteWindows.cancelQuit(quit) else { return }
+                reply(false)
             }
         }
         return .terminateLater

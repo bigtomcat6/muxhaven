@@ -244,6 +244,8 @@ enum Strings {
     static var remoteUnsupported: String { String(localized: "The running Host does not support device access. Use the explicit Background Host update when ready.", bundle: bundle) }
     static var chooseRemoteSession: String { String(localized: "Select a remote session", bundle: bundle) }
     static var remoteWorkspace: String { String(localized: "Remote workspace", bundle: bundle) }
+    static var remoteWindowCompositionUnavailable: String { String(localized: "Remote device access is unavailable until the authenticated Host composition and saved-device trust are installed in this build.", bundle: bundle) }
+    static var devicesMenu: String { String(localized: "Devices", bundle: bundle) }
     static var reconnectDevice: String { String(localized: "Reconnect", bundle: bundle) }
     static var requestControl: String { String(localized: "Request control", bundle: bundle) }
     static var releaseControl: String { String(localized: "Release control", bundle: bundle) }

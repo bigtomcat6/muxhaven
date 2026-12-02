@@ -6,6 +6,10 @@ import MuxHavenHost
 struct RemoteWorkspaceView: View {
     @Bindable var model: RemoteWorkspaceModel
     let profile: TerminalProfile
+    /// Optional window owner. The device-keyed window passes a closure so closing
+    /// its NSWindow also releases the registry entry and disconnects only that
+    /// remote client. Standalone/test views keep the exact local close behavior.
+    var onClose: (@MainActor () -> Void)?
     var body: some View {
         NavigationSplitView {
             List(selection: Binding(get: { model.selected }, set: { model.select($0) })) {
@@ -65,7 +69,8 @@ struct RemoteWorkspaceView: View {
         .task { await model.connect() }
         .background(RemoteWindowLifecycle {
             model.invalidateInput()
-            Task { await model.close() }
+            if let onClose { onClose() }
+            else { Task { await model.close() } }
         })
         .accessibilityIdentifier("remote-workspace")
     }
