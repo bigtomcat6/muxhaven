@@ -247,10 +247,11 @@ public actor LANHostGateway {
     private struct AttachmentState {
         let session: RemoteSessionReference
         let attachment: TerminalAttachment
-        let currentGrid: @Sendable () -> TerminalGrid?
-        var grid: TerminalGrid
         var pump: Task<Void, Never>?
         var synchronized = false
+        /// Last applied passive event. A delta must be exactly one past it; a reset may
+        /// jump forward because it replaces the whole screen with a captured grid.
+        var passiveSequence: UInt64 = 0
     }
 
     private final class ConnectionState: @unchecked Sendable {
@@ -839,42 +840,25 @@ public actor LANHostGateway {
             throw error
         }
         state.attachments[sourceAttachment.attachment.id] = AttachmentState(
-            session: session, attachment: sourceAttachment.attachment,
-            currentGrid: sourceAttachment.currentGrid, grid: sourceAttachment.grid)
+            session: session, attachment: sourceAttachment.attachment)
         let pump = Task { await self.pump(state, attachmentID: sourceAttachment.attachment.id) }
         state.attachments[sourceAttachment.attachment.id]?.pump = pump
         state.pumpTasks[sourceAttachment.attachment.id] = pump
     }
 
     private func pump(_ state: ConnectionState, attachmentID: UUID) async {
-        guard var attachment = state.attachments[attachmentID] else { return }
-        var first = true
+        guard let attachment = state.attachments[attachmentID] else { return }
         for await update in attachment.attachment.updates {
             // Any authority loss closes admission in memory before its hook runs, so this
             // fence covers backpressure and suspension windows without a durable read per
             // presentation update.
             if Task.isCancelled || state.closed || !state.peer.admitsWork { return }
-            guard case .bytes(let bytes) = update else { continue }
-            let grid = attachment.currentGrid() ?? attachment.grid
             do {
-                if first || grid != attachment.grid {
-                    try await snapshot(state, attachmentID: attachmentID,
-                                       session: attachment.session,
-                                       bytes: bytes, grid: grid)
-                    attachment.grid = grid
-                    attachment.synchronized = true
-                    first = false
-                } else {
-                    try await send(state, try RemoteMessage(
-                        requestID: UUID(), connectionID: state.negotiatedConnectionID,
-                        generation: owner.generation, sequence: 1,
-                        payload: .delta(RemotePresentationDelta(
-                            session: attachment.session, attachmentID: attachmentID,
-                            bytes: Data(bytes)))), attachmentID: attachmentID)
-                }
-                state.attachments[attachmentID]?.grid = attachment.grid
-                state.attachments[attachmentID]?.synchronized = attachment.synchronized
+                try await handleUpdate(state, attachmentID: attachmentID, update: update)
             } catch {
+                // A delta whose producer did not advance contiguously, or an event we cannot
+                // attribute to a captured grid, means this attachment is unsynchronized. Close
+                // it rather than replaying or guessing at continuity.
                 if Task.isCancelled || state.closed { return }
                 await sendTerminalError(state, .accessDenied)
                 close(state)
@@ -884,6 +868,44 @@ public actor LANHostGateway {
         // The Host ended this presentation lifetime. Release the authority slot without
         // closing the connection; a later attach starts a new read-only snapshot.
         if !state.closed { await detach(state, attachmentID: attachmentID) }
+    }
+
+    /// Applies one passive event without ever pairing a grid with unrelated bytes.
+    /// The producer resets carry their own captured grid; deltas are admitted only
+    /// immediately after the reset they extend. A reset may skip forward after a
+    /// producer-side loss because it replaces the entire screen.
+    private func handleUpdate(_ state: ConnectionState, attachmentID: UUID,
+                              update: PresentationUpdate) async throws {
+        guard let attachment = state.attachments[attachmentID] else { return }
+        switch update {
+        case .passive(.reset(let sequence, let grid, let bytes)):
+            guard sequence > attachment.passiveSequence else { throw LANGatewayError.invalidMessage }
+            try await snapshot(state, attachmentID: attachmentID,
+                               session: attachment.session, bytes: bytes, grid: grid)
+            state.attachments[attachmentID]?.passiveSequence = sequence
+            state.attachments[attachmentID]?.synchronized = true
+        case .passive(.delta(let sequence, let bytes)):
+            guard attachment.synchronized,
+                  sequence == attachment.passiveSequence + 1 else {
+                throw LANGatewayError.invalidMessage
+            }
+            try await send(state, try RemoteMessage(
+                requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                generation: owner.generation, sequence: 1,
+                payload: .delta(RemotePresentationDelta(
+                    session: attachment.session, attachmentID: attachmentID,
+                    bytes: Data(bytes)))), attachmentID: attachmentID)
+            state.attachments[attachmentID]?.passiveSequence = sequence
+        case .bytes:
+            // A passive attachment is typed. Untyped bytes cannot prove their grid was
+            // captured with them, so fail this attachment closed rather than treating
+            // them as a contiguous delta.
+            throw LANGatewayError.invalidMessage
+        default:
+            // Passive streams carry only reset/delta events. Metadata delivered to local
+            // attachments is not part of the LAN projection.
+            break
+        }
     }
 
     /// Maps adapter failures to the small wire failure vocabulary. An incompatible hello is

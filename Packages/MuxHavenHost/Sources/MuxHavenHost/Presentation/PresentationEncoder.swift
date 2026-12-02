@@ -18,66 +18,73 @@ struct PresentationEncoder {
 
     mutating func invalidate() { invalidated = true }
 
+    /// A complete presentation frame emitted by the encoder.
+    enum Frame: Equatable {
+        /// No frame (e.g. synchronized output still active or empty).
+        case none
+        /// A partial delta relative to the previous frame.
+        case delta([UInt8])
+        /// A complete reset with the grid captured from the same render snapshot.
+        case reset(grid: TerminalGrid, bytes: [UInt8])
+
+        var bytes: [UInt8] {
+            switch self {
+            case .none: []
+            case .delta(let b): b
+            case .reset(_, let b): b
+            }
+        }
+        var isReset: Bool {
+            if case .reset = self { return true }
+            return false
+        }
+    }
+
     mutating func fullResync(
         from screen: CanonicalScreen,
         trace: PresentationPerformanceTrace? = nil
     ) -> [UInt8] {
-        let bytes = makeFullResync(from: screen)
-        trace?.record(phase: .fullResync, byteCount: bytes.count, rowCount: screen.terminal.rows)
-        return bytes
+        let frame = fullResyncFrame(from: screen, trace: trace)
+        return frame.bytes
     }
 
-    private mutating func makeFullResync(from screen: CanonicalScreen) -> [UInt8] {
+    mutating func fullResyncFrame(
+        from screen: CanonicalScreen,
+        trace: PresentationPerformanceTrace? = nil
+    ) -> Frame {
         let render = screen.terminal.makeRenderSnapshot(scope: .full)
-        let content = screen.terminal.contentSnapshot(region: .history(maximumScrollbackRows: TerminalLimits.scrollbackLines))
-        var writer = VTWriter()
-        // A dropped update can leave the replica in either buffer, regardless of our cache.
-        writer.mode(1049, false)
-        writer.append("\u{1B}[0m\u{1B}[H\u{1B}[2J\u{1B}[3J")
-        cachedRows = Array(content.rows.suffix(render.rows)).map(\.cells)
-        primaryRows = []
-        clientInAlternate = render.isAlternateScreen
-        clientHasPrimary = !clientInAlternate
-        if clientInAlternate {
-            writer.mode(1049, true)
-            for (index, row) in cachedRows.enumerated() {
-                writer.cup(row: index + 1)
-                writer.row(row)
-            }
-            deliveredLiveTop = nil
-            historyRows = []
-        } else {
-            for (index, row) in content.rows.enumerated() {
-                if index > 0 { writer.append("\r\n") }
-                writer.row(row.cells)
-            }
-            deliveredLiveTop = content.liveTopRow
-            historyRows = screen.presentationHistory(in: content.capturedRange.lowerBound..<content.liveTopRow)
-        }
-        finish(&writer, render: render, input: content.inputState, pointer: screen.terminal.hostPointerModes, all: true)
-        invalidated = false
-        return writer.bytes
+        guard let grid = try? TerminalGrid(columns: render.cols, rows: render.rows) else { return .none }
+        let bytes = makeFullResync(from: screen, render: render)
+        trace?.record(phase: .fullResync, byteCount: bytes.count, rowCount: render.rows)
+        return .reset(grid: grid, bytes: bytes)
     }
 
     mutating func update(
         from screen: CanonicalScreen,
         trace: PresentationPerformanceTrace? = nil
     ) -> [UInt8] {
+        updateFrame(from: screen, trace: trace).bytes
+    }
+
+    mutating func updateFrame(
+        from screen: CanonicalScreen,
+        trace: PresentationPerformanceTrace? = nil
+    ) -> Frame {
         let render = screen.terminal.makeRenderSnapshot(scope: .full)
-        guard !render.synchronizedOutputActive else { return [] }
+        guard !render.synchronizedOutputActive else { return .none }
         guard !invalidated, let lastRender,
               lastRender.cols == render.cols, lastRender.rows == render.rows else {
-            return fullResync(from: screen, trace: trace)
+            return resetFrame(from: screen, render: render, trace: trace)
         }
         let liveTop = screen.presentationLiveTop()
         if !render.isAlternateScreen {
             guard let deliveredLiveTop, liveTop >= deliveredLiveTop,
-                   liveTop - deliveredLiveTop <= TerminalLimits.scrollbackLines else {
-                return fullResync(from: screen, trace: trace)
+                  liveTop - deliveredLiveTop <= TerminalLimits.scrollbackLines else {
+                return resetFrame(from: screen, render: render, trace: trace)
             }
             // Generations also catch ED 3 + refill with identical cells and row numbers.
             if !screen.presentationHistoryMatches(historyRows) {
-                return fullResync(from: screen, trace: trace)
+                return resetFrame(from: screen, render: render, trace: trace)
             }
         }
         let replayCount = render.isAlternateScreen ? 0 : liveTop - (deliveredLiveTop ?? liveTop)
@@ -90,7 +97,7 @@ struct PresentationEncoder {
                 cachedRows = []
                 writer.mode(1049, true)
             } else {
-                guard clientHasPrimary else { return fullResync(from: screen, trace: trace) }
+                guard clientHasPrimary else { return resetFrame(from: screen, render: render, trace: trace) }
                 writer.mode(1049, false)
                 cachedRows = primaryRows
                 primaryRows = []
@@ -124,6 +131,51 @@ struct PresentationEncoder {
         }
         finish(&writer, render: render, input: content.inputState, pointer: screen.terminal.hostPointerModes, all: false)
         trace?.record(phase: .encode, byteCount: writer.bytes.count, rowCount: render.rows)
+        return writer.bytes.isEmpty ? .none : .delta(writer.bytes)
+    }
+
+    private mutating func resetFrame(
+        from screen: CanonicalScreen,
+        render: TerminalRenderSnapshot,
+        trace: PresentationPerformanceTrace? = nil
+    ) -> Frame {
+        let bytes = makeFullResync(from: screen, render: render)
+        guard let grid = try? TerminalGrid(columns: render.cols, rows: render.rows) else { return .none }
+        trace?.record(phase: .fullResync, byteCount: bytes.count, rowCount: render.rows)
+        return .reset(grid: grid, bytes: bytes)
+    }
+
+    private mutating func makeFullResync(
+        from screen: CanonicalScreen,
+        render: TerminalRenderSnapshot
+    ) -> [UInt8] {
+        let content = screen.terminal.contentSnapshot(region: .history(maximumScrollbackRows: TerminalLimits.scrollbackLines))
+        var writer = VTWriter()
+        // A dropped update can leave the replica in either buffer, regardless of our cache.
+        writer.mode(1049, false)
+        writer.append("\u{1B}[0m\u{1B}[H\u{1B}[2J\u{1B}[3J")
+        cachedRows = Array(content.rows.suffix(render.rows)).map(\.cells)
+        primaryRows = []
+        clientInAlternate = render.isAlternateScreen
+        clientHasPrimary = !clientInAlternate
+        if clientInAlternate {
+            writer.mode(1049, true)
+            for (index, row) in cachedRows.enumerated() {
+                writer.cup(row: index + 1)
+                writer.row(row)
+            }
+            deliveredLiveTop = nil
+            historyRows = []
+        } else {
+            for (index, row) in content.rows.enumerated() {
+                if index > 0 { writer.append("\r\n") }
+                writer.row(row.cells)
+            }
+            deliveredLiveTop = content.liveTopRow
+            historyRows = screen.presentationHistory(in: content.capturedRange.lowerBound..<content.liveTopRow)
+        }
+        finish(&writer, render: render, input: content.inputState, pointer: screen.terminal.hostPointerModes, all: true)
+        invalidated = false
         return writer.bytes
     }
 

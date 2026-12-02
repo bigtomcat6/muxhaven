@@ -378,6 +378,9 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         var targets: [TerminalSessionID: GatewayTarget] = [:]
         var grids: [TerminalSessionID: TerminalGrid]
         var streams: [UUID: AsyncStream<PresentationUpdate>.Continuation] = [:]
+        var streamTerminals: [UUID: TerminalSessionID] = [:]
+        var streamGrids: [UUID: TerminalGrid] = [:]
+        var streamSequences: [UUID: UInt64] = [:]
         var attachCount = 0
         var detachCount = 0
         var sessionReads = 0
@@ -431,7 +434,7 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     func attachRemote(_ id: TerminalSessionID) async throws -> LANHostAttachment {
         try requireManagedAttempt(id)
         if let terminal, terminal.terminalID == id, let grid = terminal.currentGrid() {
-            return LANHostAttachment(attachment: terminal.attachPassive(), control: terminal,
+            return LANHostAttachment(attachment: try terminal.attachPassive(), control: terminal,
                                      grid: grid, currentGrid: { terminal.currentGrid() })
         }
         let target = state.withLock { value -> GatewayTarget in
@@ -445,10 +448,13 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         let pair = AsyncStream<PresentationUpdate>.makeStream(bufferingPolicy: .bufferingNewest(16))
         state.withLock { value in
             value.streams[attachmentID] = pair.continuation
+            value.streamTerminals[attachmentID] = id
+            value.streamGrids[attachmentID] = grid
+            value.streamSequences[attachmentID] = 1
             value.attachCount += 1
         }
         // Production attach awaits admission, so the first update is already a full reset.
-        pair.continuation.yield(.bytes(initialBytes))
+        pair.continuation.yield(.passive(.reset(sequence: 1, grid: grid, bytes: initialBytes)))
         let attachment = TerminalAttachment(id: attachmentID, terminalID: id,
                                             updates: pair.stream, controlling: false)
         return LANHostAttachment(attachment: attachment, control: target, grid: grid,
@@ -460,14 +466,34 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         var continuation: AsyncStream<PresentationUpdate>.Continuation?
         state.withLock { value in
             continuation = value.streams.removeValue(forKey: attachmentID)
+            value.streamTerminals.removeValue(forKey: attachmentID)
+            value.streamGrids.removeValue(forKey: attachmentID)
+            value.streamSequences.removeValue(forKey: attachmentID)
             if continuation != nil { value.detachCount += 1 }
         }
         continuation?.finish()
     }
 
     func emit(attachmentID: UUID, bytes: [UInt8]) {
-        let continuation = state.withLock { $0.streams[attachmentID] }
-        continuation?.yield(.bytes(bytes))
+        let entry = state.withLock { value -> (AsyncStream<PresentationUpdate>.Continuation, UInt64, TerminalGrid?)? in
+            guard let continuation = value.streams[attachmentID],
+                  let terminal = value.streamTerminals[attachmentID] else { return nil }
+            let grid = value.grids[terminal] ?? defaultGrid
+            let previous = value.streamGrids[attachmentID]
+            let sequence = (value.streamSequences[attachmentID] ?? 0) + 1
+            value.streamSequences[attachmentID] = sequence
+            if previous != grid {
+                value.streamGrids[attachmentID] = grid
+                return (continuation, sequence, grid)
+            }
+            return (continuation, sequence, nil)
+        }
+        guard let (continuation, sequence, resetGrid) = entry else { return }
+        if let resetGrid {
+            continuation.yield(.passive(.reset(sequence: sequence, grid: resetGrid, bytes: bytes)))
+        } else {
+            continuation.yield(.passive(.delta(sequence: sequence, bytes: bytes)))
+        }
     }
 
     func setGrid(_ id: TerminalSessionID, columns: Int, rows: Int) throws {

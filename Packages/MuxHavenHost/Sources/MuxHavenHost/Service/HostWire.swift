@@ -320,6 +320,10 @@ enum WirePresentation: Codable, Sendable {
     init?(_ value: PresentationUpdate) {
         switch value {
         case .synchronization: return nil
+        // Passive LAN frames are produced only by `attachPassive`; the local Unix
+        // wire never carries them. A passive frame reaching this encoder is an
+        // unsupported path, not a silent conversion to legacy bytes.
+        case .passive: return nil
         case .bytes(let bytes): self = .bytes(Data(bytes))
         case .title(let title): self = .title(title)
         case .bell: self = .bell

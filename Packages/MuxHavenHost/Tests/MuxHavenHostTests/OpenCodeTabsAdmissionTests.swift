@@ -306,7 +306,12 @@ struct OpenCodeTabsAdmissionTests {
             #expect(passive.attachment.controlling == false)
             var passiveIterator = passive.attachment.updates.makeAsyncIterator()
             let first = try #require(await passiveIterator.next())
-            guard case .bytes = first else { Issue.record("Passive attach must start with canonical bytes"); return }
+            guard case .passive(.reset(let sequence, let eventGrid, let bytes)) = first else {
+                Issue.record("Passive attach must start with a canonical grid/reset"); return
+            }
+            #expect(sequence == 1)
+            #expect(eventGrid == grid)
+            #expect(!bytes.isEmpty)
             // The viewer's attachment must not emit a native-restoration request.
             do {
                 _ = try await f.peer.read(timeout: .milliseconds(200))

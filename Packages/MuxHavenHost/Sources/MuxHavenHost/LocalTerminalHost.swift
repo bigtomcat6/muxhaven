@@ -3149,7 +3149,7 @@ public actor LocalTerminalHost: TerminalHost {
         guard try terminal(id) === expected else { throw TerminalHostError.unknownTerminal }
         pendingAttachments += 1
         defer { pendingAttachments -= 1 }
-        return expected.attachPassive()
+        return try expected.attachPassive()
     }
     public func performOpenCodeTabOperation(_ id: TerminalSessionID, attachmentID: UUID, bridgeID: UUID,
                                             layoutGeneration: UInt64, operation: OpenCodeTabOperation) async throws {

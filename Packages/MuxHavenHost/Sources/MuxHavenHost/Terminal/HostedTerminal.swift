@@ -93,7 +93,7 @@ final class HostedTerminal: @unchecked Sendable {
     /// presentation but never enters the local OpenCode tab-presentation negotiation,
     /// takes focus or changes the local grid/metadata. A separately approved control
     /// grant still addresses this exact attachment through the shared coordinator.
-    func attachPassive() -> TerminalAttachment { queue.sync { state!.attachPassive() } }
+    func attachPassive() throws -> TerminalAttachment { try queue.sync { try state!.attachPassive() } }
     func attachAwaitingPresentation(openCodeNativeTabsRevision revision: Int?) async throws -> TerminalAttachment {
         let id = UUID(), cancellation = OpenCodeTabCancellation()
         return try await withTaskCancellationHandler {
@@ -450,6 +450,11 @@ final class HostedTerminal: @unchecked Sendable {
             /// A network observer renders canonical presentation without owning the
             /// local OpenCode tab strip, local focus or geometry.
             var passive = false
+            /// Monotonic event counter for passive attachments. Starts at 1 for the
+            /// initial reset and advances for every attempted delivery. A dropped
+            /// event advances the counter, so a consumer never observes a delta that
+            /// looks contiguous after a loss; the next attempted delivery is a reset.
+            var passiveSequence: UInt64 = 0
         }
         var attachments: [UUID: Attachment] = [:]
         private var focusedAttachments: Set<UUID> = []
@@ -864,20 +869,38 @@ final class HostedTerminal: @unchecked Sendable {
         /// absent from `tabPresentation` and `admissions`: the viewer displays the
         /// canonical bytes but does not render the local strip, so it must neither
         /// restore nor hide that strip and must not wait for local tab admission.
-        func attachPassive() -> TerminalAttachment {
+        ///
+        /// The initial event is a typed reset whose grid and bytes are captured from one
+        /// render snapshot on this queue. The stream drops the oldest pending event only
+        /// when the consumer falls behind, so the producer can see the loss and replace it
+        /// with a fresh complete reset instead of leaving a silent hole.
+        func attachPassive() throws -> TerminalAttachment {
             let id = UUID()
-            let (stream, continuation) = AsyncStream<PresentationUpdate>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let (stream, continuation) = AsyncStream<PresentationUpdate>.makeStream(bufferingPolicy: .bufferingOldest(1))
             continuation.onTermination = { [weak self] _ in
                 guard let self else { return }
                 self.queue.async { [weak self] in self?.detach(id) }
             }
+            let sequence: UInt64 = 1
             var attachment = Attachment(openCodeNativeTabsRevision: nil, continuation: continuation,
-                                        passive: true)
-            let bytes = attachment.encoder.fullResync(from: screen, trace: performanceTrace)
+                                        passive: true, passiveSequence: sequence)
+            guard case .reset(let grid, let bytes) = attachment.encoder.fullResyncFrame(
+                from: screen, trace: performanceTrace) else {
+                continuation.finish()
+                throw TerminalHostError.invalidSize
+            }
             attachment.needsResync = false
             attachment.admitted = true
             attachments[id] = attachment
-            continuation.yield(.bytes(bytes))
+            switch continuation.yield(.passive(.reset(sequence: sequence, grid: grid, bytes: bytes))) {
+            case .dropped:
+                attachments[id]?.needsResync = true
+                scheduleEncode()
+            case .terminated:
+                detach(id)
+            default:
+                break
+            }
             return TerminalAttachment(id: id, terminalID: session.id, updates: stream,
                                       controlling: false)
         }
@@ -1681,7 +1704,35 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         private func yield(_ update: PresentationUpdate, to id: UUID, fullResync: Bool) {
-            guard let attachment = attachments[id], attachment.admitted else { return }
+            guard var attachment = attachments[id], attachment.admitted else { return }
+            // Passive attachments carry their own monotonic sequence. A dropped event
+            // advances it without delivering bytes so the next attempted delivery is a
+            // reset; a consumer can never mistake a post-loss delta for a contiguous
+            // update. The producer schedules a fresh encode rather than replaying the
+            // lost frame.
+            if attachment.passive, case .passive(let event) = update {
+                let nextSequence = attachment.passiveSequence + 1
+                attachment.passiveSequence = nextSequence
+                attachments[id] = attachment
+                let sequenced: PassivePresentationUpdate
+                switch event {
+                case .reset(_, let grid, let bytes):
+                    sequenced = .reset(sequence: nextSequence, grid: grid, bytes: bytes)
+                case .delta(_, let bytes):
+                    sequenced = .delta(sequence: nextSequence, bytes: bytes)
+                }
+                switch attachment.continuation.yield(.passive(sequenced)) {
+                case .dropped:
+                    attachments[id]?.needsResync = true
+                    scheduleEncode()
+                case .terminated: detach(id)
+                default: break
+                }
+                return
+            }
+            // Metadata updates are local views' concern; a passive attachment's stream
+            // is strictly the typed canonical reset/delta sequence.
+            guard !attachment.passive else { return }
             switch attachment.continuation.yield(update) {
             case .dropped where !fullResync:
                 attachments[id]?.encoder.invalidate()
@@ -1706,18 +1757,45 @@ final class HostedTerminal: @unchecked Sendable {
             }
         }
 
-        private func encode(forceFullResync: Bool = false) {
+        func encode(forceFullResync: Bool = false) {
             guard !finished else { return }
             encodeScheduled = false
             presentationCadence.beganEncoding(at: .now())
             for id in Array(attachments.keys) {
                 guard var attachment = attachments[id], attachment.admitted else { continue }
                 let full = forceFullResync || attachment.needsResync
-                let bytes = full ? attachment.encoder.fullResync(from: screen, trace: performanceTrace)
-                    : attachment.encoder.update(from: screen, trace: performanceTrace)
+                // A passive viewer receives a typed reset/delta stream: the reset's grid
+                // and bytes are captured together on this queue. A local attachment keeps
+                // the legacy `.bytes` producer and wire representation.
+                if attachment.passive {
+                    let frame = full
+                        ? attachment.encoder.fullResyncFrame(from: screen, trace: performanceTrace)
+                        : attachment.encoder.updateFrame(from: screen, trace: performanceTrace)
+                    attachment.needsResync = false
+                    attachments[id] = attachment
+                    if full, case .none = frame {
+                        // A forced reset must produce a captured grid. Fail the viewer
+                        // closed rather than leave it on the previous screen.
+                        detach(id)
+                        continue
+                    }
+                    switch frame {
+                    case .none:
+                        break
+                    case .reset(let grid, let bytes):
+                        yield(.passive(.reset(sequence: 0, grid: grid, bytes: bytes)), to: id, fullResync: true)
+                    case .delta(let bytes):
+                        yield(.passive(.delta(sequence: 0, bytes: bytes)), to: id, fullResync: false)
+                    }
+                    continue
+                }
+                let frame = full
+                    ? attachment.encoder.fullResyncFrame(from: screen, trace: performanceTrace)
+                    : attachment.encoder.updateFrame(from: screen, trace: performanceTrace)
                 attachment.needsResync = false
                 attachments[id] = attachment
-                if !bytes.isEmpty { yield(.bytes(bytes), to: id, fullResync: full) }
+                if case .none = frame { continue }
+                yield(.bytes(frame.bytes), to: id, fullResync: frame.isReset)
             }
         }
 
