@@ -42,11 +42,18 @@ struct HostHello: Codable, Sendable {
         openCodeAutomationsRevision == HostRuntimeInfo.currentOpenCodeAutomationsRevision
     }
     var pinnedAutomationDraftRevision: Int?
+    /// Present only when this exact Host serves local-owner device access
+    /// administration. Absence keeps old App clients and old Hosts byte-shape
+    /// compatible; a new App must not send administration frames without it.
+    var deviceAccessRevision: Int? = nil
     var buildIdentity: RuntimeBuildIdentity?
     var supportsConversation: Bool {
         (openCodeLaunchRevision ?? 0) >= HostRuntimeInfo.minimumOpenCodeConversationLaunchRevision
             && openCodeConversationRevision == HostRuntimeInfo.currentOpenCodeConversationRevision
     }
+    /// Exactly revision 1 is the local-owner control administration contract.
+    /// Missing or unrecognized values never enable its request frames.
+    var supportsDeviceAccess: Bool { deviceAccessRevision == 1 }
     var supportsReliableStatus: Bool {
         (buildIdentity?.statusRevision ?? 0) >= RuntimeBuildIdentity.currentStatusRevision
     }
@@ -177,6 +184,8 @@ struct HostRequest: Codable, Sendable {
     var operation: Operation
     enum Operation: Codable, Sendable, Equatable {
         case hello(Int), list, subscribe, cancel(UUID)
+        /// Local Unix owner only; gated by the negotiated device access revision.
+        case deviceAdministration(DeviceAdministrationOperation)
         case createWorktree(WorktreeCreation)
         case worktrees(String)
         var isWorktreeMutation: Bool { if case .createWorktree = self { true } else { false } }
@@ -269,6 +278,10 @@ struct HostResponse: Codable, Sendable {
         case hello(HostHello), sessions([TerminalSession], Bool)
         case session(TerminalSession), attachment(UUID, Bool), update(WirePresentation)
         case preview([String]), ok, failure(TerminalHostError)
+        /// Additive local-owner control administration result. Old Apps never
+        /// request it, so their response set keeps the existing shapes.
+        case remoteControl(RemoteControlStatus)
+        case controlFailure(RemoteControlAccessError)
         case endAndForgetReview(HostEndAndForgetReview?)
         case worktree(GitWorktree)
         case worktrees([GitWorktree])
@@ -293,6 +306,15 @@ struct HostClaudePermissionUpdate: Codable, Equatable, Sendable {
 }
 
 /// Binary bytes use base64, avoiding JSON number-array expansion for terminal snapshots.
+/// This allowlist belongs exclusively to the verified Unix transport. Nothing
+/// here creates, opens, renames or terminates a terminal.
+enum DeviceAdministrationOperation: Codable, Sendable, Equatable {
+    case controlStatus
+    case approveControl(UUID)
+    case denyControl(UUID)
+    case reclaimControl(TerminalSessionID)
+}
+
 enum WirePresentation: Codable, Sendable {
     case bytes(Data), title(String), bell, attention(String), process(TerminalProcessState), control(Bool)
     init?(_ value: PresentationUpdate) {

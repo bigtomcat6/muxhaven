@@ -2263,6 +2263,7 @@ final class ScriptedHostPeer: @unchecked Sendable {
     private func operationName(_ operation: HostRequest.Operation) -> String {
         switch operation {
         case .hello: "hello"
+        case .deviceAdministration: "deviceAdministration"
         case .list: "list"
         case .subscribe: "subscribe"
         case .cancel: "cancel"

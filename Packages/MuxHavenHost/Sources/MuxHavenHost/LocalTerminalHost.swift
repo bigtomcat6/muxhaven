@@ -1376,7 +1376,11 @@ public actor LocalTerminalHost: TerminalHost {
               pending.id == requestID, pending.watch === watch,
               let owner = terminals[terminal] else { throw TerminalHostError.notRunning }
         let ingress = permissionIngress
-        let accepted = owner.answerClaudePermission(requestID: requestID, decision: decision) {
+        let accepted = owner.answerClaudePermission(
+            requestID: requestID, decision: decision,
+            expectedControlEpoch: watch.controlEpoch,
+            attachment: watch.attachment
+        ) {
             watch.whileLive { ingress?.commitDecision(requestID, decision, attempt: pending.attempt) ?? false }
         }
         guard accepted else { throw TerminalHostError.notRunning }
@@ -3375,6 +3379,12 @@ public actor LocalTerminalHost: TerminalHost {
         publication = nil
         for subscriber in subscribers.values { subscriber.continuation.finish() }
         subscribers.removeAll()
+    }
+
+    /// Narrow PTY boundary for admitted remote/local control. Never exposes a
+    /// second process owner; the serial `HostedTerminal` queue remains final.
+    func remoteControlTerminal(_ id: TerminalSessionID) throws -> any RemoteControlTerminal {
+        try terminal(id)
     }
 
     private func terminal(_ id: TerminalSessionID) throws -> HostedTerminal {

@@ -3125,5 +3125,34 @@ struct MultiplexedTerminalHostTests {
         }
         hosts.shutdown()
     }
+
+    /// Control administration addresses the requested owner generation, not
+    /// the directory's active pointer. A retained/non-active owner still
+    /// answers for itself, and a wrong generation is refused before any
+    /// substituted owner can be used.
+    @Test func remoteControlAdministrationUsesExactOwnerNotActivePointer() async throws {
+        let hosts = try await FacadeFixture.make(ownerCount: 2)
+        do {
+            let active = hosts.owners[0], retained = hosts.owners[1]
+            try await hosts.activate(active)
+            try hosts.start(active)
+            try hosts.start(retained)
+            let facade = hosts.facade()
+            let activeStatus = try await facade.remoteControlStatus(for: active.reference)
+            #expect(activeStatus.owner == active.reference)
+            let retainedStatus = try await facade.remoteControlStatus(for: retained.reference)
+            #expect(retainedStatus.owner == retained.reference)
+            #expect(retainedStatus.owner != activeStatus.owner)
+            await #expect(throws: RemoteControlAccessError.self) {
+                _ = try await facade.remoteControlStatus(for: HostReference(
+                    hostID: retained.reference.hostID, generation: UUID()))
+            }
+            await facade.disconnect()
+        } catch {
+            await hosts.shutdown()
+            throw error
+        }
+        await hosts.shutdown()
+    }
 }
 #endif

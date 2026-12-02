@@ -89,3 +89,36 @@ public struct DeviceAccessStatus: Equatable, Codable, Sendable {
     }
 }
 public enum DeviceAdministrationError: Error, Equatable, Codable, Sendable { case unsupported, unavailable, busy, invalidSelection }
+
+/// Local-owner snapshot of one exact Host owner's remote control authority.
+/// `owner` is the runtime generation that produced the values, never the
+/// directory's active pointer.
+public struct RemoteControlStatus: Equatable, Codable, Sendable {
+    public let owner: HostReference
+    public let sharingEnabled: Bool
+    public let pendingControl: [DeviceControlApproval]
+    public let activeControllers: [ActiveDeviceController]
+
+    public init(owner: HostReference, sharingEnabled: Bool,
+                pendingControl: [DeviceControlApproval] = [],
+                activeControllers: [ActiveDeviceController] = []) {
+        self.owner = owner
+        self.sharingEnabled = sharingEnabled
+        self.pendingControl = pendingControl
+        self.activeControllers = activeControllers
+    }
+}
+
+/// Local-owner control administration and remote grant admission failures.
+/// These values never carry authority; the Host rechecks live state.
+public enum RemoteControlAccessError: Error, Equatable, Codable, Sendable {
+    case unsupported
+    case unavailable
+    case denied
+    case stale
+    case expired
+    case pending
+    case capacity
+    case readOnly
+    case wrongOwner
+}

@@ -84,6 +84,10 @@ public actor PersistentTerminalHost: TerminalHost {
     let recoveryValidator: @Sendable (OpenCodeResumeContext, OpenCodeConfigurationReference?) async throws -> Void
     public nonisolated let generation: UUID
     public nonisolated let hostID: UUID
+    /// The one control authority for this exact owner generation. Sharing stays
+    /// off until the pinned managed owner explicitly enables it; a restarted or
+    /// successor owner starts with no attachments, grants or pending requests.
+    nonisolated let accessCoordinator: HostAccessCoordinator
     /// Non-nil only for a managed runtime that enforces directory ownership.
     public nonisolated let policy: ManagedHostPolicy?
     public nonisolated var hostLifecycleRevision: Int? {
@@ -255,6 +259,8 @@ public actor PersistentTerminalHost: TerminalHost {
         self.local = local; self.store = store; self.generation = generation; hostID = store.hostID
         self.policy = policy
         self.allowsUnmanagedSurfaces = allowsUnmanagedSurfaces
+        accessCoordinator = HostAccessCoordinator(
+            owner: HostReference(hostID: store.hostID, generation: generation))
         try store.reconcile(generation: generation)
         lastCatalogue = try store.page().map(\.terminal)
     }
@@ -1695,7 +1701,17 @@ public actor PersistentTerminalHost: TerminalHost {
         for flight in flights { _ = try? await flight.task.value }
         maintenanceFlights.removeAll()
         maintenanceMutationPermits.removeAll()
+        // Stop serving admitted control before the PTY owner closes. No grant,
+        // pending request or attachment survives this exact owner generation.
+        await accessCoordinator.invalidateGeneration()
         await local.shutdown()
+    }
+
+    /// Reuses the same managed-owner admission as attach, then returns the
+    /// attachment-only PTY boundary. No raw PTY or process reference escapes.
+    func remoteControlTerminal(_ id: TerminalSessionID) async throws -> any RemoteControlTerminal {
+        try await requireManagedOwner(for: id)
+        return try await local.remoteControlTerminal(id)
     }
 
     public func attach(_ id: TerminalSessionID) async throws -> TerminalAttachment {

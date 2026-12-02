@@ -4,12 +4,78 @@ import MuxHavenCore
 import MuxHavenIngress
 
 /// GUI-side client. Closing a connection never sends terminal termination or Host shutdown.
-public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer {
+public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlAdministrationHost {
     public func runtimeInfo() async -> HostRuntimeInfo? {
         guard let channel, !channel.isClosed, let hello else { return nil }
         return HostRuntimeInfo(buildIdentity: hello.buildIdentity, hostID: hello.hostID, generation: hello.generation, openCodeLaunchRevision: hello.openCodeLaunchRevision, openCodeTabAttentionRevision: hello.openCodeTabAttentionRevision, openCodeNativeTabsRevision: hello.openCodeNativeTabsRevision, openCodeSharedServiceRevision: hello.openCodeSharedServiceRevision, repositoryRevision: hello.repositoryRevision, worktreeRevision: hello.worktreeRevision, openCodeConversationRevision: hello.openCodeConversationRevision, hostLifecycleRevision: hello.hostLifecycleRevision, recordTransferRevision: hello.recordTransferRevision, maintenanceRevision: hello.maintenanceRevision, surfaceLifecycleRevision: hello.surfaceLifecycleRevision, endAndForgetRevision: hello.endAndForgetRevision, claudeRecoveryRevision: hello.claudeRecoveryRevision, claudePermissionRevision: hello.claudePermissionRevision, agentMessagingRevision: hello.agentMessagingRevision, openCodeAutomationsRevision: hello.openCodeAutomationsRevision,
-            pinnedAutomationDraftRevision: hello.pinnedAutomationDraftRevision)
+            pinnedAutomationDraftRevision: hello.pinnedAutomationDraftRevision,
+            deviceAccessRevision: hello.deviceAccessRevision)
     }
+
+    public func remoteControlStatus(for owner: HostReference) async throws -> RemoteControlStatus {
+        let response = try await controlAdministration(.controlStatus)
+        guard case .remoteControl(let status) = response.body,
+              let hello,
+              owner.hostID == hello.hostID,
+              owner.generation == hello.generation,
+              status.owner == owner else {
+            throw RemoteControlAccessError.wrongOwner
+        }
+        return status
+    }
+
+    public func approveRemoteControl(_ request: ControlRequest) async throws {
+        let response = try await controlAdministration(.approveControl(request.id),
+                                                       matching: request)
+        guard case .ok = response.body else { throw RemoteControlAccessError.stale }
+    }
+
+    public func denyRemoteControl(_ request: ControlRequest) async throws {
+        let response = try await controlAdministration(.denyControl(request.id),
+                                                       matching: request)
+        guard case .ok = response.body else { throw RemoteControlAccessError.stale }
+    }
+
+    public func reclaimRemoteControl(_ terminal: HostedTerminalReference) async throws {
+        // The owner check is repeated inside `controlAdministration` after any
+        // reconnect await, against the exact connection that sends the frame.
+        let response = try await controlAdministration(
+            .reclaimControl(terminal.terminalID), owner: terminal.host)
+        guard case .ok = response.body else { throw RemoteControlAccessError.stale }
+    }
+
+    /// Never transmits an administration frame before both peers negotiated
+    /// the optional revision. An older Host therefore stays byte-compatible.
+    private func controlAdministration(_ operation: DeviceAdministrationOperation,
+                                       owner: HostReference? = nil,
+                                       matching request: ControlRequest? = nil) async throws -> HostResponse {
+        let channel = try await connected()
+        guard channel === self.channel, let hello, hello.supportsDeviceAccess else {
+            throw RemoteControlAccessError.unsupported
+        }
+        if let owner {
+            guard owner.hostID == hello.hostID,
+                  owner.generation == hello.generation else {
+                throw RemoteControlAccessError.wrongOwner
+            }
+        }
+        if let request {
+            guard request.generation == hello.generation,
+                  request.session.hostID == hello.hostID else {
+                throw RemoteControlAccessError.wrongOwner
+            }
+        }
+        let response = try await channel.request(HostRequest(
+            generation: hello.generation,
+            operation: .deviceAdministration(operation)))
+        guard response.generation == hello.generation else {
+            channel.close()
+            throw RemoteControlAccessError.stale
+        }
+        if case .controlFailure(let error) = response.body { throw error }
+        return response
+    }
+
     /// Re-resolved before every cold connect so an app update can join a Host
     /// left at the pre-durable temporary location, then follow it to the durable
     /// location after that Host stops.

@@ -1,0 +1,673 @@
+#if os(macOS)
+import Foundation
+import Darwin
+import Synchronization
+import SwiftTerm
+import Testing
+import MuxHavenCore
+@testable import MuxHavenHost
+
+@Suite(.serialized, .timeLimit(.minutes(1)))
+struct RemoteControlCoordinatorTests {
+    @Test func sharingDefaultsOffAndViewerNeverWritesFocusesOrResizes() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        let remoteAttachment = UUID()
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.register(
+                peer: fixture.remote, terminalID: fixture.target.terminalID,
+                attachmentID: remoteAttachment, target: fixture.target)
+        }
+
+        try await fixture.enableSharing()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: remoteAttachment, target: fixture.target) == false)
+        for event in [RemoteInputEvent.input(Data([120])), .focus(true),
+                      .resize(try TerminalGrid(columns: 90, rows: 30))] {
+            await #expect(throws: RemoteControlAccessError.self) {
+                try await fixture.coordinator.localEvent(
+                    peer: fixture.remote, terminalID: fixture.target.terminalID,
+                    attachmentID: remoteAttachment, event: event)
+            }
+        }
+        #expect(fixture.target.inputs.isEmpty)
+        #expect(fixture.target.focused == nil)
+        #expect(fixture.target.grid == nil)
+    }
+
+    @Test func approvalBindsAuthenticatedPeerExactAttachmentAndSequence() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let remoteAttachment = UUID()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: remoteAttachment, target: fixture.target) == false)
+
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: remoteAttachment)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.requestControl(
+                peer: fixture.remote, attachmentID: remoteAttachment)
+        }
+        let status = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(status.pendingControl.count == 1)
+        #expect(status.pendingControl.first?.request == request)
+        #expect(status.pendingControl.first?.currentController == nil)
+
+        let grant = try await fixture.coordinator.approve(
+            requestID: request.id, owner: fixture.owner)
+        #expect(grant.deviceID == fixture.remote.deviceID)
+        #expect(grant.connectionID == fixture.remote.connectionID)
+        #expect(grant.generation == fixture.host.generation)
+        #expect(grant.session.hostID == fixture.host.hostID)
+        #expect(grant.session.terminalID == fixture.target.terminalID)
+        #expect(grant.attachmentID == remoteAttachment)
+        #expect(grant.permissions == [.input, .focus, .resize])
+        #expect(grant.nextInputSequence == 1)
+
+        #expect(try await fixture.coordinator.submit(
+            peer: fixture.remote, grant: grant, sequence: 1,
+            event: .input(Data([65]))) == 1)
+        #expect(fixture.target.inputs == [[65]])
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: grant, sequence: 1,
+                event: .input(Data([66])))
+        }
+        #expect(fixture.target.inputs == [[65]])
+
+        let forged = ControlGrant(
+            deviceID: grant.deviceID, connectionID: grant.connectionID,
+            generation: grant.generation, session: grant.session,
+            attachmentID: UUID(), epoch: grant.epoch,
+            permissions: .all, nextInputSequence: 1)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: forged, sequence: 2,
+                event: .focus(true))
+        }
+        #expect(fixture.target.focused == nil)
+
+        await fixture.coordinator.detach(peer: fixture.remote,
+                                         attachmentID: remoteAttachment)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.approve(
+                requestID: request.id, owner: fixture.owner)
+        }
+        #expect(fixture.target.detached.contains(remoteAttachment))
+        #expect(fixture.target.live)
+    }
+
+    @Test func sameTerminalIDOnANewOwnerGenerationCannotInheritControl() async throws {
+        let old = try await ControlFixture.make()
+        defer { old.finish() }
+        try await old.enableSharing()
+        let oldAttachment = UUID()
+        _ = try await old.coordinator.register(
+            peer: old.remote, terminalID: old.target.terminalID,
+            attachmentID: oldAttachment, target: old.target)
+        let request = try await old.coordinator.requestControl(
+            peer: old.remote, attachmentID: oldAttachment)
+        let oldGrant = try await old.coordinator.approve(
+            requestID: request.id, owner: old.owner)
+
+        let successor = try await ControlFixture.make(
+            hostID: old.host.hostID,
+            terminalID: old.target.terminalID)
+        defer { successor.finish() }
+        try await successor.enableSharing()
+        let newAttachment = UUID()
+        _ = try await successor.coordinator.register(
+            peer: successor.remote, terminalID: successor.target.terminalID,
+            attachmentID: newAttachment, target: successor.target)
+
+        // A retained/new generation that reuses the terminal UUID starts with
+        // no controller and rejects the old grant even though the ID matches.
+        let status = try await successor.coordinator.status(owner: successor.owner)
+        #expect(status.activeControllers.isEmpty)
+        #expect(status.owner.generation != oldGrant.generation)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await successor.coordinator.submit(
+                peer: successor.remote, grant: oldGrant, sequence: 1,
+                event: .input(Data([65])))
+        }
+        #expect(successor.target.inputs.isEmpty)
+
+        let forgedRequest = ControlRequest(
+            id: UUID(), deviceID: oldGrant.deviceID,
+            connectionID: oldGrant.connectionID, generation: oldGrant.generation,
+            session: RemoteSessionReference(hostID: oldGrant.session.hostID,
+                                            terminalID: oldGrant.session.terminalID),
+            attachmentID: oldAttachment)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await successor.coordinator.approve(
+                requestID: forgedRequest.id, owner: successor.owner)
+        }
+    }
+
+    @Test func pendingApprovalExpiresOnTheOwnerMonotonicClock() async throws {
+        let clock = ControlClock()
+        let fixture = try await ControlFixture.make(now: { clock.now })
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment)
+        #expect(try await fixture.coordinator.status(owner: fixture.owner)
+            .pendingControl.count == 1)
+
+        clock.advance(.seconds(RemoteProtocolLimits.controlRequestLifetime))
+        #expect(try await fixture.coordinator.status(owner: fixture.owner)
+            .pendingControl.isEmpty)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.approve(
+                requestID: request.id, owner: fixture.owner)
+        }
+    }
+
+    @Test func localReclaimRestoresTheSingleControllerAndRejectsRemoteInput() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        let localAttachment = UUID()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.local.peer, terminalID: fixture.target.terminalID,
+            attachmentID: localAttachment, target: fixture.target) == true)
+        try await fixture.enableSharing()
+        let remoteAttachment = UUID()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: remoteAttachment, target: fixture.target) == false)
+
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: remoteAttachment)
+        let status = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(status.pendingControl.first?.currentController?.deviceID == nil)
+        #expect(status.pendingControl.first?.currentController?.attachmentID == localAttachment)
+
+        let grant = try await fixture.coordinator.approve(
+            requestID: request.id, owner: fixture.owner)
+        await #expect(throws: RemoteControlAccessError.self) {
+            try await fixture.coordinator.localEvent(
+                peer: fixture.local.peer, terminalID: fixture.target.terminalID,
+                attachmentID: localAttachment, event: .input(Data([76])))
+        }
+        #expect(fixture.target.focused == false)
+
+        try await fixture.coordinator.reclaim(terminalID: fixture.target.terminalID,
+                                             owner: fixture.owner)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: grant, sequence: 1,
+                event: .input(Data([82])))
+        }
+        try await fixture.coordinator.localEvent(
+            peer: fixture.local.peer, terminalID: fixture.target.terminalID,
+            attachmentID: localAttachment, event: .input(Data([76])))
+        #expect(fixture.target.inputs == [[76]])
+    }
+
+    @Test func reclaimDiscardsQueuedControlInputWithoutStoppingThePTY() async throws {
+        let writer = BlockingWriter()
+        let terminal = try HostedTerminal(
+            spec: TerminalLaunchSpec(executable: "/bin/cat", workingDirectory: "/tmp",
+                                     title: "control queue fixture", harness: .shell),
+            write: { bytes, completion in writer.send(bytes, completion: completion) })
+        let attachment = terminal.attach()
+        while terminal.snapshot().process != .running { await Task.yield() }
+        let local = try LocalPeerFixture()
+        let owner = try local.peer.localOwner()
+        let coordinator = HostAccessCoordinator(owner: HostReference(
+            hostID: UUID(), generation: UUID()))
+        #expect(try await coordinator.register(
+            peer: local.peer, terminalID: attachment.terminalID,
+            attachmentID: attachment.id, target: terminal) == true)
+        try await coordinator.configureSharing(enabled: true, owner: owner)
+
+        let deviceID = try DeviceID(spkiSHA256: Data(repeating: 8, count: 32))
+        let remoteTrust = ControlTrust([deviceID])
+        let remote = HostPeer.injectedRemoteForTesting(
+            deviceID: deviceID, trust: remoteTrust)
+        let remotePTYAttachment = terminal.attach()
+        let remoteAttachment = remotePTYAttachment.id
+        #expect(try await coordinator.register(
+            peer: remote, terminalID: attachment.terminalID,
+            attachmentID: remoteAttachment, target: terminal) == false)
+        let request = try await coordinator.requestControl(
+            peer: remote, attachmentID: remoteAttachment)
+        let grant = try await coordinator.approve(
+            requestID: request.id, owner: owner)
+
+        // An already submitted ordinary local write blocks the outbox. A
+        // remote control write queued behind it must be discarded on reclaim,
+        // while the active write and the PTY survive.
+        let direct = Task { try await terminal.sendInput([76]) }
+        while writer.writes.isEmpty { await Task.yield() }
+        _ = try await coordinator.submit(peer: remote, grant: grant, sequence: 1,
+                                         event: .input(Data([65])))
+        try await Task.sleep(for: .milliseconds(20))
+        try await coordinator.reclaim(terminalID: attachment.terminalID, owner: owner)
+        writer.complete()
+        try await direct.value
+        #expect(writer.writes == [[76]])
+        #expect(terminal.snapshot().process == .running)
+        withExtendedLifetime(remotePTYAttachment) {}
+        try? terminal.terminate()
+        await coordinator.disconnect(peer: remote)
+        await coordinator.disconnect(peer: local.peer)
+        local.finish()
+    }
+
+    @Test func disconnectRevokesGrantsButPreservesTheTerminal() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment)
+        let grant = try await fixture.coordinator.approve(
+            requestID: request.id, owner: fixture.owner)
+
+        await fixture.coordinator.disconnect(peer: fixture.remote)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: grant, sequence: 1,
+                event: .input(Data([65])))
+        }
+        #expect(fixture.target.live)
+        #expect(fixture.target.detached.contains(attachment))
+        #expect(try await fixture.coordinator.status(owner: fixture.owner)
+            .activeControllers.isEmpty)
+    }
+
+    @Test func controlInputObeysTheReviewedContextPublicationFence() async throws {
+        let writer = BlockingWriter()
+        let terminal = try HostedTerminal(
+            spec: TerminalLaunchSpec(executable: "/bin/cat", workingDirectory: "/tmp",
+                                     title: "control fence fixture", harness: .shell),
+            write: { bytes, completion in writer.send(bytes, completion: completion) })
+        let attachment = terminal.attach()
+        let local = try LocalPeerFixture()
+        let peer = local.peer
+        let coordinator = HostAccessCoordinator(owner: HostReference(
+            hostID: UUID(), generation: UUID()))
+
+        // Every wait is bounded and every spawned child/write is released on
+        // both the success and failure paths; a failed assertion cannot leave a
+        // blocked PTY writer or a live fixture process behind.
+        func cleanup() async {
+            writer.complete()
+            try? terminal.terminate()
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !terminal.liveSourceEndState().processEndObserved,
+                  ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            await coordinator.disconnect(peer: peer)
+            local.finish()
+        }
+
+        do {
+            try await waitUntil("the fixture terminal to run") {
+                terminal.snapshot().process == .running
+            }
+            #expect(try await coordinator.register(
+                peer: peer, terminalID: attachment.terminalID,
+                attachmentID: attachment.id, target: terminal) == true)
+
+            // Admission fence: an already-open publication rejects warm local
+            // input before any byte reaches the writer.
+            var live = terminal.liveSourceEndState()
+            let admissionIdentity = HostSourceEndAdmission.Identity(
+                operationID: UUID(), recordID: SessionRecordID(),
+                terminalID: live.session.id, hostID: UUID(), generation: UUID(),
+                contextRevision: 1)
+            _ = try terminal.beginContextPublication(
+                admissionIdentity, expectedStamp: live.stamp)
+            await #expect(throws: SourceEndAdmissionFailure.self) {
+                try await coordinator.localEvent(
+                    peer: peer, terminalID: attachment.terminalID,
+                    attachmentID: attachment.id, event: .input(Data([67])))
+            }
+            #expect(writer.writes.isEmpty)
+            terminal.finishContextPublication(admissionIdentity)
+
+            // Dequeue fence: input admitted before a publication opens must fail
+            // closed when that publication cancels the queued write.
+            try await coordinator.takeControl(
+                peer: peer, terminalID: attachment.terminalID,
+                attachmentID: attachment.id)
+            let epoch = try #require(await coordinator.controlEpoch(
+                peer: peer, terminalID: attachment.terminalID,
+                attachmentID: attachment.id))
+            live = terminal.liveSourceEndState()
+            let queuedIdentity = HostSourceEndAdmission.Identity(
+                operationID: UUID(), recordID: SessionRecordID(),
+                terminalID: live.session.id, hostID: UUID(), generation: UUID(),
+                contextRevision: 1)
+            let active = Task {
+                try await coordinator.localEvent(
+                    peer: peer, terminalID: attachment.terminalID,
+                    attachmentID: attachment.id, event: .input(Data([65])))
+            }
+            try await waitUntil("the active local write to block") {
+                writer.writes == [[65]]
+            }
+            let queued = Mutex<ControlQueueOutcome>(.pending)
+            try terminal.admitControlInput(
+                epoch: epoch, attachment: attachment.id,
+                event: .input(Data([66]))) { result in
+                let outcome: ControlQueueOutcome
+                switch result {
+                case .success: outcome = .success
+                case .failure(let error):
+                    outcome = error is SourceEndAdmissionFailure
+                        ? .staleReview : .otherFailure
+                }
+                queued.withLock { $0 = outcome }
+            }
+            let grid = try TerminalGrid(columns: 90, rows: 30)
+            let presentation = Mutex<[(RemoteInputEvent, Bool)]>([])
+            let focus = RemoteInputEvent.focus(true)
+            let resize = RemoteInputEvent.resize(grid)
+            for event in [focus, resize] {
+                try terminal.admitControlInput(epoch: epoch, attachment: attachment.id,
+                                               event: event) { result in
+                    presentation.withLock { $0.append((event, (try? result.get()) != nil)) }
+                }
+            }
+            _ = try terminal.beginContextPublication(
+                queuedIdentity, expectedStamp: live.stamp)
+            try await waitUntil("the queued input to fail closed") {
+                queued.withLock { $0 } != .pending
+            }
+            #expect(queued.withLock { $0 } == .staleReview)
+            #expect(presentation.withLock { $0.isEmpty })
+            writer.complete()
+            try await active.value
+            try await waitUntil("focus and resize to finish during publication") {
+                presentation.withLock { $0.count == 2 }
+            }
+            #expect(presentation.withLock { $0.map(\.0) } == [focus, resize])
+            #expect(presentation.withLock { $0.map(\.1) } == [true, true])
+            #expect(await coordinator.controlEpoch(peer: peer, terminalID: attachment.terminalID,
+                                                   attachmentID: attachment.id) == epoch)
+            #expect(writer.writes == [[65]])
+            terminal.finishContextPublication(queuedIdentity)
+        } catch {
+            await cleanup()
+            throw error
+        }
+        await cleanup()
+    }
+
+    @Test func permissionVerdictCommitRequiresTheExactCurrentControlEpoch() async throws {
+        let terminal = try HostedTerminal(
+            spec: TerminalLaunchSpec(executable: "/bin/cat", workingDirectory: "/tmp",
+                                     title: "permission epoch fixture", harness: .shell))
+        func cleanup() async {
+            try? terminal.terminate()
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !terminal.liveSourceEndState().processEndObserved,
+                  ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        do {
+            try await waitUntil("the permission epoch terminal to run") {
+                terminal.snapshot().process == .running
+            }
+            let attachment = terminal.attach()
+            let first = UUID(), second = UUID()
+            terminal.controlInputBarrier(epoch: first, attachment: attachment.id,
+                                         bounded: true)
+            #expect(terminal.controlIsCurrentForTesting(
+                epoch: first, attachment: attachment.id))
+            #expect(!terminal.controlIsCurrentForTesting(
+                epoch: second, attachment: attachment.id))
+
+            // A reclaim plus re-grant of the same attachment creates a new epoch;
+            // the old watch's verdict must not commit against the new grant.
+            terminal.controlInputBarrier(epoch: second, attachment: attachment.id,
+                                         bounded: true)
+            #expect(!terminal.controlIsCurrentForTesting(
+                epoch: first, attachment: attachment.id))
+            #expect(terminal.controlIsCurrentForTesting(
+                epoch: second, attachment: attachment.id))
+            terminal.detach(attachment.id)
+            #expect(!terminal.controlIsCurrentForTesting(
+                epoch: second, attachment: attachment.id))
+        } catch {
+            await cleanup()
+            throw error
+        }
+        await cleanup()
+    }
+
+    @Test func statusDoesNotPruneANativeConversationController() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        // A native conversation attachment has no PTY target. Its own detach
+        // lifecycle removes it; a read-only status query must not clear it.
+        let attachment = UUID()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.local.peer, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: nil) == true)
+        _ = try await fixture.coordinator.status(owner: fixture.owner)
+        _ = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(fixture.target.detached.isEmpty)
+        #expect(await fixture.coordinator.controllingAttachment(
+            peer: fixture.local.peer, terminalID: fixture.target.terminalID) == attachment)
+    }
+
+    @Test func statusStillPrunesAnEndedRemotePTYAttachment() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        #expect(try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target) == false)
+        fixture.target.markEnded()
+        _ = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(fixture.target.detached == [attachment])
+        #expect(await fixture.coordinator.controllingAttachment(
+            peer: fixture.remote, terminalID: fixture.target.terminalID) == nil)
+    }
+
+    @Test func generationLossAndSharingDisableStopServingImmediately() async throws {
+        let fixture = try await ControlFixture.make()
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+        let request = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment)
+        let grant = try await fixture.coordinator.approve(
+            requestID: request.id, owner: fixture.owner)
+
+        try await fixture.coordinator.configureSharing(
+            enabled: false, owner: fixture.owner)
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: grant, sequence: 1,
+                event: .input(Data([65])))
+        }
+        let disabled = try await fixture.coordinator.status(owner: fixture.owner)
+        #expect(!disabled.sharingEnabled)
+        #expect(disabled.activeControllers.isEmpty)
+
+        await fixture.coordinator.invalidateGeneration()
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.status(owner: fixture.owner)
+        }
+        await #expect(throws: RemoteControlAccessError.self) {
+            _ = try await fixture.coordinator.submit(
+                peer: fixture.remote, grant: grant, sequence: 1,
+                event: .input(Data([65])))
+        }
+        #expect(fixture.target.live)
+    }
+}
+
+private enum ControlQueueOutcome: Sendable, Equatable {
+    case pending, success, staleReview, otherFailure
+}
+
+private func waitUntil(_ description: String, timeout: Duration = .seconds(5),
+                       _ condition: @escaping () async -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while !(await condition()) {
+        guard ContinuousClock.now < deadline else {
+            Issue.record("Timed out waiting for \(description)")
+            throw CancellationError()
+        }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+}
+
+private final class ControlTarget: RemoteControlTerminal, @unchecked Sendable {
+    struct State {
+        var live = true
+        var inputs: [[UInt8]] = []
+        var focused: Bool?
+        var grid: (columns: Int, rows: Int)?
+        var detached: [UUID] = []
+        var controlAttachment: UUID?
+    }
+    let terminalID: TerminalSessionID
+    private let state = Mutex(State())
+
+    init(terminalID: TerminalSessionID = TerminalSessionID()) {
+        self.terminalID = terminalID
+    }
+    var live: Bool { state.withLock { $0.live } }
+    func markEnded() { state.withLock { $0.live = false } }
+    var inputs: [[UInt8]] { state.withLock { $0.inputs } }
+    var focused: Bool? { state.withLock { $0.focused } }
+    var grid: (columns: Int, rows: Int)? { state.withLock { $0.grid } }
+    var detached: [UUID] { state.withLock { $0.detached } }
+    var isLive: Bool { live }
+
+    func detach(_ id: UUID) { state.withLock { $0.detached.append(id) } }
+    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool) {
+        state.withLock {
+            if $0.controlAttachment != nil, attachment == nil { $0.focused = false }
+            $0.controlAttachment = attachment
+        }
+    }
+    func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
+                           completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws {
+        switch event {
+        case .input(let bytes): state.withLock { $0.inputs.append(Array(bytes)) }
+        case .focus(let focused): state.withLock { $0.focused = focused }
+        case .resize(let grid):
+            state.withLock { $0.grid = (grid.columns, grid.rows) }
+        }
+        completion?(.success(()))
+    }
+}
+
+/// Only the external kernel-write submission/completion is controlled. The
+/// production write queue, control barrier and PTY lifetime remain real.
+private final class BlockingWriter: @unchecked Sendable {
+    struct State {
+        var writes: [[UInt8]] = []
+        var completion: (@Sendable (Result<Int, LocalProcessError>) -> Void)?
+        var count = 0
+        var blocked = true
+    }
+    private let state = Mutex(State())
+    var writes: [[UInt8]] { state.withLock { $0.writes } }
+    func send(_ bytes: [UInt8],
+              completion: @escaping @Sendable (Result<Int, LocalProcessError>) -> Void) {
+        let blocked = state.withLock {
+            $0.writes.append(bytes)
+            guard $0.blocked else { return false }
+            $0.completion = completion
+            $0.count = bytes.count
+            return true
+        }
+        if !blocked { completion(.success(bytes.count)) }
+    }
+    func complete() {
+        let pending = state.withLock { state -> (completion: (@Sendable (Result<Int, LocalProcessError>) -> Void)?, count: Int) in
+            state.blocked = false
+            let result = (state.completion, state.count)
+            state.completion = nil
+            return result
+        }
+        pending.completion?(.success(pending.count))
+    }
+}
+
+private final class ControlClock: Sendable {
+    private let instant = Mutex(ContinuousClock.now)
+    var now: ContinuousClock.Instant { instant.withLock { $0 } }
+    func advance(_ duration: Duration) { instant.withLock { $0 += duration } }
+}
+
+private final class ControlTrust: TLSCurrentTrust, Sendable {
+    private let ids: Mutex<Set<DeviceID>>
+    init(_ ids: Set<DeviceID>) { self.ids = Mutex(ids) }
+    func isCurrentlyTrusted(_ deviceID: DeviceID) throws -> Bool {
+        ids.withLock { $0.contains(deviceID) }
+    }
+}
+
+private final class LocalPeerFixture {
+    let peer: HostPeer
+    private let sockets: [Int32]
+    init() throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        self.sockets = sockets
+        peer = try HostPeer.verifiedUnix(descriptor: sockets[0])
+    }
+    func finish() {
+        for descriptor in sockets { Darwin.close(descriptor) }
+    }
+}
+
+private struct ControlFixture {
+    let owner: LocalOwnerContext
+    let host: HostReference
+    let coordinator: HostAccessCoordinator
+    let target: ControlTarget
+    let local: LocalPeerFixture
+    let remote: HostPeer
+
+    static func make(hostID: UUID = UUID(), terminalID: TerminalSessionID? = nil,
+                     now: @escaping @Sendable () -> ContinuousClock.Instant = { .now })
+        async throws -> ControlFixture {
+        let local = try LocalPeerFixture()
+        let deviceID = try DeviceID(spkiSHA256: Data(repeating: 7, count: 32))
+        let remoteTrust = ControlTrust([deviceID])
+        let remote = HostPeer.injectedRemoteForTesting(
+            deviceID: deviceID, trust: remoteTrust)
+        let target = ControlTarget(terminalID: terminalID ?? TerminalSessionID())
+        let host = HostReference(hostID: hostID, generation: UUID())
+        let coordinator = HostAccessCoordinator(owner: host, now: now)
+        return ControlFixture(owner: try local.peer.localOwner(), host: host,
+                              coordinator: coordinator, target: target,
+                              local: local, remote: remote)
+    }
+
+    func enableSharing() async throws {
+        try await coordinator.configureSharing(enabled: true, owner: owner)
+    }
+
+    func finish() {
+        local.finish()
+    }
+}
+#endif

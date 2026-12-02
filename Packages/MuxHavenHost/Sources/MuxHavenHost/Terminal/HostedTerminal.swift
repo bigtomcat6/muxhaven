@@ -27,6 +27,7 @@ final class HostedTerminal: @unchecked Sendable {
     private let sourceEndAdmission: HostSourceEndAdmission
     let changes: AsyncStream<Void>
     let initialSession: TerminalSession
+    typealias Write = @Sendable ([UInt8], @escaping @Sendable (Result<Int, LocalProcessError>) -> Void) -> Void
 
     init(spec: TerminalLaunchSpec, appearance: TerminalAppearance? = nil, id: TerminalSessionID = TerminalSessionID(), runtime: HostRuntime? = nil, routes: TerminalIngressRoutes? = nil,
          resolvedStartup: URL? = nil, openCodeRuntime: OpenCodeRuntime? = nil, startupArguments: HarnessStartupArguments? = nil,
@@ -34,7 +35,8 @@ final class HostedTerminal: @unchecked Sendable {
          onOpenCodeReport: (@Sendable (TerminalSessionID, OpenCodeBridgeSnapshot) -> Void)? = nil,
          onOpenCodeMonitoringLost: (@Sendable (TerminalSessionID, UUID) -> Void)? = nil, baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
          control: OpenCodeBridgeControlServer? = nil, controlRoutes: OpenCodeControlRoutes? = nil,
-         agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil) throws {
+         agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil,
+         write: Write? = nil) throws {
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         changes = stream
         let queue = queue
@@ -50,6 +52,7 @@ final class HostedTerminal: @unchecked Sendable {
             return (state, state.session)
         }
         state = launched.0
+        state?.write = write
         initialSession = launched.1
     }
 
@@ -92,6 +95,34 @@ final class HostedTerminal: @unchecked Sendable {
     }
     func detach(_ id: UUID) { queue.sync { state!.detach(id) } }
     func setFocus(_ id: UUID, focused: Bool) { queue.sync { state!.setFocus(id, focused: focused) } }
+
+    /// Synchronously fences future admitted input, then discards queued bytes
+    /// for the previous epoch. An already submitted kernel write still reports
+    /// its own result and is never replayed.
+    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool = true) {
+        queue.sync {
+            state?.controlInputBarrier(epoch: epoch, attachment: attachment,
+                                       bounded: bounded)
+        }
+    }
+
+    /// Test-only evidence for the exact epoch/attachment gate used by the
+    /// permission verdict commit. The production commit reads the same state
+    /// inside its terminal-queue turn.
+    func controlIsCurrentForTesting(epoch: UUID, attachment: UUID) -> Bool {
+        queue.sync {
+            state?.controlIsCurrent(epoch: epoch, attachment: attachment) ?? false
+        }
+    }
+
+    func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
+                           completion: (@Sendable (Result<Void, any Error>) -> Void)? = nil) throws {
+        try queue.sync {
+            guard let state else { throw TerminalHostError.notRunning }
+            try state.admitControlInput(epoch: epoch, attachment: attachment,
+                                        event: event, completion: completion)
+        }
+    }
     func setClaudePermissionObserver(
         _ observer: (@Sendable (ClaudePermissionChange, TerminalSessionID) -> Void)?
     ) {
@@ -188,13 +219,23 @@ final class HostedTerminal: @unchecked Sendable {
         }
     }
     /// Writes the exact helper decision inside the terminal queue, then clears
-    /// the confirmation state only if that write succeeded.
+    /// the confirmation state only if that write succeeded. A network/control
+    /// watch passes its bound epoch and attachment: the commit runs only while
+    /// that exact grant still owns the terminal turn.
     @discardableResult
     func answerClaudePermission(requestID: UUID, decision: ClaudePermissionDecision,
+                                expectedControlEpoch: UUID? = nil,
+                                attachment: UUID? = nil,
                                 commit: () -> Bool) -> Bool {
         queue.sync {
-            state?.statusRouter.answerClaudePermission(requestID: requestID, decision: decision,
-                                                       commit: commit) ?? false
+            guard let state else { return false }
+            return state.statusRouter.answerClaudePermission(
+                requestID: requestID, decision: decision
+            ) {
+                guard state.controlIsCurrent(epoch: expectedControlEpoch,
+                                             attachment: attachment) else { return false }
+                return commit()
+            }
         }
     }
     func revokeClaudePermission(requestID: UUID) {
@@ -389,7 +430,27 @@ final class HostedTerminal: @unchecked Sendable {
         private let performanceTrace: PresentationPerformanceTrace
         private var finished = false
         private var writes = TerminalWriteQueue()
+        var write: Write?
         private var writeFailed = false
+        /// Admitted control input is ordered separately from ordinary local
+        /// input so a revoked grant can discard its queued bytes. The active
+        /// kernel write remains charged until it reports completion.
+        private var controlInputEpoch: UUID?
+        private var controlInputAttachment: UUID?
+        private var controlInputBounded = true
+        private struct ControlInputOperation {
+            let epoch: UUID
+            let attachment: UUID
+            let event: RemoteInputEvent
+            let completion: (@Sendable (Result<Void, any Error>) -> Void)?
+            var charge: Int {
+                if case .input(let bytes) = event { return max(1, bytes.count) }
+                return 16
+            }
+        }
+        private var controlInputQueue: [ControlInputOperation] = []
+        private var activeControlInput: UUID?
+        private var controlInputBytes: [UUID: Int] = [:]
         private var lastActivity: ContinuousClock.Instant?
         private(set) var terminationMaster: Int32 = -1
         private(set) var terminationError: Int32?
@@ -807,12 +868,12 @@ final class HostedTerminal: @unchecked Sendable {
             }
         }
 
-        func setFocus(_ id: UUID, focused: Bool) {
+        func setFocus(_ id: UUID, focused: Bool, epoch: UUID? = nil) {
             guard !finished, session.process.isLive, attachments[id] != nil else { return }
             let wasFocused = !focusedAttachments.isEmpty
             if focused { focusedAttachments.insert(id) }
             else { focusedAttachments.remove(id) }
-            updateFocus(wasFocused: wasFocused)
+            updateFocus(wasFocused: wasFocused, epoch: epoch)
         }
 
         func setAppearance(_ appearance: TerminalAppearance) {
@@ -832,6 +893,9 @@ final class HostedTerminal: @unchecked Sendable {
 
         func detach(_ id: UUID) {
             if commandOwner?.attachmentID == id { tabCommands.invalidate() }
+            if controlInputAttachment == id {
+                controlInputBarrier(epoch: nil, attachment: nil)
+            }
             let attachment = attachments.removeValue(forKey: id)
             let admission = admissions.removeValue(forKey: id)
             tabPresentation.detach(id)
@@ -843,11 +907,11 @@ final class HostedTerminal: @unchecked Sendable {
             drainTabPresentation()
         }
 
-        private func updateFocus(wasFocused: Bool) {
+        private func updateFocus(wasFocused: Bool, epoch: UUID? = nil) {
             let focused = !focusedAttachments.isEmpty
             guard !finished, session.process.isLive, focused != wasFocused else { return }
             screen.setFocus(focused)
-            sendReplies()
+            sendReplies(epoch: epoch)
         }
 
         func terminate() throws {
@@ -979,7 +1043,21 @@ final class HostedTerminal: @unchecked Sendable {
         func acceptedLaunchContext() -> OpenCodeLaunchContext? {
             sourceEndAdmission.hasContextPublication ? publicationLaunchContext : statusRouter.openCodeLaunchContext
         }
-        func beginContextPublication() { publicationLaunchContext = statusRouter.openCodeLaunchContext }
+        func beginContextPublication() {
+            publicationLaunchContext = statusRouter.openCodeLaunchContext
+            // A reviewed publication owns the next terminal turn. Fail queued user
+            // input now, not when a later PTY dequeue happens to discover it.
+            var cancelled: [ControlInputOperation] = []
+            controlInputQueue.removeAll { item in
+                guard case .input = item.event else { return false }
+                cancelled.append(item)
+                return true
+            }
+            for item in cancelled {
+                completeControlInput(item, result: .failure(SourceEndAdmissionFailure(issue: .staleReview)))
+            }
+            writes.cancelPendingUserInput()
+        }
         func finishContextPublication() {
             publicationLaunchContext = nil
             guard contextStatusPending else { return }
@@ -1156,6 +1234,147 @@ final class HostedTerminal: @unchecked Sendable {
             return snapshot
         }
 
+        /// Installs the exact grant epoch as the final admission barrier. Queued
+        /// operations from the previous epoch are failed; the active write keeps
+        /// its own completion. Focus loss is reported once, by the Host.
+        func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool = true) {
+            let previous = controlInputEpoch
+            let previousAttachment = controlInputAttachment
+            controlInputEpoch = epoch
+            controlInputAttachment = attachment
+            controlInputBounded = bounded
+            let cancelled = controlInputQueue
+            controlInputQueue.removeAll()
+            for item in cancelled {
+                completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+            }
+            if let previous { writes.cancelPending(epoch: previous) }
+            if let previousAttachment { setFocus(previousAttachment, focused: false) }
+        }
+
+        /// Exact current grant check used by a permission verdict commit. The
+        /// nil-epoch form preserves the local seam that never binds a control
+        /// epoch; a bound watch requires the exact epoch and attachment.
+        func controlIsCurrent(epoch: UUID?, attachment: UUID?) -> Bool {
+            guard let epoch else { return true }
+            guard let attachment else { return false }
+            return controlInputEpoch == epoch && controlInputAttachment == attachment
+                && attachments[attachment] != nil
+        }
+
+        /// Admission only. Network input acknowledgements do not wait for a
+        /// kernel write; local RPC completion is delivered through the callback.
+        func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
+                               completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws {
+            let isInput: Bool
+            let requiresRunning: Bool
+            if case .input = event {
+                isInput = true
+                requiresRunning = true
+            } else {
+                isInput = false
+                requiresRunning = controlInputBounded
+            }
+            guard !finished, !writeFailed else { throw TerminalHostError.notRunning }
+            // A reviewed upgrade owns the terminal context while its publication
+            // is in flight. Warm local and remote input admitted before that
+            // boundary must not reach the PTY after it opens.
+            guard !isInput || !sourceEndAdmission.hasContextPublication else {
+                throw SourceEndAdmissionFailure(issue: .staleReview)
+            }
+            guard !requiresRunning || session.process == .running,
+                  controlInputEpoch == epoch,
+                  controlInputAttachment == attachment,
+                  attachments[attachment] != nil else {
+                throw TerminalHostError.notRunning
+            }
+            if case .resize(let grid) = event {
+                do { try TerminalLimits.validate(columns: grid.columns, rows: grid.rows) }
+                catch { throw TerminalHostError.invalidSize }
+            }
+            let item = ControlInputOperation(epoch: epoch, attachment: attachment,
+                                             event: event, completion: completion)
+            guard item.charge <= RemoteProtocolLimits.maximumInputBytes,
+                  !controlInputBounded
+                    || item.charge <= RemoteProtocolLimits.maximumInputBytes
+                        - controlInputBytes[epoch, default: 0] else {
+                throw TerminalHostError.launchFailed("Input exceeds the terminal byte limit")
+            }
+            controlInputBytes[epoch, default: 0] += item.charge
+            controlInputQueue.append(item)
+            executeControlInput()
+        }
+
+        private func completeControlInput(_ item: ControlInputOperation,
+                                          result: Result<Void, any Error>) {
+            controlInputBytes[item.epoch, default: 0] -= item.charge
+            if controlInputBytes[item.epoch] == 0 {
+                controlInputBytes.removeValue(forKey: item.epoch)
+            }
+            item.completion?(result)
+        }
+
+        private func executeControlInput() {
+            guard activeControlInput == nil else { return }
+            while !controlInputQueue.isEmpty {
+                let item = controlInputQueue.removeFirst()
+                guard controlInputEpoch == item.epoch,
+                      controlInputAttachment == item.attachment,
+                      attachments[item.attachment] != nil else {
+                    completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                    continue
+                }
+                switch item.event {
+                case .input(let data):
+                    guard !sourceEndAdmission.hasContextPublication else {
+                        completeControlInput(item, result: .failure(
+                            SourceEndAdmissionFailure(issue: .staleReview)))
+                        continue
+                    }
+                    guard session.process == .running else {
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    activeControlInput = item.epoch
+                    let accepted = writes.enqueue(
+                        Array(data), isReply: false, epoch: item.epoch,
+                        enqueuedAt: DispatchTime.now().uptimeNanoseconds) { [weak self] outcome in
+                            guard let self else { return }
+                            self.activeControlInput = nil
+                            let result: Result<Void, any Error> = switch outcome {
+                            case .written: .success(())
+                            case .notRunning: .failure(TerminalHostError.notRunning)
+                            case .contextPublication: .failure(SourceEndAdmissionFailure(issue: .staleReview))
+                            }
+                            self.completeControlInput(item, result: result)
+                            // The callback runs inside a mutating TerminalWriteQueue
+                            // method in the active-write path. Yield before touching
+                            // that outbox again (Swift exclusivity).
+                            self.queue.async { [weak self] in self?.executeControlInput() }
+                        }
+                    guard accepted else {
+                        activeControlInput = nil
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    if !data.isEmpty { statusRouter.noteUserInput() }
+                    activity()
+                    sendNextWrite()
+                    return
+                case .focus(let focused):
+                    setFocus(item.attachment, focused: focused, epoch: item.epoch)
+                    completeControlInput(item, result: .success(()))
+                case .resize(let grid):
+                    do {
+                        try resize(columns: grid.columns, rows: grid.rows)
+                        completeControlInput(item, result: .success(()))
+                    } catch {
+                        completeControlInput(item, result: .failure(error))
+                    }
+                }
+            }
+        }
+
         func sendInput(_ bytes: [UInt8], submittedAt: UInt64,
                        completion: CheckedContinuation<Void, any Error>) {
             let queueEnteredAt = DispatchTime.now().uptimeNanoseconds
@@ -1164,9 +1383,12 @@ final class HostedTerminal: @unchecked Sendable {
             }
             let terminalID = session.id
             guard !finished, !writeFailed, writes.enqueue(bytes, isReply: false,
-                enqueuedAt: queueEnteredAt, completion: { succeeded in
-                    if succeeded { completion.resume() }
-                    else { completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.writeFailed", terminal: terminalID)) }
+                enqueuedAt: queueEnteredAt, completion: { outcome in
+                    switch outcome {
+                    case .written: completion.resume()
+                    case .notRunning: completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.writeFailed", terminal: terminalID))
+                    case .contextPublication: completion.resume(throwing: SourceEndAdmissionFailure(issue: .staleReview))
+                    }
                 }) else {
                 completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.queueRejected", terminal: session.id, state: session.process, stopped: finished))
                 return
@@ -1195,18 +1417,25 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         private func sendNextWrite() {
-            guard !finished, let write = writes.next() else { return }
-            let id = write.id
-            let count = write.bytes.count
-            let tracesUserInput = !write.isReply && count > 0
-            if tracesUserInput, let enqueuedAt = write.enqueuedAt {
+            guard !finished, !writeFailed else { return }
+            // Final PTY dequeue fence: input queued before a reviewed context
+            // publication must never be handed to the process afterwards.
+            if sourceEndAdmission.hasContextPublication {
+                writes.cancelPendingUserInput()
+            }
+            guard let item = writes.next() else { return }
+            let id = item.id
+            let bytes = item.bytes
+            let count = bytes.count
+            let tracesUserInput = !item.isReply && count > 0
+            if tracesUserInput, let enqueuedAt = item.enqueuedAt {
                 let now = DispatchTime.now().uptimeNanoseconds
                 performanceTrace.record(
                     phase: .inputWriteWait, byteCount: count, rowCount: 0,
                     durationNanoseconds: now >= enqueuedAt ? now - enqueuedAt : 0)
             }
             let submittedAt = DispatchTime.now().uptimeNanoseconds
-            process.send(data: write.bytes[...]) { [weak self] result in
+            let completion: @Sendable (Result<Int, LocalProcessError>) -> Void = { [weak self] result in
                 let completedAt = DispatchTime.now().uptimeNanoseconds
                 guard let self else { return }
                 // LocalProcess can complete inline or on its writer queue; never synchronously join.
@@ -1222,20 +1451,28 @@ final class HostedTerminal: @unchecked Sendable {
                     else { self.stopWriting() }
                 }
             }
+            if let sink = self.write {
+                sink(bytes, completion)
+            } else {
+                process.send(data: bytes[...], completion: completion)
+            }
         }
 
         private func stopWriting() {
             guard !writeFailed else { return }
             HostFailureDiagnostics.record("write.failed", terminal: session.id, state: session.process, stopped: finished)
             writeFailed = true
+            controlInputBarrier(epoch: nil, attachment: nil)
             writes.stop()
             // Overflow or a possibly partial write is terminal: never drop-and-continue or replay.
             if session.process == .running { try? terminate() }
         }
 
-        private func sendReplies() {
+        private func sendReplies(epoch: UUID? = nil) {
             for reply in screen.drainReplies() where !writeFailed && session.process.isLive {
-                guard writes.enqueue(reply, isReply: true) else { stopWriting(); break }
+                guard writes.enqueue(reply, isReply: true, epoch: epoch) else {
+                    stopWriting(); break
+                }
             }
             sendNextWrite()
         }
@@ -1295,6 +1532,7 @@ final class HostedTerminal: @unchecked Sendable {
             if sourceEndAdmission.hasContextPublication, terminationStarted == nil { sourceEndAdmission.contextChanged() }
             statusRouter.terminalEnded()
             invalidateControl()
+            controlInputBarrier(epoch: nil, attachment: nil)
             controlRoutes?.remove(session.id)
             routes?.remove(session.id)
             writes.finishAfterExit()
@@ -1367,6 +1605,7 @@ final class HostedTerminal: @unchecked Sendable {
             finished = true
             statusRouter.terminalEnded()
             invalidateControl()
+            controlInputBarrier(epoch: nil, attachment: nil)
             controlRoutes?.remove(session.id)
             routes?.remove(session.id)
             writes.stop()

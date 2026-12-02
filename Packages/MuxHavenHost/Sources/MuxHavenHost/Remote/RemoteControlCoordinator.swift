@@ -1,0 +1,782 @@
+#if canImport(Darwin)
+import Foundation
+import Synchronization
+import MuxHavenCore
+
+/// Non-wire capability. Only a verified Unix socket can mint local-owner authority.
+struct LocalOwnerContext: Sendable {
+    fileprivate let peer: HostPeer
+    fileprivate init(peer: HostPeer) { self.peer = peer }
+}
+
+fileprivate final class HostPeerLifetime: Sendable {
+    let closed = Mutex(false)
+}
+
+/// Authentication capability, never decoded from client role or identity fields.
+struct HostPeer: Sendable {
+    let connectionID: UUID
+    /// `nil` identifies the authenticated local owner on the private Unix socket.
+    let deviceID: DeviceID?
+    fileprivate let trust: (any TLSCurrentTrust)?
+    fileprivate let nonce = UUID()
+    fileprivate let lifetime = HostPeerLifetime()
+
+    private init(connectionID: UUID, deviceID: DeviceID?, trust: (any TLSCurrentTrust)?) {
+        self.connectionID = connectionID
+        self.deviceID = deviceID
+        self.trust = trust
+    }
+
+    static func verifiedUnix(descriptor: Int32, connectionID: UUID = UUID()) throws -> Self {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let family = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getpeername(descriptor, $0, &length)
+            }
+        }
+        guard family == 0, address.ss_family == AF_UNIX, hostPeerIsOwner(descriptor) else {
+            throw RemoteControlAccessError.denied
+        }
+        return Self(connectionID: connectionID, deviceID: nil, trust: nil)
+    }
+
+    static func authenticatedTLS(channel: TLSChannel,
+                                 trust: any TLSCurrentTrust) throws -> Self {
+        guard channel.peer.tlsVersion == 0x0304, !channel.peer.earlyDataAccepted,
+              try trust.isCurrentlyTrusted(channel.peer.deviceID) else {
+            throw RemoteControlAccessError.denied
+        }
+        return Self(connectionID: UUID(), deviceID: channel.peer.deviceID, trust: trust)
+    }
+
+    #if DEBUG
+    /// Offline tests inject an already authenticated peer instead of creating a
+    /// Keychain/TLS fixture. Internal and DEBUG-only; no wire decoder reaches it.
+    static func injectedRemoteForTesting(
+        deviceID: DeviceID, connectionID: UUID = UUID(),
+        trust: any TLSCurrentTrust
+    ) -> Self {
+        Self(connectionID: connectionID, deviceID: deviceID, trust: trust)
+    }
+    #endif
+
+    func localOwner() throws -> LocalOwnerContext {
+        guard deviceID == nil else { throw RemoteControlAccessError.denied }
+        return LocalOwnerContext(peer: self)
+    }
+
+    fileprivate var isClosed: Bool { lifetime.closed.withLock { $0 } }
+}
+
+/// The narrow PTY boundary used for admitted input. The Host still owns the
+/// canonical screen, process and attachment lifecycle.
+protocol RemoteControlTerminal: Sendable {
+    var terminalID: TerminalSessionID { get }
+    var isLive: Bool { get }
+    func detach(_ id: UUID)
+    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool)
+    func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
+                           completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws
+}
+
+extension HostedTerminal: RemoteControlTerminal {
+    var terminalID: TerminalSessionID { initialSession.id }
+    var isLive: Bool { snapshot().process.isLive }
+}
+
+/// One authority for local-owner and future network attachments of this exact
+/// Host runtime. Owner identity is the Host generation, so a retained or
+/// successor owner never inherits a controller, pending request or grant.
+///
+/// Synchronization: the actor owns every transition. PTY operations are the
+/// only suspension points; a grant is advanced before its first await so a
+/// duplicate sequence cannot be replayed while the terminal is busy.
+actor HostAccessCoordinator {
+    struct ControlChange: Sendable {
+        let connectionID: UUID
+        let attachmentID: UUID
+        let controlling: Bool
+        let grant: ControlGrant?
+        var requestID: UUID?
+        var failure: RemoteConnectionFailure?
+        var connectionClosed = false
+    }
+
+    struct PendingApproval: Sendable, Equatable {
+        let request: ControlRequest
+        let currentController: DeviceControllerIdentity?
+        let expiresInSeconds: TimeInterval
+    }
+
+    private struct OwnerSubscriber {
+        let peer: HostPeer
+        let continuation: AsyncStream<RemoteControlStatus>.Continuation
+    }
+
+    private struct Attachment {
+        let peer: HostPeer
+        let terminalID: TerminalSessionID
+        let target: (any RemoteControlTerminal)?
+    }
+
+    private struct Controller {
+        let attachment: UUID
+        let epoch: UUID
+        let grant: ControlGrant?
+        var sequence: UInt64
+    }
+
+    private struct Pending {
+        let request: ControlRequest
+        let deadline: ContinuousClock.Instant
+    }
+
+    let owner: HostReference
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private var attachments: [UUID: Attachment] = [:]
+    private var controllers: [TerminalSessionID: Controller] = [:]
+    private var pending: [UUID: Pending] = [:]
+    private var peers: [UUID: HostPeer] = [:]
+    private var invalidated = false
+    private var sharing = false
+    private var ownerSubscribers: [UUID: OwnerSubscriber] = [:]
+    private var expiryTask: Task<Void, Never>?
+    private var listeners: [UUID: AsyncStream<ControlChange>.Continuation] = [:]
+
+    init(owner: HostReference,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.owner = owner
+        self.now = now
+    }
+
+    deinit { expiryTask?.cancel() }
+
+    // MARK: - Local owner administration
+
+    /// Local explicit enable only. A future listener/gateway must gate this on
+    /// the durable store constructed for this exact `owner.hostID` with local
+    /// sharing enabled and neither recovery nor access disabled; this in-memory
+    /// authority is not durable consent.
+    func configureSharing(enabled: Bool, owner: LocalOwnerContext) throws {
+        try validateOwner(owner)
+        applySharing(enabled)
+    }
+
+    func disableRemoteSharing() { applySharing(false) }
+
+    func status(owner: LocalOwnerContext) throws -> RemoteControlStatus {
+        try validateOwner(owner)
+        expirePending()
+        pruneEnded()
+        return statusSnapshot()
+    }
+
+    func updates(owner: LocalOwnerContext) throws -> AsyncStream<RemoteControlStatus> {
+        try validateOwner(owner)
+        expirePending()
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<RemoteControlStatus>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
+        ownerSubscribers[id] = OwnerSubscriber(peer: owner.peer, continuation: continuation)
+        continuation.yield(statusSnapshot())
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeOwnerSubscriber(id) }
+        }
+        return stream
+    }
+
+    func changes() -> AsyncStream<ControlChange> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<ControlChange>.makeStream(
+            bufferingPolicy: .bufferingNewest(256))
+        listeners[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeListener(id) }
+        }
+        return stream
+    }
+
+    // MARK: - Attachments and control
+
+    /// Registers an attachment created by the owner. The engine has already
+    /// validated the managed owner route before this call.
+    func register(peer: HostPeer, terminalID: TerminalSessionID, attachmentID: UUID,
+                  target: (any RemoteControlTerminal)?) throws -> Bool {
+        try validate(peer)
+        guard let target else {
+            guard peer.deviceID == nil else { throw RemoteControlAccessError.readOnly }
+            return try register(peer: peer, terminalID: terminalID,
+                                attachmentID: attachmentID, target: nil, live: true)
+        }
+        guard target.terminalID == terminalID else { throw RemoteControlAccessError.stale }
+        return try register(peer: peer, terminalID: terminalID,
+                            attachmentID: attachmentID, target: target, live: target.isLive)
+    }
+
+    private func register(peer: HostPeer, terminalID: TerminalSessionID,
+                          attachmentID: UUID, target: (any RemoteControlTerminal)?,
+                          live: Bool) throws -> Bool {
+        if peers[peer.nonce] == nil {
+            if peer.deviceID != nil {
+                guard peers.values.filter({ $0.deviceID != nil }).count < RemoteProtocolLimits.maximumClients else {
+                    throw RemoteControlAccessError.capacity
+                }
+            }
+            peers[peer.nonce] = peer
+        }
+        if peer.deviceID != nil {
+            guard attachments.values.filter({ $0.peer.nonce == peer.nonce }).count
+                    < RemoteProtocolLimits.maximumAttachmentsPerClient else {
+                throw RemoteControlAccessError.capacity
+            }
+            guard sharing, live else { throw sharing ? RemoteControlAccessError.stale : RemoteControlAccessError.denied }
+        }
+        guard attachments[attachmentID] == nil else { throw RemoteControlAccessError.stale }
+        attachments[attachmentID] = Attachment(peer: peer, terminalID: terminalID, target: target)
+        if peer.deviceID == nil {
+            let current = controllers[terminalID]
+            if current == nil || current?.attachment == attachmentID
+                || current.flatMap({ attachments[$0.attachment]?.peer.connectionID }) == peer.connectionID {
+                try transfer(terminalID, to: attachmentID)
+            }
+        }
+        publishStatus()
+        return controllers[terminalID]?.attachment == attachmentID
+    }
+
+    func detach(peer: HostPeer, attachmentID: UUID) {
+        guard attachments[attachmentID]?.peer.nonce == peer.nonce else { return }
+        removeAttachment(attachmentID)
+        publishStatus()
+    }
+
+    func isControlling(peer: HostPeer, attachmentID: UUID) -> Bool {
+        guard !invalidated, !peer.isClosed,
+              let attachment = attachments[attachmentID],
+              attachment.peer.nonce == peer.nonce else { return false }
+        return controllers[attachment.terminalID]?.attachment == attachmentID
+    }
+
+    func controllingAttachment(peer: HostPeer, terminalID: TerminalSessionID) -> UUID? {
+        guard !invalidated, !peer.isClosed,
+              let controller = controllers[terminalID],
+              let attachment = attachments[controller.attachment],
+              attachment.peer.nonce == peer.nonce,
+              attachment.terminalID == terminalID else { return nil }
+        return controller.attachment
+    }
+
+    /// The exact epoch a permission verdict must still match at its
+    /// terminal-queue commit. A bool holder check alone would accept a watch
+    /// opened before a reclaim and re-grant of the same attachment.
+    func controlEpoch(peer: HostPeer, terminalID: TerminalSessionID,
+                      attachmentID: UUID) -> UUID? {
+        guard !invalidated, !peer.isClosed,
+              let attachment = attachments[attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.terminalID == terminalID,
+              let controller = controllers[terminalID],
+              controller.attachment == attachmentID else { return nil }
+        return controller.epoch
+    }
+
+    func requestControl(peer: HostPeer, attachmentID: UUID) throws -> ControlRequest {
+        try validate(peer)
+        guard let deviceID = peer.deviceID,
+              let attachment = attachments[attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.target?.isLive == true else {
+            throw RemoteControlAccessError.readOnly
+        }
+        expirePending()
+        guard !pending.values.contains(where: {
+            $0.request.deviceID == deviceID
+                && $0.request.session.terminalID == attachment.terminalID
+        }) else { throw RemoteControlAccessError.pending }
+        guard pending.count < RemoteProtocolLimits.maximumClients else {
+            throw RemoteControlAccessError.capacity
+        }
+        let request = ControlRequest(
+            id: UUID(), deviceID: deviceID, connectionID: peer.connectionID,
+            generation: owner.generation,
+            session: RemoteSessionReference(hostID: owner.hostID,
+                                            terminalID: attachment.terminalID),
+            attachmentID: attachmentID)
+        pending[request.id] = Pending(
+            request: request,
+            deadline: now() + .seconds(RemoteProtocolLimits.controlRequestLifetime))
+        publishStatus()
+        return request
+    }
+
+    func approve(requestID: UUID, owner: LocalOwnerContext) throws -> ControlGrant {
+        try validateOwner(owner)
+        guard let value = pending[requestID] else {
+            expirePending()
+            throw RemoteControlAccessError.stale
+        }
+        guard now() < value.deadline else {
+            pending.removeValue(forKey: requestID)
+            publishStatus()
+            throw RemoteControlAccessError.expired
+        }
+        expirePending()
+        guard value.request.generation == self.owner.generation,
+              value.request.session.hostID == self.owner.hostID,
+              let attachment = attachments[value.request.attachmentID],
+              attachment.peer.connectionID == value.request.connectionID,
+              attachment.peer.deviceID == value.request.deviceID,
+              attachment.terminalID == value.request.session.terminalID,
+              attachment.target?.isLive == true else {
+            pending.removeValue(forKey: requestID)
+            publishStatus()
+            throw RemoteControlAccessError.stale
+        }
+        try transfer(attachment.terminalID, to: value.request.attachmentID)
+        pending.removeValue(forKey: requestID)
+        resolvePending(approving: value.request.attachmentID) {
+            $0.session.terminalID == attachment.terminalID
+        }
+        publishStatus()
+        guard let granted = controllers[attachment.terminalID]?.grant else {
+            throw RemoteControlAccessError.stale
+        }
+        return granted
+    }
+
+    func deny(requestID: UUID, owner: LocalOwnerContext) throws {
+        try validateOwner(owner)
+        guard let value = pending.removeValue(forKey: requestID) else {
+            throw RemoteControlAccessError.stale
+        }
+        let expired = now() >= value.deadline
+        emit(ControlChange(connectionID: value.request.connectionID,
+                           attachmentID: value.request.attachmentID,
+                           controlling: false, grant: nil, requestID: value.request.id,
+                           failure: expired ? .timeout : .accessDenied))
+        publishStatus()
+        if expired { throw RemoteControlAccessError.expired }
+    }
+
+    func reclaim(terminalID: TerminalSessionID, owner: LocalOwnerContext) throws {
+        try validateOwner(owner)
+        let local = attachments
+            .filter { $0.value.terminalID == terminalID && $0.value.peer.nonce == owner.peer.nonce }
+            .keys.sorted { $0.uuidString < $1.uuidString }.first
+        try transfer(terminalID, to: local)
+        publishStatus()
+    }
+
+    /// Local explicit control only. A network peer obtains control exclusively
+    /// through requestControl plus local approve.
+    func takeControl(peer: HostPeer, terminalID: TerminalSessionID,
+                     attachmentID: UUID) throws {
+        _ = try peer.localOwner()
+        guard let attachment = attachments[attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.terminalID == terminalID else {
+            throw RemoteControlAccessError.stale
+        }
+        try transfer(terminalID, to: attachmentID)
+        publishStatus()
+    }
+
+    // MARK: - Input admission
+
+    /// One network input/focus/resize admission. Sequence advances before the
+    /// PTY await, so a concurrent duplicate is refused rather than replayed.
+    func submit(peer: HostPeer, grant: ControlGrant, sequence: UInt64,
+                event: RemoteInputEvent) async throws -> UInt64 {
+        let attachment = try validateGrant(peer: peer, grant: grant, sequence: sequence)
+        let permission: RemoteControlPermissions
+        switch event {
+        case .input(let bytes):
+            guard bytes.count <= RemoteProtocolLimits.maximumInputBytes else {
+                throw RemoteControlAccessError.denied
+            }
+            permission = .input
+        case .focus: permission = .focus
+        case .resize: permission = .resize
+        }
+        guard grant.permissions.contains(permission),
+              let controller = controllers[attachment.terminalID],
+              controller.epoch == grant.epoch,
+              controller.sequence == sequence,
+              sequence < UInt64.max else {
+            throw RemoteControlAccessError.denied
+        }
+        controllers[attachment.terminalID]?.sequence = sequence + 1
+        do {
+            guard let target = attachment.target else {
+                throw RemoteControlAccessError.stale
+            }
+            // Admission only: the acknowledgement reports the highest accepted
+            // sequence, never shell-command completion. Queue exhaustion fails
+            // closed and discards this grant.
+            try target.admitControlInput(epoch: grant.epoch,
+                                         attachment: grant.attachmentID,
+                                         event: event, completion: nil)
+        } catch {
+            // A reviewed publication fence rejects admission without revoking
+            // the grant; the same control becomes writable when it finishes.
+            if error is SourceEndAdmissionFailure { throw error }
+            invalidate(terminalID: attachment.terminalID, epoch: grant.epoch)
+            throw error
+        }
+        return sequence
+    }
+
+    /// Local Unix RPC keeps completion-based input replies and no wire changes.
+    /// It shares the controller slot with remote peers, so a remote controller
+    /// makes local input read-only until local reclaim.
+    func localEvent(peer: HostPeer, terminalID: TerminalSessionID,
+                    attachmentID: UUID, event: RemoteInputEvent) async throws {
+        _ = try peer.localOwner()
+        try validate(peer)
+        guard let attachment = attachments[attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.terminalID == terminalID,
+              let controller = controllers[terminalID],
+              controller.attachment == attachmentID else {
+            throw RemoteControlAccessError.readOnly
+        }
+        if case .input(let bytes) = event {
+            guard bytes.count <= RemoteProtocolLimits.maximumInputBytes else {
+                throw RemoteControlAccessError.denied
+            }
+        }
+        guard let target = attachment.target, target.isLive else {
+            throw RemoteControlAccessError.stale
+        }
+        do {
+            try await withCheckedThrowingContinuation { continuation in
+                do {
+                    try target.admitControlInput(
+                        epoch: controller.epoch, attachment: attachmentID,
+                        event: event) { continuation.resume(with: $0) }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        } catch {
+            if error is SourceEndAdmissionFailure { throw error }
+            invalidate(terminalID: terminalID, epoch: controller.epoch)
+            throw error
+        }
+    }
+
+    private func validateGrant(peer: HostPeer, grant: ControlGrant,
+                               sequence: UInt64) throws -> Attachment {
+        try validate(peer)
+        guard let deviceID = peer.deviceID,
+              deviceID == grant.deviceID,
+              peer.connectionID == grant.connectionID,
+              grant.generation == owner.generation,
+              grant.session.hostID == owner.hostID,
+              grant.permissions.rawValue & ~RemoteControlPermissions.all.rawValue == 0,
+              let attachment = attachments[grant.attachmentID],
+              attachment.peer.nonce == peer.nonce,
+              attachment.terminalID == grant.session.terminalID,
+              attachment.target?.isLive == true,
+              let controller = controllers[attachment.terminalID],
+              controller.attachment == grant.attachmentID,
+              controller.epoch == grant.epoch,
+              controller.grant == grant,
+              controller.sequence == sequence else {
+            throw RemoteControlAccessError.stale
+        }
+        return attachment
+    }
+
+    // MARK: - Revocation and lifecycle
+
+    func disconnect(peer: HostPeer) {
+        let wasClosed = peer.lifetime.closed.withLock { value in
+            let old = value; value = true; return old
+        }
+        if !wasClosed, peer.deviceID != nil {
+            emit(ControlChange(connectionID: peer.connectionID, attachmentID: UUID(),
+                               controlling: false, grant: nil, connectionClosed: true))
+        }
+        peers.removeValue(forKey: peer.nonce)
+        for (id, subscriber) in ownerSubscribers where subscriber.peer.nonce == peer.nonce {
+            subscriber.continuation.finish()
+            ownerSubscribers.removeValue(forKey: id)
+        }
+        for id in attachments.filter({ $0.value.peer.nonce == peer.nonce }).map(\.key) {
+            removeAttachment(id)
+        }
+        publishStatus()
+    }
+
+    func revoke(deviceID: DeviceID) {
+        for peer in Array(peers.values) where peer.deviceID == deviceID {
+            disconnect(peer: peer)
+        }
+    }
+
+    func invalidateGeneration() {
+        invalidated = true
+        for peer in Array(peers.values) { disconnect(peer: peer) }
+        for id in Array(attachments.keys) { removeAttachment(id) }
+        pending.removeAll()
+        expiryTask?.cancel(); expiryTask = nil
+        publishStatus()
+        for subscriber in ownerSubscribers.values { subscriber.continuation.finish() }
+        ownerSubscribers.removeAll()
+        // Control listeners stay open: the RPC server still has to deliver a
+        // pending stopIfIdle reply. Every operation fails closed through
+        // `invalidated`; process/service teardown closes the sockets.
+    }
+
+    // MARK: - Validation helpers
+
+    func validate(_ peer: HostPeer) throws {
+        guard !invalidated, !peer.isClosed else { throw RemoteControlAccessError.stale }
+        if let device = peer.deviceID {
+            guard sharing, let trust = peer.trust,
+                  try trust.isCurrentlyTrusted(device) else {
+                throw RemoteControlAccessError.denied
+            }
+        }
+    }
+
+    private func validateOwner(_ owner: LocalOwnerContext) throws {
+        _ = try owner.peer.localOwner()
+        try validate(owner.peer)
+    }
+
+    private func removeAttachment(_ id: UUID) {
+        guard let attachment = attachments[id] else { return }
+        if controllers[attachment.terminalID]?.attachment == id {
+            clear(attachment.terminalID)
+        }
+        attachments.removeValue(forKey: id)
+        attachment.target?.detach(id)
+        resolvePending { $0.attachmentID == id }
+    }
+
+    private func clear(_ terminalID: TerminalSessionID,
+                       cancelRequests: Bool = true) {
+        guard let previous = controllers.removeValue(forKey: terminalID) else {
+            if cancelRequests { resolvePending { $0.session.terminalID == terminalID } }
+            return
+        }
+        if let attachment = attachments[previous.attachment] {
+            // The final admission fence precedes focus loss. Queued bytes for
+            // the revoked epoch are discarded; an active kernel write reports
+            // its own result and is never replayed.
+            attachment.target?.controlInputBarrier(
+                epoch: nil, attachment: nil, bounded: true)
+            emit(ControlChange(connectionID: attachment.peer.connectionID,
+                               attachmentID: previous.attachment,
+                               controlling: false, grant: nil))
+        }
+        if cancelRequests { resolvePending { $0.session.terminalID == terminalID } }
+    }
+
+    private func transfer(_ terminalID: TerminalSessionID, to targetID: UUID?) throws {
+        if let targetID, controllers[terminalID]?.attachment == targetID {
+            resolvePending(approving: targetID) { $0.session.terminalID == terminalID }
+            publishStatus()
+            return
+        }
+        if let targetID, let attachment = attachments[targetID],
+           attachment.peer.deviceID != nil {
+            try validate(attachment.peer)
+            guard attachment.target?.isLive == true else {
+                throw RemoteControlAccessError.stale
+            }
+        }
+        clear(terminalID, cancelRequests: false)
+        resolvePending(approving: targetID) { $0.session.terminalID == terminalID }
+        guard let targetID, let attachment = attachments[targetID] else {
+            publishStatus()
+            return
+        }
+        let epoch = UUID()
+        let grant = attachment.peer.deviceID.map {
+            ControlGrant(deviceID: $0, connectionID: attachment.peer.connectionID,
+                         generation: owner.generation,
+                         session: RemoteSessionReference(hostID: owner.hostID,
+                                                         terminalID: terminalID),
+                         attachmentID: targetID, epoch: epoch,
+                         permissions: .all, nextInputSequence: 1)
+        }
+        attachment.target?.controlInputBarrier(
+            epoch: epoch, attachment: targetID,
+            bounded: attachment.peer.deviceID != nil)
+        controllers[terminalID] = Controller(
+            attachment: targetID, epoch: epoch, grant: grant,
+            sequence: grant == nil ? 0 : 1)
+        emit(ControlChange(connectionID: attachment.peer.connectionID,
+                           attachmentID: targetID, controlling: true, grant: grant))
+        publishStatus()
+    }
+
+    private func invalidate(terminalID: TerminalSessionID, epoch: UUID) {
+        guard controllers[terminalID]?.epoch == epoch else { return }
+        clear(terminalID)
+        publishStatus()
+    }
+
+    // MARK: - Pending requests and status
+
+    private func expirePending() {
+        for (id, value) in pending {
+            let live: Bool
+            if let attachment = attachments[value.request.attachmentID],
+               attachment.peer.connectionID == value.request.connectionID,
+               attachment.terminalID == value.request.session.terminalID {
+                live = (try? validate(attachment.peer)) != nil
+                    && attachment.target?.isLive == true
+            } else {
+                live = false
+            }
+            guard now() >= value.deadline || !live else { continue }
+            pending.removeValue(forKey: id)
+            emit(ControlChange(connectionID: value.request.connectionID,
+                               attachmentID: value.request.attachmentID,
+                               controlling: false, grant: nil, requestID: value.request.id,
+                               failure: now() >= value.deadline ? .timeout : .cancelled))
+        }
+        scheduleExpiry()
+    }
+
+    private func scheduleExpiry() {
+        expiryTask?.cancel()
+        expiryTask = nil
+        guard let deadline = pending.values.map(\.deadline).min() else { return }
+        let duration = now().duration(to: deadline)
+        expiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: duration) } catch { return }
+            await self?.publishStatus()
+        }
+    }
+
+    private func pruneEnded() {
+        for (terminalID, controller) in controllers {
+            guard let attachment = attachments[controller.attachment] else {
+                clear(terminalID)
+                continue
+            }
+            // Only a PTY attachment has an independent liveness probe. A native
+            // conversation attachment has no RemoteControlTerminal; its detach
+            // lifecycle removes it. Reading status must not clear a live
+            // conversation controller because `target` is nil.
+            guard attachment.target == nil || attachment.target?.isLive == true else {
+                clear(terminalID)
+                continue
+            }
+        }
+        for id in attachments.keys {
+            guard let attachment = attachments[id] else { continue }
+            // A nil target is a native conversation attachment, which has no
+            // independent PTY liveness probe and is removed by its own detach
+            // lifecycle. Only prune a remote attachment whose real PTY ended.
+            if attachment.peer.deviceID != nil, let target = attachment.target,
+               !target.isLive {
+                removeAttachment(id)
+            }
+        }
+    }
+
+    private func publishStatus() {
+        expirePending()
+        let snapshot = statusSnapshot()
+        for subscriber in ownerSubscribers.values {
+            subscriber.continuation.yield(snapshot)
+        }
+    }
+
+    private func statusSnapshot() -> RemoteControlStatus {
+        let values = controllers.compactMap { terminalID, controller -> ActiveDeviceController? in
+            guard let grant = controller.grant,
+                  attachments[controller.attachment] != nil else { return nil }
+            return ActiveDeviceController(
+                session: RemoteSessionReference(hostID: owner.hostID, terminalID: terminalID),
+                identity: DeviceControllerIdentity(deviceID: grant.deviceID,
+                                                   connectionID: grant.connectionID,
+                                                   attachmentID: controller.attachment,
+                                                   epoch: controller.epoch))
+        }.sorted { $0.id.uuidString < $1.id.uuidString }
+        let pendingValues = pending.values.map { value -> PendingApproval in
+            let controller = controllers[value.request.session.terminalID].flatMap {
+                controller -> DeviceControllerIdentity? in
+                guard let attachment = attachments[controller.attachment] else { return nil }
+                return DeviceControllerIdentity(deviceID: attachment.peer.deviceID,
+                                          connectionID: attachment.peer.connectionID,
+                                          attachmentID: controller.attachment,
+                                          epoch: controller.epoch)
+            }
+            let remaining = now().duration(to: value.deadline).components
+            return PendingApproval(
+                request: value.request, currentController: controller,
+                expiresInSeconds: max(0, Double(remaining.seconds)
+                    + Double(remaining.attoseconds) / 1e18))
+        }.sorted { $0.request.id.uuidString < $1.request.id.uuidString }
+        return RemoteControlStatus(
+            owner: owner, sharingEnabled: sharing,
+            pendingControl: pendingValues.map {
+                DeviceControlApproval(request: $0.request,
+                                      currentController: $0.currentController,
+                                      expiresInSeconds: $0.expiresInSeconds)
+            },
+            activeControllers: values)
+    }
+
+    private func resolvePending(approving attachmentID: UUID? = nil,
+                                where matches: (ControlRequest) -> Bool) {
+        for (id, value) in pending where matches(value.request) {
+            pending.removeValue(forKey: id)
+            if value.request.attachmentID != attachmentID {
+                emit(ControlChange(connectionID: value.request.connectionID,
+                                   attachmentID: value.request.attachmentID,
+                                   controlling: false, grant: nil,
+                                   requestID: id, failure: .cancelled))
+            }
+        }
+        scheduleExpiry()
+    }
+
+    private func applySharing(_ enabled: Bool) {
+        sharing = enabled
+        if !enabled {
+            for peer in Array(peers.values) where peer.deviceID != nil {
+                disconnect(peer: peer)
+            }
+            pending.removeAll()
+            scheduleExpiry()
+        }
+        publishStatus()
+    }
+
+    private func emit(_ change: ControlChange) {
+        for (id, continuation) in listeners {
+            if case .dropped = continuation.yield(change) {
+                continuation.finish()
+                listeners.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private func removeOwnerSubscriber(_ id: UUID) {
+        ownerSubscribers.removeValue(forKey: id)
+    }
+
+    private func removeListener(_ id: UUID) {
+        listeners.removeValue(forKey: id)
+    }
+}
+
+/// Optional owner-qualified administration boundary. Hosts that predate device
+/// access do not implement it, and callers must not fall back to another owner.
+public protocol RemoteControlAdministrationHost: Sendable {
+    func remoteControlStatus(for owner: HostReference) async throws -> RemoteControlStatus
+    func approveRemoteControl(_ request: ControlRequest) async throws
+    func denyRemoteControl(_ request: ControlRequest) async throws
+    func reclaimRemoteControl(_ terminal: HostedTerminalReference) async throws
+}
+#endif

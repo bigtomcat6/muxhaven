@@ -10,6 +10,10 @@ final class ClaudePermissionWatch: @unchecked Sendable {
     private enum State { case opening, live, cancelled }
     private let lock = NSLock()
     private var state = State.opening
+    /// The control epoch that authorized this watch. Bound before the watch is
+    /// activated so the terminal-queue verdict commit can compare against the
+    /// exact current epoch after every await.
+    private var boundControlEpoch: UUID?
 
     init(terminal: TerminalSessionID, attachment: UUID) {
         self.terminal = terminal
@@ -17,6 +21,15 @@ final class ClaudePermissionWatch: @unchecked Sendable {
     }
 
     var isLive: Bool { lock.withLock { state == .live } }
+    var controlEpoch: UUID? { lock.withLock { boundControlEpoch } }
+    func bindControlEpoch(_ epoch: UUID) -> Bool {
+        lock.withLock {
+            guard state != .cancelled else { return false }
+            if let boundControlEpoch { return boundControlEpoch == epoch }
+            boundControlEpoch = epoch
+            return true
+        }
+    }
     func activate() -> Bool {
         lock.withLock {
             guard state == .opening else { return false }

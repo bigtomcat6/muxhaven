@@ -1,11 +1,30 @@
 import Dispatch
 import Foundation
 import MuxHavenCore
+import SwiftTerm
 import Testing
 @testable import MuxHavenHost
 
 @Suite(.serialized)
 struct HostedTerminalInputTraceTests {
+    @Test(arguments: [0, 1])
+    func channelErrorUsesTheActualWrittenByteCount(written: Int) async throws {
+        let terminal = try HostedTerminal(spec: TerminalLaunchSpec(
+            executable: "/bin/cat", workingDirectory: "/tmp", title: "Write result", harness: .shell),
+            write: { _, completion in
+                let error = LocalProcessError.writeFailed(code: EIO, bytesWritten: written)
+                completion(.failure(error))
+            })
+        defer { try? terminal.terminate() }
+
+        if written == 1 {
+            try await terminal.sendInput([65])
+        } else {
+            await #expect(throws: TerminalHostError.self) { try await terminal.sendInput([65]) }
+        }
+        await #expect(throws: TerminalHostError.self) { try await terminal.sendInput([66]) }
+    }
+
     @Test func inputTraceSeparatesQueueWaitFromActualPTYWrite() async throws {
         let trace = PresentationPerformanceTrace(isEnabled: true)
         let queue = DispatchQueue(label: "MuxHaven.test.input-trace")
