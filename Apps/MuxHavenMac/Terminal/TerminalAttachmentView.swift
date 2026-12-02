@@ -69,7 +69,6 @@ struct TerminalAttachmentView: NSViewRepresentable {
         context.coordinator.setAllowsInput(allowsInput)
         context.coordinator.setPermissionModel(permissionModel)
         context.coordinator.setPermissionDisplayVisible(permissionDisplayVisible)
-        context.coordinator.refreshRemoteInputAuthority()
         view.updateSelection(profile)
     }
 
@@ -180,13 +179,11 @@ struct TerminalAttachmentView: NSViewRepresentable {
                 onAttached: { [weak self, weak container] enabled in
                     guard let self, active else { return }
                     controlling = enabled
-                    invalidateRemoteComposition()
                     refreshPermissionEligibility()
                     if let container, enabled { sendGridIfVisible(container.terminal) }
                 }, onInputSent: inputSink, onAttachment: { [weak self] attachment in
                     guard let self, active else { return }
                     synchronizedAttachment = attachment
-                    invalidateRemoteComposition()
                     refreshPermissionEligibility()
                     if let attachment { onAttachmentEvent(.synchronized(owner: attachmentOwner, attachment: attachment, controlling: controlling)) }
                     else { onAttachmentEvent(.lost(attachmentOwner)) }
@@ -199,7 +196,6 @@ struct TerminalAttachmentView: NSViewRepresentable {
                         container.backgroundMayHaveChanged()
                     case .control(let enabled):
                         controlling = enabled; sentGrid = nil
-                        invalidateRemoteComposition()
                         refreshPermissionEligibility()
                         if let synchronizedAttachment { onAttachmentEvent(.control(owner: attachmentOwner, attachment: synchronizedAttachment, controlling: enabled)) }
                         if enabled { sendGridIfVisible(container.terminal) }
@@ -213,7 +209,6 @@ struct TerminalAttachmentView: NSViewRepresentable {
 
         func detach() {
             guard active else { return }
-            (container?.terminal as? RemoteFocusTrackingTerminalView)?.endRemoteInput()
             active = false; controlling = false; synchronizedAttachment = nil
             onDetach()
             container?.onWindowPresenceChange = nil
@@ -226,7 +221,6 @@ struct TerminalAttachmentView: NSViewRepresentable {
         func setAllowsInput(_ value: Bool) {
             guard allowsInput != value else { return }
             allowsInput = value
-            invalidateRemoteComposition()
             refreshPermissionEligibility()
             if value, let container { sendGridIfVisible(container.terminal) }
         }
@@ -255,16 +249,6 @@ struct TerminalAttachmentView: NSViewRepresentable {
             permissionModel?.setEligible(true, owner: attachmentOwner)
         }
 
-        private func invalidateRemoteComposition() {
-            (container?.terminal as? RemoteFocusTrackingTerminalView)?.remoteInputAuthorityChanged()
-        }
-
-        /// Rechecks the pair the view would use now; a composition captured under another
-        /// attachment or grant is discarded without touching an unchanged one.
-        func refreshRemoteInputAuthority() {
-            invalidateRemoteComposition()
-        }
-
         func focusChanged(_ focused: Bool) {
             if requiresInputAuthorization {
                 guard let authorization = remoteAuthorization() else { return }
@@ -273,12 +257,8 @@ struct TerminalAttachmentView: NSViewRepresentable {
         }
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
-            guard controlling, allowsInput else { return }
-            if requiresInputAuthorization {
-                guard let authorization = (source as? RemoteFocusTrackingTerminalView)?.currentInputAuthorization else { return }
-                connection?.send(.input(Array(data)), authorization: authorization)
-                return
-            }
+            // SwiftTerm's shared sink has no proof of which native event produced the bytes.
+            guard !requiresInputAuthorization, controlling, allowsInput else { return }
             flushGridIfVisible(source)
             connection?.send(.input(Array(data)))
         }
@@ -782,170 +762,39 @@ class FocusTrackingTerminalView: TerminalView {
     }
 }
 
-/// The shared SwiftTerm delegate is not evidence of a current native input event. Admit bytes
-/// only while SwiftTerm is synchronously encoding a native key or paste event. A composition
-/// commit is admitted only under the attachment/grant captured before its first marked text was
-/// buffered, so a read-only or previous-grant composition cannot inherit newer authority.
+/// Remote keyboard/IME is read-only: pinned SwiftTerm's key handlers are not open, and the
+/// input-method callbacks do not identify an event or a composition. Leave responder and menu
+/// dispatch alone, but only an explicit text paste has a proven encoding boundary here.
 final class RemoteFocusTrackingTerminalView: FocusTrackingTerminalView {
     var authorize: (() -> TerminalInputAuthorization?)?
     var onPasteBytes: (([UInt8], TerminalInputAuthorization) -> Void)?
+    private var pasteBytes: [UInt8]?
 
-    private struct KeyDispatch {
-        let authorization: TerminalInputAuthorization
-        let generation: UInt64
-    }
-    private struct Composition {
-        /// nil when the composition began without authority; its commit can never be admitted.
-        let authorization: TerminalInputAuthorization?
-    }
-
-    private var keyDispatch: KeyDispatch?
-    private var keyDispatchGeneration: UInt64 = 0
-    private var keyDispatchMonitor: Any?
-    private var composition: Composition?
-    private var commitAuthorization: TerminalInputAuthorization?
-    private var pasteAuthorization: TerminalInputAuthorization?
-
-    /// The exact authority for the synchronous input callback SwiftTerm is invoking right now.
-    /// A commit of buffered marked text uses the composition's captured grant, never the key
-    /// dispatch that happens to deliver the commit.
-    var currentInputAuthorization: TerminalInputAuthorization? {
-        if let commitAuthorization { return commitAuthorization }
-        guard let keyDispatch, !hasMarkedText() else { return nil }
-        return keyDispatch.authorization
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { removeKeyDispatchMonitor() }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        removeKeyDispatchMonitor()
-        guard window != nil else { return }
-        // SwiftTerm's keyDown is published as `public override` rather than `open`, so capture
-        // at the native event boundary directly ahead of the responder dispatch. Bytes SwiftTerm
-        // encodes synchronously can see the captured pair; deferred callbacks cannot.
-        keyDispatchMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard Thread.isMainThread else { return event }
-            MainActor.assumeIsolated {
-                guard let self, self.window === event.window,
-                      self.window?.firstResponder === self else { return }
-                self.captureNativeKeyDispatch()
-            }
-            return event
-        }
-    }
-
-    isolated deinit {
-        if let keyDispatchMonitor { NSEvent.removeMonitor(keyDispatchMonitor) }
-    }
-
-    private func removeKeyDispatchMonitor() {
-        if let keyDispatchMonitor { NSEvent.removeMonitor(keyDispatchMonitor) }
-        keyDispatchMonitor = nil
-    }
-
-    /// Captures the pair for the native key being dispatched. Tests call this directly to
-    /// isolate the dispatch boundary; production reaches it from the local event monitor.
-    func captureNativeKeyDispatch() {
-        // A key that reaches an existing composition belongs to the input method. Its commit
-        // uses the composition lifetime, not this later key's authority.
-        guard !hasMarkedText(), let authorization = authorize?() else { return }
-        keyDispatchGeneration &+= 1
-        let generation = keyDispatchGeneration
-        keyDispatch = KeyDispatch(authorization: authorization, generation: generation)
-        // Clear after this event's synchronous delivery. Work queued during the dispatch runs
-        // after this barrier and is deliberately unproven.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.keyDispatch?.generation == generation else { return }
-            self.keyDispatch = nil
-        }
-    }
-
-    func nativeKeyDispatchDidFinish() {
-        keyDispatchGeneration &+= 1
-        keyDispatch = nil
-    }
-
-    /// Discards buffered composition whose attachment or grant no longer matches the one
-    /// captured before its text was buffered.
-    func remoteInputAuthorityChanged() {
-        keyDispatchGeneration &+= 1
-        keyDispatch = nil
-        guard let composition, composition.authorization != authorize?() else { return }
-        discardComposition()
-    }
-
-    /// Detach releases input even when the composition never had authority.
-    func endRemoteInput() {
-        keyDispatchGeneration &+= 1
-        keyDispatch = nil
-        if composition != nil || hasMarkedText() { discardComposition() }
-    }
-
-    private func discardComposition() {
-        composition = nil
-        guard hasMarkedText() else { return }
-        inputContexts.context(self)?.discardMarkedText()
-        unmarkText()
-    }
-
-    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        let startingComposition = !hasMarkedText()
-        // Bind the composition to the grant observed before SwiftTerm buffers its first text.
-        let authorization = startingComposition ? authorize?() : nil
-        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-        guard hasMarkedText() else {
-            composition = nil
-            return
-        }
-        if startingComposition, composition == nil {
-            composition = Composition(authorization: authorization)
-        }
-    }
-
-    override func unmarkText() {
-        composition = nil
-        super.unmarkText()
-    }
-
-    override func insertText(_ string: Any, replacementRange: NSRange) {
-        guard hasMarkedText() else {
-            composition = nil
-            super.insertText(string, replacementRange: replacementRange)
-            return
-        }
-        guard let composition, let authorization = composition.authorization,
-              authorization == authorize?() else {
-            // The buffered text predates this authority or never had one.
-            discardComposition()
-            return
-        }
-        self.composition = nil
-        commitAuthorization = authorization
-        defer { commitAuthorization = nil }
-        super.insertText(string, replacementRange: replacementRange)
-    }
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {}
+    override func insertText(_ string: Any, replacementRange: NSRange) {}
 
     override func paste(_ sender: Any) {
-        withAuthorizedPaste { super.paste(sender) }
+        pasteAuthorizedText { NSPasteboard.general.string(forType: .string) }
     }
 
-    func withAuthorizedPaste(_ paste: () -> Void) {
-        guard pasteAuthorization == nil, let authorization = authorize?() else { return }
-        pasteAuthorization = authorization
-        defer { pasteAuthorization = nil }
-        paste()
+    func pasteAuthorizedText(_ readText: () -> String?) {
+        // Clipboard retrieval may reenter AppKit. Do not collect output across that boundary
+        // or let a different grant authorize the paste that initiated the read.
+        guard pasteBytes == nil, let authorization = authorize?(), let text = readText(),
+              authorization == authorize?() else { return }
+        pasteBytes = []
+        pasteText(text)
+        let bytes = pasteBytes
+        pasteBytes = nil
+        if let bytes, !bytes.isEmpty { onPasteBytes?(bytes, authorization) }
     }
 
     nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {
-        // SwiftTerm's text paste encodes and emits synchronously under its parser lock. Do not
-        // reenter SwiftTerm from this callback or schedule unqualified parser output on main.
+        // The pinned text paste emits directly under the parser lock. Capture those bytes only;
+        // do not hand off output under that lock or forward unqualified parser output on main.
         guard Thread.isMainThread else { return }
         MainActor.assumeIsolated {
-            if let pasteAuthorization { onPasteBytes?(Array(data), pasteAuthorization) }
+            if pasteBytes != nil { pasteBytes = Array(data) }
         }
     }
 }
