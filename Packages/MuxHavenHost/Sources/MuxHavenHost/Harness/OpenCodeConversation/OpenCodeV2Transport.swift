@@ -405,9 +405,9 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
         return try OpenCodeV2Decoding.peerForms(data, session: session)
     }
 
-    /// Peer-only pending permission discovery. Both safe and human-only
-    /// candidates are returned; provider resources never leave this boundary
-    /// for a human-only candidate.
+    /// Peer-only pending permission discovery. Every pending permission on the
+    /// exact session root is answerable; provider resources never leave this
+    /// boundary.
     func peerPendingPermissions(session: HarnessSessionID,
                                 until deadline: ContinuousClock.Instant) async throws
         -> [OpenCodeAgentMessagePermissionCandidate] {
@@ -419,8 +419,9 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
     }
 
     /// One bounded read of the target's pending work. A question is preferred;
-    /// otherwise the first safe permission or a content-free human-only marker.
-    /// The permission route is not read when a question is already answerable.
+    /// otherwise the first pending permission. The Host applies the live
+    /// operator preference before projecting any permission to a peer and keeps
+    /// the permission route unread when a question is already answerable.
     func peerPending(session: HarnessSessionID,
                      until deadline: ContinuousClock.Instant) async throws -> OpenCodeAgentMessagePending? {
         let forms = try await peerPendingForms(session: session, until: deadline)

@@ -182,6 +182,11 @@
 "The running Host could not verify this conversation in the selected project and storage location. Check the ID and paths; an older saved ID may belong to a child conversation." = "当前 Host 无法在所选项目和存储位置确认此对话，请检查 ID 和路径；旧记录中的 ID 也可能属于子对话。";
 "This terminal has ended. Its record is retained; its old screen may no longer be available." = "此会话已结束，记录已保留，旧屏幕内容可能已不可用。";
 "Connecting or read-only" = "连接中或只读";
+"Opening terminal…" = "正在打开终端…";
+"Connecting to the Host…" = "正在连接 Host…";
+"Waiting for the terminal screen…" = "正在等待终端画面…";
+"The terminal screen could not be connected." = "无法连接终端画面。";
+"Terminal screen disconnected." = "终端画面连接已断开。";
 "Take control" = "接管输入";
 "The other window will become read-only. Continue?" = "另一个窗口将变为只读。是否继续？";
 "Load earlier sessions" = "加载更早的会话";

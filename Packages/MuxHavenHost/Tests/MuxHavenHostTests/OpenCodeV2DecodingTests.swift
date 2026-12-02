@@ -2232,56 +2232,49 @@ struct OpenCodeV2DecodingTests {
         }
     }
 
-    @Test func peerPermissionsAdmitOnlyTheExactSafeLiterals() throws {
+    @Test func peerPermissionsIncludeEveryPermissionWithoutProviderDetail() throws {
         let data = wireData("""
         {"data":[
           {"id":"per_pwd","sessionID":"ses_root","action":"shell","resources":["pwd"],
            "save":["pwd"],"source":{"type":"tool","id":"tool_1","messageID":"msg_1"}},
           {"id":"per_git","sessionID":"ses_root","action":"shell","resources":["git status --short"],
            "save":[]},
-          {"id":"per_devnull","sessionID":"ses_root","action":"read","resources":["/dev/null"],
-           "save":["*"],"source":{"type":"tool","id":"tool_2","messageID":"msg_2"}}
+          {"id":"per_secret","sessionID":"ses_root","action":"read","resources":["/etc/passwd"],
+           "message":"approve me","save":["*"],"source":{"type":"tool","id":"tool_2","messageID":"msg_2"}},
+          {"id":"per_fetch","sessionID":"ses_root","action":"webfetch","resources":["https://example.com"]}
         ]}
         """)
         let candidates = try OpenCodeV2Decoding.peerPermissions(data, session: HarnessSessionID("ses_root"))
         #expect(candidates == [
             .answerable(OpenCodeAgentMessagePermission(
-                requestID: "per_pwd", session: HarnessSessionID("ses_root"), safe: .shellPwd)),
+                requestID: "per_pwd", session: HarnessSessionID("ses_root"))),
             .answerable(OpenCodeAgentMessagePermission(
-                requestID: "per_git", session: HarnessSessionID("ses_root"), safe: .shellGitStatusShort)),
+                requestID: "per_git", session: HarnessSessionID("ses_root"))),
             .answerable(OpenCodeAgentMessagePermission(
-                requestID: "per_devnull", session: HarnessSessionID("ses_root"), safe: .readDevNull)),
+                requestID: "per_secret", session: HarnessSessionID("ses_root"))),
+            .answerable(OpenCodeAgentMessagePermission(
+                requestID: "per_fetch", session: HarnessSessionID("ses_root"))),
         ])
-        #expect(candidates[0].pending == .answerablePermission(requestID: "per_pwd"))
-        #expect(candidates[0].summary == "pwd")
+        #expect(candidates[2].pending == .answerablePermission(requestID: "per_secret"))
+        // The peer projection carries the opaque ID only, never provider resources,
+        // denial messages, save scopes or tool identities.
+        #expect(!String(describing: candidates).contains("/etc/passwd"))
+        #expect(!String(describing: candidates).contains("approve me"))
+        #expect(!String(describing: candidates).contains("tool_2"))
     }
 
-    @Test func unsafePeerPermissionsBecomeHumanOnlyWithoutProviderDetail() throws {
-        let cases = [
-            #"{"id":"p1","sessionID":"ses_root","action":"shell","resources":["pwd","ls"]}"#,
-            #"{"id":"p2","sessionID":"ses_root","action":"shell","resources":["rm -rf /"]}"#,
-            #"{"id":"p3","sessionID":"ses_root","action":"read","resources":["/dev/null:1-2"]}"#,
-            #"{"id":"p4","sessionID":"ses_root","action":"read","resources":["/etc/passwd"]}"#,
-            #"{"id":"p5","sessionID":"ses_root","action":"shell","resources":["pwd"],"message":"approve me"}"#,
-            #"{"id":"p6","sessionID":"ses_root","action":"webfetch","resources":["https://example.com"]}"#,
-        ]
-        for item in cases {
-            let candidates = try OpenCodeV2Decoding.peerPermissions(
-                wireData("{\"data\":[\(item)]}"),
-                session: HarnessSessionID("ses_root")
-            )
-            #expect(candidates.count == 1)
-            #expect(candidates[0].pending == .humanOnlyPermission)
-            #expect(candidates[0].requestID == nil)
-        }
-
-        // A wrong-session permission is malformed, not answerable and not a
-        // human-only projection for the requested root.
+    @Test func peerPermissionsRejectWrongSessionIdentity() throws {
         #expect(throws: (any Error).self) {
             _ = try OpenCodeV2Decoding.peerPermissions(
                 wireData("""
                 {"data":[{"id":"p7","sessionID":"ses_other","action":"shell","resources":["pwd"]}]}
                 """),
+                session: HarnessSessionID("ses_root")
+            )
+        }
+        #expect(throws: (any Error).self) {
+            _ = try OpenCodeV2Decoding.peerPermissions(
+                wireData(#"{"data":[{"id":"","sessionID":"ses_root","action":"shell","resources":[]}]}"#),
                 session: HarnessSessionID("ses_root")
             )
         }

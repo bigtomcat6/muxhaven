@@ -524,49 +524,28 @@ struct OpenCodeAgentMessageTests {
         await registry.shutdown()
     }
 
-    @Test func pendingPermissionDiscoveryIsBoundedToTheSafeLiteralsOrHumanOnly() async throws {
-        let safe = try OpenCodeServiceFixture.make(
-            mode: "wire", version: "2.2.5", sseHold: true,
-            pendingPermission: peerPermissionJSON(id: "per_pwd", action: "shell", resources: ["pwd"]))
-        let safeHost = UUID()
-        let safeSocket = FileManager.default.temporaryDirectory.appendingPathComponent("mh-\(UUID().uuidString).sock")
-        let safeRegistry = OpenCodeServiceRegistry(hostGeneration: safeHost, agentMessageSocket: safeSocket)
-        await safeRegistry.setRegistrationWindowForTesting(.seconds(5))
-        do {
-            let (target, ticket) = try await bindTarget(safe, registry: safeRegistry, host: safeHost)
-            let pending = try #require(await safeRegistry.agentMessagePending(
-                for: target, until: .now + .seconds(3)))
-            #expect(pending.requestID == "per_pwd")
-            #expect(pending.summary == "pwd")
-            #expect(pending.pending == .answerablePermission(requestID: "per_pwd"))
-            try await safeRegistry.release(ticket)
-        } catch {
-            await safeRegistry.shutdown()
-            throw error
-        }
-        await safeRegistry.shutdown()
-
-        let unsafe = try OpenCodeServiceFixture.make(
+    @Test func pendingPermissionDiscoveryIncludesEveryPermissionWithoutProviderDetail() async throws {
+        let fixture = try OpenCodeServiceFixture.make(
             mode: "wire", version: "2.2.5", sseHold: true,
             pendingPermission: peerPermissionJSON(id: "per_secret", action: "read", resources: ["/etc/passwd"]))
-        let unsafeHost = UUID()
-        let unsafeSocket = FileManager.default.temporaryDirectory.appendingPathComponent("mh-\(UUID().uuidString).sock")
-        let unsafeRegistry = OpenCodeServiceRegistry(hostGeneration: unsafeHost, agentMessageSocket: unsafeSocket)
-        await unsafeRegistry.setRegistrationWindowForTesting(.seconds(5))
+        let host = UUID()
+        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("mh-\(UUID().uuidString).sock")
+        let registry = OpenCodeServiceRegistry(hostGeneration: host, agentMessageSocket: socket)
+        await registry.setRegistrationWindowForTesting(.seconds(5))
         do {
-            let (target, ticket) = try await bindTarget(unsafe, registry: unsafeRegistry, host: unsafeHost)
-            let pending = try #require(await unsafeRegistry.agentMessagePending(
+            let (target, ticket) = try await bindTarget(fixture, registry: registry, host: host)
+            let pending = try #require(await registry.agentMessagePending(
                 for: target, until: .now + .seconds(3)))
-            #expect(pending.requestID == nil)
+            #expect(pending.requestID == "per_secret")
+            #expect(pending.pending == .answerablePermission(requestID: "per_secret"))
             #expect(pending.noticeID == "per_secret")
-            #expect(pending.pending == .humanOnlyPermission)
             #expect(!String(describing: pending).contains("/etc/passwd"))
-            try await unsafeRegistry.release(ticket)
+            try await registry.release(ticket)
         } catch {
-            await unsafeRegistry.shutdown()
+            await registry.shutdown()
             throw error
         }
-        await unsafeRegistry.shutdown()
+        await registry.shutdown()
     }
 
     @Test func answerQuestionPostsTheProviderEnvelopeOnceToTheExactRoot() async throws {
@@ -630,7 +609,7 @@ struct OpenCodeAgentMessageTests {
     @Test func answerPermissionUsesOnceOrRejectOnlyAndMapsMissingToNotPending() async throws {
         let fixture = try OpenCodeServiceFixture.make(
             mode: "wire", version: "2.2.5", sseHold: true,
-            pendingPermission: peerPermissionJSON(id: "per_pwd", action: "shell", resources: ["pwd"]),
+            pendingPermission: peerPermissionJSON(id: "per_secret", action: "read", resources: ["/etc/passwd"]),
             permissionReplyStatus: "204")
         let host = UUID()
         let socket = FileManager.default.temporaryDirectory.appendingPathComponent("mh-\(UUID().uuidString).sock")
@@ -639,12 +618,12 @@ struct OpenCodeAgentMessageTests {
         do {
             let (target, ticket) = try await bindTarget(fixture, registry: registry, host: host)
             let acceptance = try await registry.answerAgentMessage(
-                .permission(requestID: "per_pwd", decision: .once),
+                .permission(requestID: "per_secret", decision: .once),
                 to: target,
-                admission: { .open },
+                permissionAnswersEnabled: { true },
                 until: .now + .seconds(3))
             #expect(acceptance == .accepted)
-            let path = "/api/session/ses_root/permission/per_pwd/reply"
+            let path = "/api/session/ses_root/permission/per_secret/reply"
             #expect(try fixture.events().filter { $0 == "interrupt:\(path)" }.count == 1)
             let body = try #require(try fixture.events().first { $0.hasPrefix("reply-body:\(path):") })
             #expect(body == #"reply-body:\#(path):{"decision":"once"}"#)
@@ -670,7 +649,7 @@ struct OpenCodeAgentMessageTests {
                 _ = try await missingRegistry.answerAgentMessage(
                     .permission(requestID: "per_pwd", decision: .reject),
                     to: target,
-                    admission: { .open },
+                    permissionAnswersEnabled: { true },
                     until: .now + .seconds(3))
             }
             let path = "/api/session/ses_root/permission/per_pwd/reply"
@@ -812,6 +791,46 @@ struct OpenCodeAgentMessageTests {
             #expect(try !fixture.events().contains {
                 $0.hasPrefix("interrupt:/api/session/ses_root/form/")
             })
+        } catch {
+            await registry.shutdown()
+            throw error
+        }
+        await registry.shutdown()
+    }
+
+    @Test func waitingOpenCodeNoticeUsesPeerEnvelopeAndMessageRoute() async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5", sseHold: true)
+        let host = UUID()
+        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("mh-\(UUID().uuidString).sock")
+        let registry = OpenCodeServiceRegistry(hostGeneration: host, agentMessageSocket: socket)
+        await registry.setRegistrationWindowForTesting(.seconds(5))
+        do {
+            let (target, ticket) = try await bindTarget(fixture, registry: registry, host: host)
+            let terminalID = ticket.launch.terminalID
+            let entry = AgentMessagingCatalogueEntry(
+                terminalID: terminalID,
+                peer: .init(terminalID: terminalID.rawValue.uuidString,
+                            shortID: "wa1t3r00", name: "Idle OpenCode",
+                            harness: .opencode, directory: target.directory,
+                            status: .idle, availability: .receivesNow))
+            let notice = AgentMessagingWaitNoticeText.message(for: entry)
+            #expect(notice.contains("Idle OpenCode"))
+            #expect(notice.contains("wa1t3r00"))
+            #expect(notice.contains("agents list --json"))
+            #expect(notice.contains("agents answer wa1t3r00"))
+            let envelope = try AgentMessagingCatalogue.peerMessage(sender: entry, message: notice)
+            #expect(envelope.contains(#""name":"Idle OpenCode""#))
+            #expect(envelope.contains(#""shortID":"wa1t3r00""#))
+
+            // An idle OpenCode target still receives the fixed notice through
+            // the same provider-role message route as ordinary peer messages.
+            let acceptance = try await registry.submitAgentMessage(
+                envelope, to: target, admission: { .open },
+                until: .now + .seconds(3))
+            #expect(acceptance == .accepted)
+            let path = "/api/session/ses_root/" + OpenCodeAgentMessageRoute.peer
+            #expect(try fixture.events().filter { $0 == "interrupt:\(path)" }.count == 1)
+            try await registry.release(ticket)
         } catch {
             await registry.shutdown()
             throw error

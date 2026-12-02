@@ -104,9 +104,6 @@ enum HarnessLaunchEnvironment {
         // A Host identity is launch-owned and never inherited by a child Host,
         // a shell, a saved environment or any OpenCode surface.
         ClaudePermissionIngress.hostIdentityEnvironmentKey,
-        // A Host launch opt-in is consumed by that Host. It must never reach a
-        // child process, a saved launch environment or a nested Host.
-        AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey,
         // Orchestration values belong to one Claude main process. A Host that
         // was itself started from such a terminal must not leak them into
         // ordinary terminals, other harnesses or child shells.
@@ -131,9 +128,6 @@ enum HarnessLaunchEnvironment {
             }
         }
         environment.merge(spec.environment) { _, new in new }
-        // A saved launch environment from an older Host may contain this key.
-        // The policy is Host-launch scoped, so a saved value never re-enables it.
-        environment.removeValue(forKey: AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey)
         if let configuration = spec.openCodeConfiguration { environment["OPENCODE_CONFIG"] = configuration.path }
         for key in orchestrationKeys { environment.removeValue(forKey: key) }
         return environment
@@ -163,7 +157,6 @@ enum HarnessLaunchEnvironment {
         if let saved { environment.merge(saved) { _, new in new } }
         if let configuration { environment["OPENCODE_CONFIG"] = configuration.path }
         environment.removeValue(forKey: ClaudePermissionIngress.hostIdentityEnvironmentKey)
-        environment.removeValue(forKey: AgentMessagingOperatorPolicy.peerAnswersEnvironmentKey)
         for key in orchestrationKeys { environment.removeValue(forKey: key) }
         return environment
     }

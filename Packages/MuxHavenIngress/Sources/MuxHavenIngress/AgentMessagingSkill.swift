@@ -51,8 +51,15 @@ public enum AgentMessagingSkill {
 
         ## Answer a pending request
 
-        `agents list --json` includes a target's `pending` request. Use the exact
-        request ID from that data; the human table shows only its kind and ID.
+        A waiting notice means a terminal you messaged is waiting for your
+        response. The waiting agent's name and short ID identify that agent, not
+        the user; the notice carries no request details. The human
+        table shows only a pending request's kind and ID. Run `agents list --json`
+        first, find that terminal's `pending` request, then use `agents answer`
+        with its exact request ID. Case the answer on the request type: a question
+        takes the indexed option JSON below; a permission with a request ID takes
+        one `--allow-once` or `--deny`; a `humanOnly` permission has no request ID
+        and must be left to the user.
 
         For a question, pass a JSON object mapping each stable zero-based question
         index to one option label, or to an array of labels for a multiselect

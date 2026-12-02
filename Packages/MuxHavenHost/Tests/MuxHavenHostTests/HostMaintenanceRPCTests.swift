@@ -996,9 +996,7 @@ struct HostMaintenanceRPCTests {
         } catch {
             failure = error
         }
-        var isSocketFailure = false
-        if case .socketFailure? = failure as? StatusIngressError { isSocketFailure = true }
-        #expect(isSocketFailure,
+        #expect(failure as? HostEndpointUnavailable == .connectionRefused,
                 "Expected a real connect(2) failure, got \(String(describing: failure))")
         #expect(server.acceptedConnectionCount == 1)
 

@@ -286,7 +286,7 @@ extension PersistentTerminalHost {
     private nonisolated static func recoveryExecutable(
         _ target: OpenCodeResumeContext, shell: String, baseEnvironment: [String: String]
     ) async throws -> URL {
-        var environment = AgentMessagingOperatorPolicy.removingPeerAnswers(from: baseEnvironment)
+        var environment = baseEnvironment
         environment.merge(target.launch.environment) { _, new in new }
         for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] { environment[key] = target.launch.environment[key] ?? "" }
         let locator = HarnessLocator(shell: shell, environment: environment)

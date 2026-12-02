@@ -86,19 +86,11 @@ import Darwin
                     applicationSupport: {
                         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     }))
-                // The opt-in belongs to this Host launch only. Consume it here so
-                // it cannot be inherited by a PTY, a saved environment or a Host
-                // started from one of this Host's terminals.
-                var hostEnvironment = ProcessInfo.processInfo.environment
-                let peerAnswers = AgentMessagingOperatorPolicy.consumePeerAnswers(
-                    environment: &hostEnvironment)
+                let hostEnvironment = ProcessInfo.processInfo.environment
                 let hookExecutable = HookExecutableLocator.locate(for: Bundle.main.executableURL)
                 let configuration = HostConfiguration(
                     hookExecutable: hookExecutable,
                     shellIntegration: true, agentMessaging: true,
-                    // Default off. The operator opts a Host launch in; a restart
-                    // is required because the policy is captured at startup.
-                    agentMessagingPeerAnswers: peerAnswers,
                     runtimeBase: runtimeBase)
                 let directoryStore: HostDirectoryStore? = if managed.build != nil {
                     try HostDirectoryStore(
@@ -129,7 +121,8 @@ import Darwin
                     policy = nil
                 }
                 let local = LocalTerminalHost(configuration: configuration,
-                                              environment: hostEnvironment, generation: generation)
+                                              environment: hostEnvironment, generation: generation,
+                                              preferences: preferences)
                 let host = try makeHost(local: local, store: store, generation: generation,
                                         launchPreferences: preferences, policy: policy,
                                         allowsUnmanagedSurfaces: options.socketBase != nil && options.storagePath != nil,

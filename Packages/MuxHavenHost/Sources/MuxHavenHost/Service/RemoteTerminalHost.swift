@@ -3,9 +3,17 @@ import Foundation
 import MuxHavenCore
 import MuxHavenIngress
 
+struct HostCatalogueRead: Sendable {
+    let rows: [TerminalSession]
+    let info: HostRuntimeInfo?
+    let failure: (any Error)?
+}
+
 /// GUI-side client. Closing a connection never sends terminal termination or Host shutdown.
 public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer {
-    public func runtimeInfo() async -> HostRuntimeInfo? {
+    public func runtimeInfo() async -> HostRuntimeInfo? { connectedRuntimeInfo }
+
+    private var connectedRuntimeInfo: HostRuntimeInfo? {
         guard let channel, !channel.isClosed, let hello else { return nil }
         return HostRuntimeInfo(buildIdentity: hello.buildIdentity, hostID: hello.hostID, generation: hello.generation, openCodeLaunchRevision: hello.openCodeLaunchRevision, openCodeTabAttentionRevision: hello.openCodeTabAttentionRevision, openCodeNativeTabsRevision: hello.openCodeNativeTabsRevision, openCodeSharedServiceRevision: hello.openCodeSharedServiceRevision, repositoryRevision: hello.repositoryRevision, worktreeRevision: hello.worktreeRevision, openCodeConversationRevision: hello.openCodeConversationRevision, hostLifecycleRevision: hello.hostLifecycleRevision, recordTransferRevision: hello.recordTransferRevision, maintenanceRevision: hello.maintenanceRevision, surfaceLifecycleRevision: hello.surfaceLifecycleRevision, endAndForgetRevision: hello.endAndForgetRevision, claudeRecoveryRevision: hello.claudeRecoveryRevision, claudePermissionRevision: hello.claudePermissionRevision, agentOrchestrationRevision: hello.agentOrchestrationRevision, agentMessagingRevision: hello.agentMessagingRevision, openCodeAutomationsRevision: hello.openCodeAutomationsRevision,
             pinnedAutomationDraftRevision: hello.pinnedAutomationDraftRevision)
@@ -108,16 +116,20 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer {
             do {
                 connection = try HostRPCChannel(paths: try resolvePaths())
                 reconcilesAfterHello = true
-            } catch {
+            } catch let initial as HostEndpointUnavailable {
                 try await ensureService()
                 var opened: HostRPCChannel?
+                var unavailable = initial
                 for _ in 0..<100 {
-                    if let value = try? HostRPCChannel(paths: try resolvePaths()) {
-                        opened = value; break
+                    do {
+                        opened = try HostRPCChannel(paths: try resolvePaths())
+                        break
+                    } catch let error as HostEndpointUnavailable {
+                        unavailable = error
                     }
                     try await Task.sleep(for: .milliseconds(100))
                 }
-                guard let opened else { throw TerminalHostError.launchFailed("The background Host did not start") }
+                guard let opened else { throw unavailable }
                 connection = opened
                 reconcilesAfterHello = false
             }
@@ -160,10 +172,15 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer {
             return connection
         } catch {
             connecting = nil
-            if case TerminalHostError.launchFailed(let reason) = error { connectionProblem = reason }
-            else { connectionProblem = "The background Host is unavailable; saved tasks have not been replaced" }
+            if !Task.isCancelled { connectionProblem = Self.connectionDetail(error) }
             throw error
         }
+    }
+
+    private static func connectionDetail(_ error: any Error) -> String {
+        if case TerminalHostError.launchFailed(let reason) = error { return reason }
+        if let issue = error as? HostLifecycleIssue { return issue.rawValue }
+        return "The background Host is unavailable; saved tasks have not been replaced"
     }
 
     private func request(_ operation: HostRequest.Operation, id: UUID = UUID(), cancellation: OpenCodeTabCancellation? = nil) async throws -> HostResponse {
@@ -1044,19 +1061,28 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer {
         return session
     }
 
-    public func sessions() async -> [TerminalSession] {
+    public func sessions() async -> [TerminalSession] { await readCatalogue().rows }
+
+    /// Return the current read's error with its cached rows instead of making
+    /// the facade infer transport state from a later presentation string.
+    func readCatalogue() async -> HostCatalogueRead {
         do {
             let response = try await request(.list)
-            if case .sessions(let sessions, let more) = response.body { cached = sessions; hasMore = more }
+            guard case .sessions(let sessions, let more) = response.body else {
+                throw TerminalHostError.launchFailed("The app and background Host are incompatible")
+            }
+            guard let info = connectedRuntimeInfo, info.generation == response.generation else {
+                throw TerminalHostError.notRunning
+            }
+            cached = sessions; hasMore = more
             connectionProblem = nil
+            return HostCatalogueRead(rows: sessions, info: info, failure: nil)
         } catch {
             // A cancelled waiter says nothing about the health of a connection
             // another caller owns, so it must not publish a false problem.
-            if !Task.isCancelled, connectionProblem == nil {
-                connectionProblem = "The background Host is unavailable; task state is not yet confirmed"
-            }
+            if !Task.isCancelled { connectionProblem = Self.connectionDetail(error) }
+            return HostCatalogueRead(rows: visibleCatalogue(), info: nil, failure: error)
         }
-        return visibleCatalogue()
     }
 
     private func visibleCatalogue() -> [TerminalSession] {

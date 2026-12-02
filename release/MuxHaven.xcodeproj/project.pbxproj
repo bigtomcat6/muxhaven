@@ -98,6 +98,7 @@
 		B58EE82B6AE92FBD1A347773 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A39597298462F30BC6B719A2 /* ContentView.swift */; };
 		B5C2D10BD7F2496CAC69C3EE /* ConversationPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 385208C4E7F28A402E725790 /* ConversationPage.swift */; };
 		B93392D363B2B2530DE364E3 /* QuickSwitchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 466B96FB41E7FC65F5AFC02A /* QuickSwitchModel.swift */; };
+		B969BDE53776E12AFA55400B /* TerminalPresentationStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05003FDD46FDA77890E00B39 /* TerminalPresentationStatus.swift */; };
 		BC21AC3F867B6DBD20321A49 /* HostServiceCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8B90DD219C5C0BD57065088 /* HostServiceCommand.swift */; };
 		BF4D814C92F1F4A7E293C527 /* FolderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6C4A67119E3FC9F7103F41 /* FolderPicker.swift */; };
 		BF9281853B5872D4BDE308F0 /* ConversationComposerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 013DF93FA97A2CF3C3A3B97C /* ConversationComposerModel.swift */; };
@@ -168,10 +169,11 @@
 		449E06652357456C06C94A3C /* Embed Dependencies */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
-			dstPath = "";
-			dstSubfolderSpec = 7;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
 			files = (
-				6390C385EADE4904C22FB94D /* MuxHaven_MuxHavenMac.bundle in Embed Dependencies */,
+				06FC5ABCC9F35DA0181403F3 /* muxhaven-hook in Embed Dependencies */,
+				C92C02AE6E46EF6F43F397D8 /* muxhaven-agent in Embed Dependencies */,
 			);
 			name = "Embed Dependencies";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -189,11 +191,10 @@
 		C0ECAEE3B221D76AE70C7721 /* Embed Dependencies */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
-			dstPath = Contents/Helpers;
-			dstSubfolderSpec = 1;
+			dstPath = "";
+			dstSubfolderSpec = 7;
 			files = (
-				06FC5ABCC9F35DA0181403F3 /* muxhaven-hook in Embed Dependencies */,
-				C92C02AE6E46EF6F43F397D8 /* muxhaven-agent in Embed Dependencies */,
+				6390C385EADE4904C22FB94D /* MuxHaven_MuxHavenMac.bundle in Embed Dependencies */,
 			);
 			name = "Embed Dependencies";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -216,6 +217,7 @@
 		0173D6413F1E515B0A3F1FD7 /* WorkspaceEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceEditor.swift; sourceTree = "<group>"; };
 		01F9DD364A1CAE605460B5D1 /* lucide-loader-circle.svg */ = {isa = PBXFileReference; path = "lucide-loader-circle.svg"; sourceTree = "<group>"; };
 		0285FD26965D33EB6FA2AEED /* AgentOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentOutput.swift; sourceTree = "<group>"; };
+		05003FDD46FDA77890E00B39 /* TerminalPresentationStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalPresentationStatus.swift; sourceTree = "<group>"; };
 		06FB65B3A6760F1C2E2D8153 /* HostRuntimeSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostRuntimeSettings.swift; sourceTree = "<group>"; };
 		0C0211FFB26ABE87010C67E0 /* StatusIndicatorSpec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusIndicatorSpec.swift; sourceTree = "<group>"; };
 		0CD7EF4F2928CF120E51B429 /* RepositoryReviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryReviewModel.swift; sourceTree = "<group>"; };
@@ -378,6 +380,7 @@
 			children = (
 				544BF8D3C1F0FBF52125D8D0 /* TerminalAttachmentView.swift */,
 				545B7AD87A286AE7A3328A97 /* TerminalPerformanceTrace.swift */,
+				05003FDD46FDA77890E00B39 /* TerminalPresentationStatus.swift */,
 				6FC1DDEE41C079B645D68369 /* TerminalProfile.swift */,
 			);
 			path = Terminal;
@@ -1001,6 +1004,7 @@
 				781C3F4DF098A2154C66FC83 /* Strings.swift in Sources */,
 				DDFEC4057DBBA53424FECB3A /* TerminalAttachmentView.swift in Sources */,
 				8DAAA7548E7779C68F46A392 /* TerminalPerformanceTrace.swift in Sources */,
+				B969BDE53776E12AFA55400B /* TerminalPresentationStatus.swift in Sources */,
 				C85D106B56491D50718064C5 /* TerminalProfile.swift in Sources */,
 				69DE38D7DDA6348135C3E06C /* WorkspaceDeletionSheet.swift in Sources */,
 				D5993DC67176D535C52EC01A /* WorkspaceEditor.swift in Sources */,
