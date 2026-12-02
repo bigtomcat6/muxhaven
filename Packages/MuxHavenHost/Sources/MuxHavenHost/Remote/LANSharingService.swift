@@ -22,25 +22,50 @@ final class LANSharingStopGate: Sendable {
     }
 
     private let state = Mutex(State())
+    /// A stop/retirement attempt that has not resolved yet. It is raised before
+    /// the attempt waits for `state`, so an admission that is already suspended
+    /// cannot start an identity write or store activation once the fence has
+    /// been requested. A refused commit lowers it again.
+    private let closing = Mutex(0)
     private let access: HostAccessCoordinator
 
     init(access: HostAccessCoordinator) { self.access = access }
 
     var isClosed: Bool { state.withLock { $0.closed } }
+    /// A stop or retirement attempt has been requested. The exact commit may
+    /// still be refused; until it resolves, new identity/store writes wait.
+    var isClosing: Bool { closing.withLock { $0 > 0 } }
 
-    func openStore(_ open: () throws -> RemoteAccessStore) rethrows -> RemoteAccessStore? {
+    /// Runs one owned identity/store admission and registers the resulting
+    /// store, all under the same mutex a durable stop/retirement commit takes.
+    /// The exact ownership proof runs immediately before the mutating closure; a
+    /// requested or committed stop refuses before it. `closeWhen` therefore
+    /// either wins entirely before this section or waits for it, so an identity
+    /// renewal or store write can never persist after the commit. `nil` means
+    /// the gate refused and nothing was written.
+    func admitOwnedStore<T>(_ validate: () throws -> Void,
+                            _ operation: () throws -> (value: T, store: RemoteAccessStore?)) rethrows -> T? {
         try state.withLock { state in
-            guard !state.closed, state.store == nil else { return nil }
-            let store = try open()
-            state.store = store
-            return store
+            guard !state.closed, state.store == nil, !isClosingLocked else { return nil }
+            try validate()
+            let result = try operation()
+            if let store = result.store { state.store = store }
+            return result.value
         }
     }
 
     /// Hold the existing peer-effect locks through the commit, in the same
     /// order as frame and input admission (store, then coordinator). Refusal
     /// leaves both gates unchanged; successful closure cannot be reversed.
+    ///
+    /// The `closing` count is raised before waiting for `state`, so an
+    /// admission already suspended before its identity/store mutation sees
+    /// the requested fence. Lock order is always `state` then `closing`; this
+    /// function never holds `closing` while waiting for `state`.
     func closeWhen(_ committed: () -> Bool) {
+        closing.withLock { $0 += 1 }
+        var didClose = false
+        defer { if !didClose { closing.withLock { $0 -= 1 } } }
         state.withLock { state in
             let closed: Bool
             if let store = state.store {
@@ -51,9 +76,12 @@ final class LANSharingStopGate: Sendable {
             if closed {
                 state.closed = true
                 state.store = nil
+                didClose = true
             }
         }
     }
+
+    private var isClosingLocked: Bool { closing.withLock { $0 > 0 } }
 }
 
 /// One managed generation's inbound resources. No listener, pairing invitation
@@ -68,7 +96,18 @@ actor LANSharingService {
     private let ownership: HostServiceOwnership
     private let directory: URL
     private var authorization: LANSharingAuthorization?
+    /// One exact in-flight authorization attempt. Actor reentrancy would
+    /// otherwise let a second request observe and report the first attempt's
+    /// store as its own success.
+    private var authorizationAttempt: UUID?
     private let identityProvider: @Sendable (String) throws -> DeviceTLSIdentity
+    /// Live interface-table confirmation. Isolated tests inject a synthetic
+    /// table; production always validates the exact numeric address via
+    /// `LANListenerBinding(address:port:interface:)`.
+    private let validateBinding: @Sendable (LANSharingPolicy) throws -> Void
+    /// Controlled interleaving seam after the exact attempt reservation and
+    /// before its first asynchronous owner check. Inert in production.
+    private var authorizationBarrierForTesting: (@Sendable () async -> Void)?
     private var policy: LANSharingPolicy
     private var trust: RemoteAccessStore?
     private var identity: DeviceTLSIdentity?
@@ -93,11 +132,23 @@ actor LANSharingService {
         }
     }
 
+    /// The production live-binding proof: the exact numeric address must exist
+    /// on the named interface right now. Durable `selectedBinding()` skips this
+    /// because a restart may precede the interface; admission may not.
+    static func productionValidateBinding(_ policy: LANSharingPolicy) throws {
+        guard let interface = policy.interface, let address = policy.address else {
+            throw LANTLSError.invalidBinding
+        }
+        _ = try LANListenerBinding(address: address, port: policy.port, interface: interface)
+    }
+
     /// Isolated lifecycle tests inject the external identity boundary; enrollment policy,
     /// owner binding and the disabled-by-default decision stay on the production path.
     init(host: PersistentTerminalHost, ownership: HostServiceOwnership, directory: URL,
          authorization: LANSharingAuthorization? = nil,
-         identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity) {
+         identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity,
+         validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
+            = LANSharingService.productionValidateBinding) {
         self.host = host
         self.policyOwner = host.policy
         self.owner = HostReference(hostID: host.hostID, generation: host.generation)
@@ -108,12 +159,21 @@ actor LANSharingService {
         self.authorization = authorization
         self.policy = LANSharingPolicy(namespace: ownership.paths.namespace)
         self.identityProvider = identityProvider
+        self.validateBinding = validateBinding
+    }
+
+    /// Controlled interleaving seam after the exact attempt reservation. Inert in
+    /// production; tests use it to hold one authorization before its first await.
+    func setAuthorizationBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
+        authorizationBarrierForTesting = barrier
     }
 
     func start() async {
         guard !started, !stopGate.isClosed else { return }
         started = true
-        await activate()
+        // Dormant start has no administration caller to report a typed refusal to;
+        // the visible `problem` already keeps the status honest.
+        _ = await activate()
     }
 
     /// The only durable reason a successful authorization leaves LAN access
@@ -125,14 +185,28 @@ actor LANSharingService {
     /// Only the verified Unix owner route calls this. The selected numeric
     /// interface/address must match the durable enabled policy and the live
     /// interface table; the caller never supplies a stale endpoint, the
-    /// directory's active pointer or an old singleton. The check is repeated
-    /// before any namespace resource opens, and no listener is started here.
+    /// directory's active pointer or an old singleton. The exact attempt is
+    /// reserved before its first await, so an overlapping request cannot
+    /// observe and report this attempt's store as its own success. The check
+    /// is repeated before any namespace resource opens, and no listener is
+    /// started here.
     func authorize(_ selection: LANSharingSelection,
                    owner: HostReference) async throws -> LANSharingStatus {
         guard !stopGate.isClosed, authorization == nil else {
             throw DeviceAdministrationError.unavailable
         }
+        guard authorizationAttempt == nil else { throw DeviceAdministrationError.busy }
+        let attempt = UUID()
+        authorizationAttempt = attempt
+        defer { if authorizationAttempt == attempt { authorizationAttempt = nil } }
+        if let authorizationBarrierForTesting { await authorizationBarrierForTesting() }
+        guard !stopGate.isClosed, authorizationAttempt == attempt else {
+            throw DeviceAdministrationError.unavailable
+        }
         try await verifyExecutingOwner()
+        guard !stopGate.isClosed, authorizationAttempt == attempt else {
+            throw DeviceAdministrationError.unavailable
+        }
         guard let policyOwner, owner == self.owner else { throw RemoteControlAccessError.wrongOwner }
         let current = try LANSharingPolicyStore.readExisting(directory: directory,
                                                             namespace: policy.namespace)
@@ -143,69 +217,141 @@ actor LANSharingService {
         // Validate the exact numeric selection against the live interface table.
         // Durable `selectedBinding()` intentionally skips this check because a
         // restart may precede the interface; an explicit authorization may not.
-        _ = try LANListenerBinding(address: selection.address, port: current.port,
-                                   interface: selection.interface)
-        let reopened: DeviceTLSIdentity
-        do { reopened = try identityProvider(policy.namespace) }
-        catch {
-            // Missing/untrusted identity is an availability failure, never a
-            // fabricated or downgraded authorization. Report the typed refusal
-            // and keep the reason visible in status without opening any store.
-            problem = String(describing: error)
-            throw DeviceAdministrationError.unavailable
-        }
-        policy = current
-        authorization = LANSharingAuthorization(owner: self.owner,
+        try validateCurrentBinding(current)
+        let candidate = LANSharingAuthorization(owner: self.owner,
                                                 namespace: policy.namespace,
                                                 build: policyOwner.build)
-        started = true
-        await activate(preflight: (current, reopened))
-        guard problem == nil, trust != nil, gateway != nil else {
+        // The identity load and its possible same-key renewal run only after the
+        // fresh policy and live-binding proof inside `activate`, so a failed
+        // authorization never persists key material or opens a trust tenure.
+        if let failure = await activate(ActivationAttempt(authorization: candidate,
+                                                          policy: current)) {
+            throw failure
+        }
+        // Publish only this attempt's own completed admission. A stop or
+        // superseding owner that resolved during the await leaves the attempt
+        // reserved but unauthorized, and the deferred release keeps a later
+        // explicit attempt possible.
+        guard authorizationAttempt == attempt, !stopGate.isClosed,
+              self.authorization == candidate, trust != nil, gateway != nil else {
             throw DeviceAdministrationError.unavailable
         }
         return status()
     }
 
-    private func activate(preflight: (policy: LANSharingPolicy,
-                                      identity: DeviceTLSIdentity)? = nil) async {
+    private struct ActivationAttempt {
+        let authorization: LANSharingAuthorization
+        let policy: LANSharingPolicy
+    }
+
+    private struct Admission {
+        let identity: DeviceTLSIdentity
+        let binding: LANListenerBinding
+        let store: RemoteAccessStore
+    }
+
+    /// Runs one activation. Returns a typed refusal instead of publishing the
+    /// attempt's authorization; dormant start ignores the result.
+    private func activate(_ attempt: ActivationAttempt? = nil) async -> DeviceAdministrationError? {
         problem = nil
         do {
             // Eligibility is read-only: owner generation, original instance lock
             // and any existing policy file. A Host that is not explicitly opted in
             // must not create the namespace directory, inbound store or tenure.
             try await verifyExecutingOwner()
-            guard !stopGate.isClosed, let host else { return }
+            guard !stopGate.isClosed, !stopGate.isClosing, let host else {
+                return .unavailable
+            }
             try ownership.validateOriginalIdentity()
-            let resolved = try preflight?.policy ?? LANSharingPolicyStore.readExisting(
-                directory: directory, namespace: policy.namespace)
+            // A suspended authorization re-reads the durable policy and the live
+            // numeric binding before store admission. A changed or vanished
+            // selection never opens the namespace store or claims a tenure.
+            let resolved: LANSharingPolicy
+            if let attempt {
+                let latest = try LANSharingPolicyStore.readExisting(
+                    directory: directory, namespace: policy.namespace)
+                guard latest == attempt.policy else { throw DeviceAdministrationError.invalidSelection }
+                resolved = latest
+            } else {
+                resolved = try LANSharingPolicyStore.readExisting(
+                    directory: directory, namespace: policy.namespace)
+            }
             policy = resolved
-            guard let authorization else {
+            guard let authorization = attempt?.authorization ?? authorization else {
                 // No authenticated local enablement caller exists in this build.
                 // Remain dormant instead of opening or transferring any existing
                 // namespace binding.
                 if policy.enabled { problem = Self.unauthorized }
-                return
+                return nil
             }
             try validate(authorization)
-            guard policy.enabled, let binding = try policy.selectedBinding() else { return }
+            guard policy.enabled, (try policy.selectedBinding()) != nil else { return nil }
+            try validateCurrentBinding(policy)
             // Refuse Developer ID / unavailable enrollment before opening the
             // inbound store, so a refused identity leaves no dirty tenure behind.
-            let reopened = try preflight?.identity ?? identityProvider(policy.namespace)
-            guard let bound = try stopGate.openStore({
+            // One held proof covers the identity reopen (including same-key
+            // certificate renewal), the store activation and its stop-gate
+            // registration: a durable stop or retirement commit either happens
+            // entirely before this section or waits for it, so none of these
+            // writes can land under stale ownership. The durable selection is
+            // re-read before identity work and again after it returns,
+            // immediately before the store writes.
+            guard let admitted = try stopGate.admitOwnedStore({
                 try ownership.validateOriginalIdentity()
-                let store = try RemoteAccessStore(directory: directory, expectedHostID: owner.hostID)
+                try requireFreshSelection()
+            }, {
+                let reopened = try identityProvider(policy.namespace)
+                try requireFreshSelection()
+                let store = try RemoteAccessStore(directory: directory,
+                                                  expectedHostID: owner.hostID)
                 guard !store.requiresRecovery else { throw RemoteAccessStoreError.recoveryRequired }
                 try store.verifyOwner(owner.hostID)
-                return store
-            }) else { return }
-            trust = bound
-            identity = reopened
-            gateway = try LANHostGateway(host: host, trust: bound)
-            pairing = PairingCoordinator(identity: reopened, hostID: owner.hostID,
-                                         binding: binding, store: bound)
+                guard let binding = try policy.selectedBinding() else {
+                    throw DeviceAdministrationError.invalidSelection
+                }
+                return (value: Admission(identity: reopened, binding: binding, store: store),
+                        store: store)
+            }) else { return .unavailable }
+            let createdGateway = try LANHostGateway(host: host, trust: admitted.store)
+            let createdPairing = PairingCoordinator(identity: admitted.identity,
+                                                    hostID: owner.hostID,
+                                                    binding: admitted.binding,
+                                                    store: admitted.store)
+            trust = admitted.store
+            identity = admitted.identity
+            gateway = createdGateway
+            pairing = createdPairing
+            self.authorization = authorization
+            started = true
+            return nil
+        } catch let error as DeviceAdministrationError {
+            problem = String(describing: error)
+            return error
         } catch {
             problem = String(describing: error)
+            return .unavailable
         }
+    }
+
+    /// Fresh durable enabled policy and exact live numeric binding, re-proved
+    /// synchronously immediately before identity work and store admission. A
+    /// changed, disabled or vanished selection is a typed refusal that writes
+    /// no store or tenure.
+    private func requireFreshSelection() throws {
+        let current = try LANSharingPolicyStore.readExisting(directory: directory,
+                                                            namespace: policy.namespace)
+        guard current == policy, current.enabled,
+              (try current.selectedBinding()) != nil else {
+            throw DeviceAdministrationError.invalidSelection
+        }
+        try validateCurrentBinding(current)
+    }
+
+    /// Runs the live numeric-address proof, keeping a vanished interface a typed
+    /// availability refusal rather than a stale selection.
+    private func validateCurrentBinding(_ policy: LANSharingPolicy) throws {
+        do { try validateBinding(policy) }
+        catch { throw DeviceAdministrationError.unavailable }
     }
 
     nonisolated func fenceInboundAdmission() {

@@ -51,7 +51,7 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
     public func lanSharingStatus(for owner: HostReference) async throws -> LANSharingStatus {
         let response = try await deviceAccessAdministration(.lanSharingStatus, owner: owner)
         guard case .lanSharing(let status) = response.body else {
-            throw DeviceAdministrationError.unsupported
+            throw DeviceAdministrationError.unavailable
         }
         return status
     }
@@ -65,14 +65,17 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
             .authorizeLANSharing(LANSharingSelection(interface: interface, address: address)),
             owner: owner)
         guard case .lanSharing(let status) = response.body else {
-            throw DeviceAdministrationError.unsupported
+            throw DeviceAdministrationError.unavailable
         }
         return status
     }
 
     /// Additive administration seam. It requires both the existing control
     /// revision and the new administration revision; a Host advertising only
-    /// revision 1 never receives one of these frames.
+    /// revision 1 never receives one of these frames. After the negotiated
+    /// request, a typed administration or control refusal is rethrown
+    /// unchanged and an ordinary Host failure keeps its existing failure
+    /// surface; `.unsupported` is reserved for the pre-send revision guard.
     private func deviceAccessAdministration(_ operation: DeviceAdministrationOperation,
                                             owner: HostReference) async throws -> HostResponse {
         let channel = try await connected()
@@ -83,15 +86,17 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
         guard owner.hostID == hello.hostID, owner.generation == hello.generation else {
             throw RemoteControlAccessError.wrongOwner
         }
+        let expected = hello.generation
         let response = try await channel.request(HostRequest(
-            generation: hello.generation,
+            generation: expected,
             operation: .deviceAdministration(operation)))
-        guard response.generation == hello.generation else {
+        guard response.generation == expected else {
             channel.close()
             throw RemoteControlAccessError.stale
         }
         if case .deviceAccessFailure(let error) = response.body { throw error }
         if case .controlFailure(let error) = response.body { throw error }
+        if case .failure(let error) = response.body { throw error }
         return response
     }
 

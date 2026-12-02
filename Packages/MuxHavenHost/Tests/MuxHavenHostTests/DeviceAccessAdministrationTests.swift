@@ -160,5 +160,124 @@ struct DeviceAccessAdministrationTests {
         await client.disconnect()
         await f.finish()
     }
+
+    /// A negotiated Host that rejects the request with an ordinary Host failure
+    /// must keep that failure honest; it is not reported as the pre-negotiation
+    /// `.unsupported` refusal. The typed administration refusal stays typed.
+    @Test func negotiatedOrdinaryFailureIsNotReportedAsUnsupported() async throws {
+        let ordinary = try SyntheticAdministrationServer(
+            body: .failure(.launchFailed("The background Host operation is unavailable")))
+        defer { ordinary.stop() }
+        let client = RemoteTerminalHost(paths: ordinary.paths)
+        _ = await client.sessions()
+        let info = try #require(await client.runtimeInfo())
+        #expect(info.supportsDeviceAccessAdministration)
+        let owner = try #require(info.hostID.flatMap { hostID in
+            info.generation.map { HostReference(hostID: hostID, generation: $0) }
+        })
+        do {
+            _ = try await client.lanSharingStatus(for: owner)
+            Issue.record("An ordinary Host failure was reported as success")
+        } catch let error as TerminalHostError {
+            #expect(error == .launchFailed("The background Host operation is unavailable"))
+        } catch {
+            Issue.record("Ordinary Host failure was remapped: \(error)")
+        }
+        #expect(ordinary.administrationFrames == 1)
+        await client.disconnect()
+
+        let typed = try SyntheticAdministrationServer(body: .deviceAccessFailure(.invalidSelection))
+        defer { typed.stop() }
+        let typedClient = RemoteTerminalHost(paths: typed.paths)
+        _ = await typedClient.sessions()
+        let typedInfo = try #require(await typedClient.runtimeInfo())
+        let typedOwner = try #require(typedInfo.hostID.flatMap { hostID in
+            typedInfo.generation.map { HostReference(hostID: hostID, generation: $0) }
+        })
+        do {
+            _ = try await typedClient.authorizeLANSharing(
+                interface: "lo0", address: "127.0.0.1", for: typedOwner)
+            Issue.record("A typed administration refusal was reported as success")
+        } catch let error as DeviceAdministrationError {
+            #expect(error == .invalidSelection)
+        } catch {
+            Issue.record("Typed administration refusal was remapped: \(error)")
+        }
+        #expect(typed.administrationFrames == 1)
+        await typedClient.disconnect()
+    }
+}
+
+/// Test-only verified-Unix Host boundary. It advertises the administration
+/// revision and answers the device administration frame with one controlled
+/// body; it starts no service, store or identity.
+private final class SyntheticAdministrationServer: @unchecked Sendable {
+    let paths: HostServicePaths
+    private let body: HostResponse.Body
+    private let hostID = UUID()
+    private let generation = UUID()
+    private let listener: Int32
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var parsedFrames = 0
+
+    var administrationFrames: Int { lock.withLock { parsedFrames } }
+
+    init(body: HostResponse.Body) throws {
+        self.body = body
+        paths = try HostServicePaths(namespace: "test.admin." + UUID().uuidString,
+                                     base: URL(fileURLWithPath: "/private/tmp"))
+        listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listener >= 0 else { throw POSIXError(.EIO) }
+        var address = try hostSocketAddress(paths.socket)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, chmod(paths.socket.path, 0o600) == 0, listen(listener, 1) == 0 else {
+            Darwin.close(listener)
+            throw POSIXError(.EIO)
+        }
+        group.enter()
+        Thread.detachNewThread { [self] in
+            defer { group.leave() }
+            let fd = accept(listener, nil, nil)
+            guard fd >= 0 else { return }
+            let peer = HostSocketConnection(descriptor: fd, maxReceived: 1_048_576)
+            peer.start(onFrame: { [weak self, weak peer] data in
+                guard let self, let peer else { return }
+                do {
+                    let request = try JSONDecoder().decode(HostRequest.self, from: data)
+                    let response: HostResponse
+                    switch request.operation {
+                    case .hello:
+                        response = HostResponse(id: request.id, generation: generation,
+                                                body: .hello(HostHello(
+                                                    version: HostHello.version, hostID: hostID,
+                                                    generation: generation,
+                                                    deviceAccessRevision: 1,
+                                                    deviceAccessAdministrationRevision: 1)))
+                    case .list:
+                        response = HostResponse(id: request.id, generation: generation,
+                                                body: .sessions([], false))
+                    case .deviceAdministration:
+                        lock.withLock { parsedFrames += 1 }
+                        response = HostResponse(id: request.id, generation: generation, body: body)
+                    default:
+                        response = HostResponse(id: request.id, generation: generation, body: .ok)
+                    }
+                    try peer.send(response)
+                } catch { peer.close() }
+            }, onClose: {})
+        }
+    }
+
+    func stop() {
+        _ = shutdown(listener, SHUT_RDWR)
+        group.wait()
+        Darwin.close(listener)
+        try? FileManager.default.removeItem(at: paths.directory)
+    }
 }
 #endif

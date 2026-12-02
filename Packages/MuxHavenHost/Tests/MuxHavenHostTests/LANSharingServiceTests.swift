@@ -39,7 +39,9 @@ struct LANSharingServiceTests {
 
         init(authorize: Bool = false,
              identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity
-                = { _ in throw DeviceIdentityError.signedProductionACLUnverified }) throws {
+                = { _ in throw DeviceIdentityError.signedProductionACLUnverified },
+             validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
+                = LANSharingService.productionValidateBinding) throws {
             root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
                 .appendingPathComponent("mh-lan-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
@@ -63,7 +65,16 @@ struct LANSharingServiceTests {
                                               generation: generation, policy: policy)
             service = LANSharingService(host: host, ownership: ownership, directory: remote,
                                         authorization: authorize ? authorization : nil,
-                                        identityProvider: identityProvider)
+                                        identityProvider: identityProvider,
+                                        validateBinding: validateBinding)
+        }
+
+        /// Live-binding proof for this fixture's exact loopback selection. Tests
+        /// that do not model interface churn use the production proof.
+        static func loopbackBinding(_ policy: LANSharingPolicy) throws {
+            guard policy.interface == "lo0" && policy.address == "127.0.0.1" else {
+                throw LANTLSError.invalidBinding
+            }
         }
 
         func publish() async throws {
@@ -403,13 +414,16 @@ struct LANSharingServiceTests {
         await f.finish()
     }
 
-    @Test func retirementWhileAuthorizedStartIsReopeningIdentityNeverClaimsTenure() async throws {
+    /// The identity boundary now runs under the durable stop/retirement gate, so a
+    /// retirement commit cannot complete while that synchronous write is in flight.
+    /// The test proves the wait is real (retirement stays suspended at its post-receipt
+    /// barrier) and that no tenure is claimed either way; it never waits for the
+    /// receipt while still holding the identity barrier.
+    @Test func retirementCannotCommitAcrossASuspendedIdentityWrite() async throws {
         let identity = try Self.syntheticIdentity()
-        let f = try Fixture()
+        let f = try Fixture(validateBinding: Fixture.loopbackBinding)
         try await f.publish()
         try f.enablePolicy()
-        let (identityEntered, identityReached) = AsyncStream<Void>.makeStream()
-        let releaseIdentity = DispatchSemaphore(value: 0)
         let (receiptEntered, receiptReached) = AsyncStream<Void>.makeStream()
         let (releaseReceipt, finishRetirement) = AsyncStream<Void>.makeStream()
         await f.host.setManagedRetirementPostReceiptBarrierForTesting {
@@ -417,30 +431,27 @@ struct LANSharingServiceTests {
             var finish = releaseReceipt.makeAsyncIterator()
             _ = await finish.next()
         }
-
-        let startup = Task {
-            await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
-                                                   authorization: f.authorization) { _ in
-                identityReached.yield(())
-                guard releaseIdentity.wait(timeout: .now() + .seconds(10)) == .success else {
-                    Issue.record("Timed out waiting for the retirement receipt")
-                    throw DeviceIdentityError.invalidEnrollmentEvidence
-                }
-                return identity
-            }
-        }
-        var identityArrival = identityEntered.makeAsyncIterator()
-        _ = await identityArrival.next()
         let retirement = Task {
-            defer { receiptReached.finish() }
-            return try await f.host.prepareRetirement(expected: f.authorization.owner)
+            try await f.host.prepareRetirement(expected: f.authorization.owner)
         }
         var receiptArrival = receiptEntered.makeAsyncIterator()
-        let atReceipt = await receiptArrival.next() != nil
-        releaseIdentity.signal()
-        await startup.value
-        #expect(atReceipt)
+        #expect(await receiptArrival.next() != nil)
+        // The durable receipt is committed here; a later authorization must not
+        // start identity work or open a store for this retiring generation.
+        let identityLoads = Mutex(0)
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               authorization: f.authorization,
+                                               identityProvider: { _ in
+            identityLoads.withLock { $0 += 1 }
+            return identity
+        })
+        await #expect(throws: (any Error).self) {
+            _ = try await f.host.authorizeLANSharing(
+                LANSharingSelection(interface: "lo0", address: "127.0.0.1"))
+        }
+        #expect(identityLoads.withLock { $0 } == 0)
         #expect(!f.hasNamespaceStore)
+        #expect(await f.host.lanSharingForTesting?.trustForTesting() == nil)
         finishRetirement.finish()
         _ = try await retirement.value
         #expect(!f.hasNamespaceStore)
@@ -478,6 +489,236 @@ struct LANSharingServiceTests {
         #expect(!(await f.host.lanSharingClosedForTesting))
         #expect(try trust.isTrustedInbound(device))
         await f.finish()
+    }
+
+    // MARK: - Explicit authorization attempts
+
+    /// One reserved attempt owns the authorization. A second overlapping request
+    /// must be refused instead of observing the first attempt's store and
+    /// reporting it as its own success.
+    @Test func overlappingAuthorizationReportsNoForeignSuccess() async throws {
+        let identity = try Self.syntheticIdentity()
+        let f = try Fixture(validateBinding: Fixture.loopbackBinding)
+        try await f.publish()
+        try f.enablePolicy()
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               identityProvider: { _ in identity })
+        let service = try #require(await f.host.lanSharingForTesting)
+        let (barrierStream, barrier) = AsyncStream<Void>.makeStream()
+        let (releaseStream, release) = AsyncStream<Void>.makeStream()
+        let arrivals = Mutex(0)
+        await service.setAuthorizationBarrierForTesting {
+            // Hold only the first request; an overlapping request must be
+            // refused by its own reservation, not join this suspension.
+            let arrival = arrivals.withLock { value -> Int in value += 1; return value }
+            guard arrival == 1 else { return }
+            barrier.yield(())
+            var iterator = releaseStream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        let selection = LANSharingSelection(interface: "lo0", address: "127.0.0.1")
+        let first = Task {
+            try await service.authorize(selection, owner: f.authorization.owner)
+        }
+        var arrival = barrierStream.makeAsyncIterator()
+        _ = await arrival.next()
+
+        await #expect(throws: DeviceAdministrationError.busy) {
+            _ = try await service.authorize(selection, owner: f.authorization.owner)
+        }
+        #expect(!f.hasNamespaceStore)
+        #expect(await service.trustForTesting() == nil)
+
+        release.yield(())
+        let status = try await first.value
+        #expect(status.availability == .unavailable)
+        #expect(status.problem == "LAN listener start is disabled in this build")
+        #expect(f.hasNamespaceStore)
+        #expect(await service.trustForTesting() != nil)
+        await f.finish()
+    }
+
+    /// A committed stop while the attempt is suspended must refuse without
+    /// publishing authorization, loading/renewing identity or opening tenure.
+    @Test func stopWhileAuthorizationSuspendsLoadsNoIdentityOrStore() async throws {
+        let f = try Fixture(validateBinding: Fixture.loopbackBinding)
+        try await f.publish()
+        try f.enablePolicy()
+        let identityLoads = Mutex(0)
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               identityProvider: { _ in
+            identityLoads.withLock { $0 += 1 }
+            throw DeviceIdentityError.signedProductionACLUnverified
+        })
+        let service = try #require(await f.host.lanSharingForTesting)
+        let (barrierStream, barrier) = AsyncStream<Void>.makeStream()
+        let (releaseStream, release) = AsyncStream<Void>.makeStream()
+        await service.setAuthorizationBarrierForTesting {
+            barrier.yield(())
+            var iterator = releaseStream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        let selection = LANSharingSelection(interface: "lo0", address: "127.0.0.1")
+        let attempt = Task {
+            try await service.authorize(selection, owner: f.authorization.owner)
+        }
+        var arrival = barrierStream.makeAsyncIterator()
+        _ = await arrival.next()
+
+        await service.stop()
+        release.yield(())
+
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await attempt.value
+        }
+        #expect(f.hasNamespaceStore == false)
+        #expect(await service.trustForTesting() == nil)
+        #expect(await service.gateway == nil)
+        #expect(identityLoads.withLock { $0 } == 0)
+        let status = await service.status()
+        // A committed stop is an availability refusal, not a silent disabled state.
+        #expect(status.availability == .unavailable)
+        #expect(status.deviceID == nil)
+        await f.finish()
+    }
+
+    /// A failed attempt publishes no authorization, so the same exact selection
+    /// remains retryable and the retry owns the resulting store.
+    @Test func failedAuthorizationLeavesRetryPossible() async throws {
+        let identity = try Self.syntheticIdentity()
+        let attempts = Mutex(0)
+        let f = try Fixture(validateBinding: Fixture.loopbackBinding)
+        try await f.publish()
+        try f.enablePolicy()
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote) { _ in
+            let attempt = attempts.withLock { value -> Int in value += 1; return value }
+            guard attempt > 1 else { throw DeviceIdentityError.signedProductionACLUnverified }
+            return identity
+        }
+        let service = try #require(await f.host.lanSharingForTesting)
+        let selection = LANSharingSelection(interface: "lo0", address: "127.0.0.1")
+
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await service.authorize(selection, owner: f.authorization.owner)
+        }
+        #expect(!f.hasNamespaceStore)
+        #expect(await service.trustForTesting() == nil)
+        #expect(await service.status().availability == .unavailable)
+        #expect(await service.status().deviceID == nil)
+
+        let status = try await service.authorize(selection, owner: f.authorization.owner)
+        #expect(status.availability == .unavailable)
+        #expect(status.problem == "LAN listener start is disabled in this build")
+        #expect(status.deviceID == identity.deviceID)
+        #expect(f.hasNamespaceStore)
+        #expect(await service.trustForTesting() != nil)
+        await f.finish()
+    }
+
+    /// The interface disappears while identity work is suspended. The preflight
+    /// proof no longer holds, so admission must not open the namespace store.
+    @Test func changedLiveBindingAfterPreflightWritesNoStore() async throws {
+        let identity = try Self.syntheticIdentity()
+        let available = Mutex(true)
+        let liveBinding: @Sendable (LANSharingPolicy) throws -> Void = { _ in
+            guard available.withLock({ $0 }) else { throw LANTLSError.interfaceUnavailable }
+        }
+        let f = try Fixture(validateBinding: liveBinding)
+        try await f.publish()
+        try f.enablePolicy()
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               identityProvider: { _ in
+            // The exact live address vanished between preflight and identity reopen.
+            available.withLock { $0 = false }
+            return identity
+        }, validateBinding: liveBinding)
+        let service = try #require(await f.host.lanSharingForTesting)
+
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await service.authorize(
+                LANSharingSelection(interface: "lo0", address: "127.0.0.1"),
+                owner: f.authorization.owner)
+        }
+        #expect(!f.hasNamespaceStore)
+        #expect(await service.trustForTesting() == nil)
+        #expect(await service.gateway == nil)
+        await f.finish()
+    }
+
+    /// The durable opt-in is disabled while identity work is suspended. Store
+    /// admission must re-read policy and refuse instead of trusting preflight.
+    @Test func changedEnabledPolicyAfterPreflightWritesNoStore() async throws {
+        let identity = try Self.syntheticIdentity()
+        let f = try Fixture(validateBinding: Fixture.loopbackBinding)
+        try await f.publish()
+        try f.enablePolicy()
+        await f.host.startLANSharingForTesting(ownership: f.ownership, directory: f.remote,
+                                               identityProvider: { [remote = f.remote, namespace = f.ownership.paths.namespace] _ in
+            let store = try LANSharingPolicyStore(directory: remote, namespace: namespace)
+            var value = try store.read()
+            value.enabled = false
+            try store.write(value)
+            return identity
+        }, validateBinding: Fixture.loopbackBinding)
+        let service = try #require(await f.host.lanSharingForTesting)
+
+        await #expect(throws: DeviceAdministrationError.invalidSelection) {
+            _ = try await service.authorize(
+                LANSharingSelection(interface: "lo0", address: "127.0.0.1"),
+                owner: f.authorization.owner)
+        }
+        #expect(!f.hasNamespaceStore)
+        #expect(await service.trustForTesting() == nil)
+        #expect(await service.gateway == nil)
+        await f.finish()
+    }
+
+    /// The identity boundary is synchronous and runs under the same gate mutex
+    /// as the durable stop/retirement commit. A refused commit must leave that
+    /// admission usable, and a committed fence must refuse it before Keychain or
+    /// directory work starts.
+    @Test func identityAdmissionSharesTheDurableStopGate() async throws {
+        let access = HostAccessCoordinator(owner: HostReference(hostID: UUID(), generation: UUID()))
+        let gate = LANSharingStopGate(access: access)
+        let mutations = Mutex(0)
+
+        // A refused stop leaves both gates exactly as they were.
+        gate.closeWhen { false }
+        #expect(!gate.isClosed)
+        #expect(!gate.isClosing)
+        let allowed = gate.admitOwnedStore({}) {
+            mutations.withLock { $0 += 1 }
+            return (value: true, store: nil)
+        }
+        #expect(allowed == true)
+
+        // A committed stop is irreversible: identity work is refused, not run
+        // under stale ownership.
+        gate.closeWhen { true }
+        #expect(gate.isClosed)
+        let refused = gate.admitOwnedStore({}) {
+            mutations.withLock { $0 += 1 }
+            return (value: true, store: nil)
+        }
+        #expect(refused == nil)
+        #expect(mutations.withLock { $0 } == 1)
+    }
+
+    /// The ownership validator runs inside the same gate immediately before the
+    /// identity operation, so a stale original lock refuses renewal instead of
+    /// persisting under it.
+    @Test func identityAdmissionRequiresFreshOwnershipProof() throws {
+        let access = HostAccessCoordinator(owner: HostReference(hostID: UUID(), generation: UUID()))
+        let gate = LANSharingStopGate(access: access)
+        let mutations = Mutex(0)
+        struct StaleOwnership: Error {}
+        #expect(throws: StaleOwnership.self) {
+            _ = try gate.admitOwnedStore({ throw StaleOwnership() }) {
+                mutations.withLock { $0 += 1 }
+                return (value: true, store: nil)
+            }
+        }
+        #expect(mutations.withLock { $0 } == 0)
     }
 }
 #endif

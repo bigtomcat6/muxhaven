@@ -150,11 +150,14 @@ public actor PersistentTerminalHost: TerminalHost {
     /// be exercised end to end. Production has no such caller and stays dormant.
     func startLANSharingForTesting(ownership: HostServiceOwnership, directory: URL,
                                    authorization: LANSharingAuthorization? = nil,
-                                   identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity) async {
+                                   identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity,
+                                   validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
+                                      = LANSharingService.productionValidateBinding) async {
         guard policy != nil, !stopped, !lanStopGate.isClosed, lanSharing == nil else { return }
         let service = LANSharingService(host: self, ownership: ownership, directory: directory,
                                         authorization: authorization,
-                                        identityProvider: identityProvider)
+                                        identityProvider: identityProvider,
+                                        validateBinding: validateBinding)
         lanSharing = service
         await service.start()
         if stopped || lanStopGate.isClosed {
