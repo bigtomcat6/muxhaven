@@ -78,6 +78,7 @@ func fixtureRecoveryEnvironment(home: URL) -> [String: String] {
 func fixtureLaunchEnvironment(home: URL) -> [String: String] {
     ["HOME": home.path, "ZDOTDIR": home.path,
      "PATH": home.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
+     "BASH_ENV": "", "ENV": "",
      "TERM": "xterm-256color"]
 }
 
@@ -261,16 +262,18 @@ struct OpenCodeLegacyRecoveryTests {
         }
     }
 
-    @Test(arguments: [false, true])
+    @Test(RecoveryShellIsolation(), arguments: [false, true])
     func executableDiscoveryFailureHasARecoveryCategory(shellFails: Bool) async throws {
         let fixture = try RecoveryHistoryFixture(""); defer { fixture.remove() }
         // A private login-shell home cannot find a harness, without consulting global settings.
         try installLoginShellStartup(shellFails ? "exit 4\n" : "PATH=/nonexistent\n",
                                      in: fixture.directory)
         let issue: OpenCodeRecoveryIssue = shellFails ? .discoveryUnavailable : .openCodeUnavailable
-        let validate = fixtureRecoveryValidation(home: fixture.directory)
+        // Use the public validator: the isolated child controls HOME and PATH,
+        // so this also checks the production account shell and base environment
+        // selection instead of the fixture's injected /bin/bash environment.
         await #expect(throws: TerminalHostError.launchFailed(issue.rawValue)) {
-            try await validate(fixture.target("ses-root"), nil)
+            try await PersistentTerminalHost.validateNativeRecovery(fixture.target("ses-root"), nil)
         }
     }
 }

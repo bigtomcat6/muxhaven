@@ -1488,7 +1488,7 @@ struct HostRecordUpgradeCoordinatorTests {
         await fixture.shutdown()
     }
 
-    @Test func retainedRecoveryAcceptsReviewedParentRootAndConfigurationRepair() async throws {
+    @Test(RecoveryShellIsolation()) func retainedRecoveryAcceptsReviewedParentRootAndConfigurationRepair() async throws {
         let history = try RecoveryHistoryFixture("""
         INSERT INTO session VALUES('ses-child','ses-root','project','$DIRECTORY');
         INSERT INTO session VALUES('ses-root',NULL,'project','$DIRECTORY');

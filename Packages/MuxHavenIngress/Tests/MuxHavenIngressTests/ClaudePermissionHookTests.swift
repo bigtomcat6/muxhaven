@@ -283,6 +283,9 @@ struct ClaudePermissionHookTests {
         let payload = Data((#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":""#
             + String(repeating: "x", count: 47_000) + #""}}"#).utf8)
 
+        // The payload arrives, but EOF is withheld for the whole admission
+        // window. No bytes may be forwarded before EOF, and the helper must end
+        // the wait at its own deadline rather than wait for more stdin.
         let start = ContinuousClock.now
         let child = try startHook(input: payload, environment: environment, leaveStdinOpen: true)
         // The child is reaped by finishHook; this only releases the parent's
@@ -303,10 +306,10 @@ struct ClaudePermissionHookTests {
                 "An unfinished stdin must consume the admission deadline, not return early")
     }
 
-    /// A large stdin delivered as one write with an immediate EOF must still be
-    /// forwarded whole to the legacy status socket before failing open. EOF is
-    /// queued with the payload, so this fixture does not race the helper's
-    /// monotonic admission clock or depend on the watchdog.
+    /// A large stdin delivered with an immediate EOF must still be forwarded
+    /// whole to the legacy status socket before failing open. EOF is queued with
+    /// the payload, so this fixture does not race the helper's monotonic
+    /// admission clock or depend on the watchdog.
     @Test func largeStdinForwardsTheWholeEnvelopeBeforeFailOpen() throws {
         let runtime = try makeRuntime()
         defer { cleanup(runtime) }
@@ -747,6 +750,8 @@ struct ClaudePermissionHookTests {
         var one: Int32 = 1
         _ = setsockopt(inputPair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
         do {
+            // Deliver the request before deciding about EOF: a fixture that keeps
+            // stdin open still exercises a real unanswered payload, not an idle one.
             try SocketSandbox.writeAll(input, to: inputPair[0])
             if leaveStdinOpen {
                 // The fixture keeps stdin open so the helper's admission deadline,
