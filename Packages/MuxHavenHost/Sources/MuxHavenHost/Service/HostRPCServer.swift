@@ -409,6 +409,7 @@ private actor HostRPCEngine {
                                       openCodeAutomationsRevision: runtime?.openCodeAutomationsRevision,
                                       pinnedAutomationDraftRevision: runtime?.pinnedAutomationDraftRevision,
                                       deviceAccessRevision: deviceAccessEnabled ? 1 : nil,
+                                      deviceAccessAdministrationRevision: deviceAccessEnabled ? 1 : nil,
                                       buildIdentity: buildIdentity)), to: client, request: request.id)
                 return
             }
@@ -813,6 +814,15 @@ private actor HostRPCEngine {
                 reply(.failure(legacyControlFailure(error)), to: client,
                       request: request.id)
             }
+        } catch let error as DeviceAdministrationError {
+            // Additive administration refusal. Only the negotiated owner route
+            // sends these frames, so the typed body cannot reach an old client.
+            if case .deviceAdministration = request.operation {
+                reply(.deviceAccessFailure(error), to: client, request: request.id)
+            } else {
+                reply(.failure(.launchFailed("The background Host operation is unavailable")),
+                      to: client, request: request.id)
+            }
         } catch {
             if case TerminalHostError.notRunning = error {
                 let context = request.operation.failureContext
@@ -948,6 +958,18 @@ private actor HostRPCEngine {
         case .reclaimControl(let terminal):
             try await access.reclaim(terminalID: terminal, owner: owner)
             reply(.ok, to: client, request: request)
+        case .lanSharingStatus:
+            // Read-only: this must not construct the service, open the namespace
+            // inbound store or activate identity. A missing prerequisite is
+            // reported as unavailable rather than creating it.
+            reply(.lanSharing(await host.lanSharingStatus()),
+                  to: client, request: request, snapshot: true)
+        case .authorizeLANSharing(let selection):
+            // The request generation and verified Unix peer were checked above.
+            // The service repeats exact executing-generation, durable policy,
+            // live numeric-address and trusted-identity checks before mutating.
+            reply(.lanSharing(try await host.authorizeLANSharing(selection)),
+                  to: client, request: request)
         }
     }
 

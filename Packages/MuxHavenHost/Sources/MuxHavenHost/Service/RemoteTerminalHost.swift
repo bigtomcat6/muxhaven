@@ -9,7 +9,8 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
         guard let channel, !channel.isClosed, let hello else { return nil }
         return HostRuntimeInfo(buildIdentity: hello.buildIdentity, hostID: hello.hostID, generation: hello.generation, openCodeLaunchRevision: hello.openCodeLaunchRevision, openCodeTabAttentionRevision: hello.openCodeTabAttentionRevision, openCodeNativeTabsRevision: hello.openCodeNativeTabsRevision, openCodeSharedServiceRevision: hello.openCodeSharedServiceRevision, repositoryRevision: hello.repositoryRevision, worktreeRevision: hello.worktreeRevision, openCodeConversationRevision: hello.openCodeConversationRevision, hostLifecycleRevision: hello.hostLifecycleRevision, recordTransferRevision: hello.recordTransferRevision, maintenanceRevision: hello.maintenanceRevision, surfaceLifecycleRevision: hello.surfaceLifecycleRevision, endAndForgetRevision: hello.endAndForgetRevision, claudeRecoveryRevision: hello.claudeRecoveryRevision, claudePermissionRevision: hello.claudePermissionRevision, agentMessagingRevision: hello.agentMessagingRevision, openCodeAutomationsRevision: hello.openCodeAutomationsRevision,
             pinnedAutomationDraftRevision: hello.pinnedAutomationDraftRevision,
-            deviceAccessRevision: hello.deviceAccessRevision)
+            deviceAccessRevision: hello.deviceAccessRevision,
+            deviceAccessAdministrationRevision: hello.deviceAccessAdministrationRevision)
     }
 
     public func remoteControlStatus(for owner: HostReference) async throws -> RemoteControlStatus {
@@ -42,6 +43,56 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
         let response = try await controlAdministration(
             .reclaimControl(terminal.terminalID), owner: terminal.host)
         guard case .ok = response.body else { throw RemoteControlAccessError.stale }
+    }
+
+    /// Read-only LAN sharing status for the exact connected Host generation.
+    /// It creates no store and activates nothing; an older Host without the
+    /// additive revision is refused before any frame is sent.
+    public func lanSharingStatus(for owner: HostReference) async throws -> LANSharingStatus {
+        let response = try await deviceAccessAdministration(.lanSharingStatus, owner: owner)
+        guard case .lanSharing(let status) = response.body else {
+            throw DeviceAdministrationError.unsupported
+        }
+        return status
+    }
+
+    /// Explicit local-owner sharing authorization for one numeric selection.
+    /// The exact sender is rechecked after connection and before mutation, and
+    /// the Host alone revalidates the running generation and live address.
+    public func authorizeLANSharing(interface: String, address: String,
+                                    for owner: HostReference) async throws -> LANSharingStatus {
+        let response = try await deviceAccessAdministration(
+            .authorizeLANSharing(LANSharingSelection(interface: interface, address: address)),
+            owner: owner)
+        guard case .lanSharing(let status) = response.body else {
+            throw DeviceAdministrationError.unsupported
+        }
+        return status
+    }
+
+    /// Additive administration seam. It requires both the existing control
+    /// revision and the new administration revision; a Host advertising only
+    /// revision 1 never receives one of these frames.
+    private func deviceAccessAdministration(_ operation: DeviceAdministrationOperation,
+                                            owner: HostReference) async throws -> HostResponse {
+        let channel = try await connected()
+        guard channel === self.channel, let hello,
+              hello.supportsDeviceAccessAdministration else {
+            throw DeviceAdministrationError.unsupported
+        }
+        guard owner.hostID == hello.hostID, owner.generation == hello.generation else {
+            throw RemoteControlAccessError.wrongOwner
+        }
+        let response = try await channel.request(HostRequest(
+            generation: hello.generation,
+            operation: .deviceAdministration(operation)))
+        guard response.generation == hello.generation else {
+            channel.close()
+            throw RemoteControlAccessError.stale
+        }
+        if case .deviceAccessFailure(let error) = response.body { throw error }
+        if case .controlFailure(let error) = response.body { throw error }
+        return response
     }
 
     /// Never transmits an administration frame before both peers negotiated

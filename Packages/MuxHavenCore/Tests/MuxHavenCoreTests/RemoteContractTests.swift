@@ -143,16 +143,33 @@ struct RemoteContractTests {
         let old = HostRuntimeInfo(buildIdentity: nil, hostID: hostID, generation: generation)
         let oldObject = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
         #expect(oldObject["deviceAccessRevision"] == nil)
+        #expect(oldObject["deviceAccessAdministrationRevision"] == nil)
         let decodedOld = try JSONDecoder().decode(HostRuntimeInfo.self, from: JSONEncoder().encode(old))
         #expect(decodedOld.hostID == hostID && decodedOld.generation == generation)
         #expect(!decodedOld.supportsDeviceAccess)
+        #expect(!decodedOld.supportsDeviceAccessAdministration)
         let current = HostRuntimeInfo(buildIdentity: nil, hostID: hostID, generation: generation, deviceAccessRevision: 1)
         #expect(current.supportsDeviceAccess)
-        let decodedCurrent = try JSONDecoder().decode(HostRuntimeInfo.self, from: JSONEncoder().encode(current))
-        #expect(decodedCurrent.supportsDeviceAccess)
+        #expect(!current.supportsDeviceAccessAdministration)
+        // The additive administration revision requires the existing control
+        // revision and exactly revision 1; a future or lone value stays closed.
+        let administrationOnly = HostRuntimeInfo(
+            buildIdentity: nil, hostID: hostID, generation: generation,
+            deviceAccessAdministrationRevision: 1)
+        #expect(!administrationOnly.supportsDeviceAccessAdministration)
+        let withAdministration = HostRuntimeInfo(
+            buildIdentity: nil, hostID: hostID, generation: generation,
+            deviceAccessRevision: 1, deviceAccessAdministrationRevision: 1)
+        #expect(withAdministration.supportsDeviceAccessAdministration)
+        let futureAdministration = HostRuntimeInfo(
+            buildIdentity: nil, hostID: hostID, generation: generation,
+            deviceAccessRevision: 1, deviceAccessAdministrationRevision: 2)
+        #expect(!futureAdministration.supportsDeviceAccessAdministration)
+        let decodedCurrent = try JSONDecoder().decode(HostRuntimeInfo.self, from: JSONEncoder().encode(withAdministration))
+        #expect(decodedCurrent.supportsDeviceAccessAdministration)
         // An older client ignores the optional field rather than rejecting the hello.
         struct LegacyHostInfo: Decodable { let hostID: UUID?; let generation: UUID? }
-        let legacy = try JSONDecoder().decode(LegacyHostInfo.self, from: JSONEncoder().encode(current))
+        let legacy = try JSONDecoder().decode(LegacyHostInfo.self, from: JSONEncoder().encode(withAdministration))
         #expect(legacy.hostID == hostID && legacy.generation == generation)
     }
 

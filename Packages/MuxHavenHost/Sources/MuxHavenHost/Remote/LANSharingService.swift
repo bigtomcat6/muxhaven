@@ -67,7 +67,7 @@ actor LANSharingService {
     private let access: HostAccessCoordinator
     private let ownership: HostServiceOwnership
     private let directory: URL
-    private let authorization: LANSharingAuthorization?
+    private var authorization: LANSharingAuthorization?
     private let identityProvider: @Sendable (String) throws -> DeviceTLSIdentity
     private var policy: LANSharingPolicy
     private var trust: RemoteAccessStore?
@@ -113,6 +113,62 @@ actor LANSharingService {
     func start() async {
         guard !started, !stopGate.isClosed else { return }
         started = true
+        await activate()
+    }
+
+    /// The only durable reason a successful authorization leaves LAN access
+    /// unavailable: this checkpoint never starts the external listener.
+    private static let listenerOff = "LAN listener start is disabled in this build"
+
+    /// Explicit local-owner authorization for this exact managed generation.
+    ///
+    /// Only the verified Unix owner route calls this. The selected numeric
+    /// interface/address must match the durable enabled policy and the live
+    /// interface table; the caller never supplies a stale endpoint, the
+    /// directory's active pointer or an old singleton. The check is repeated
+    /// before any namespace resource opens, and no listener is started here.
+    func authorize(_ selection: LANSharingSelection,
+                   owner: HostReference) async throws -> LANSharingStatus {
+        guard !stopGate.isClosed, authorization == nil else {
+            throw DeviceAdministrationError.unavailable
+        }
+        try await verifyExecutingOwner()
+        guard let policyOwner, owner == self.owner else { throw RemoteControlAccessError.wrongOwner }
+        let current = try LANSharingPolicyStore.readExisting(directory: directory,
+                                                            namespace: policy.namespace)
+        guard current.enabled, current.interface == selection.interface,
+              current.address == selection.address else {
+            throw DeviceAdministrationError.invalidSelection
+        }
+        // Validate the exact numeric selection against the live interface table.
+        // Durable `selectedBinding()` intentionally skips this check because a
+        // restart may precede the interface; an explicit authorization may not.
+        _ = try LANListenerBinding(address: selection.address, port: current.port,
+                                   interface: selection.interface)
+        let reopened: DeviceTLSIdentity
+        do { reopened = try identityProvider(policy.namespace) }
+        catch {
+            // Missing/untrusted identity is an availability failure, never a
+            // fabricated or downgraded authorization. Report the typed refusal
+            // and keep the reason visible in status without opening any store.
+            problem = String(describing: error)
+            throw DeviceAdministrationError.unavailable
+        }
+        policy = current
+        authorization = LANSharingAuthorization(owner: self.owner,
+                                                namespace: policy.namespace,
+                                                build: policyOwner.build)
+        started = true
+        await activate(preflight: (current, reopened))
+        guard problem == nil, trust != nil, gateway != nil else {
+            throw DeviceAdministrationError.unavailable
+        }
+        return status()
+    }
+
+    private func activate(preflight: (policy: LANSharingPolicy,
+                                      identity: DeviceTLSIdentity)? = nil) async {
+        problem = nil
         do {
             // Eligibility is read-only: owner generation, original instance lock
             // and any existing policy file. A Host that is not explicitly opted in
@@ -120,8 +176,9 @@ actor LANSharingService {
             try await verifyExecutingOwner()
             guard !stopGate.isClosed, let host else { return }
             try ownership.validateOriginalIdentity()
-            policy = try LANSharingPolicyStore.readExisting(directory: directory,
-                                                            namespace: policy.namespace)
+            let resolved = try preflight?.policy ?? LANSharingPolicyStore.readExisting(
+                directory: directory, namespace: policy.namespace)
+            policy = resolved
             guard let authorization else {
                 // No authenticated local enablement caller exists in this build.
                 // Remain dormant instead of opening or transferring any existing
@@ -133,7 +190,7 @@ actor LANSharingService {
             guard policy.enabled, let binding = try policy.selectedBinding() else { return }
             // Refuse Developer ID / unavailable enrollment before opening the
             // inbound store, so a refused identity leaves no dirty tenure behind.
-            let reopened = try identityProvider(policy.namespace)
+            let reopened = try preflight?.identity ?? identityProvider(policy.namespace)
             guard let bound = try stopGate.openStore({
                 try ownership.validateOriginalIdentity()
                 let store = try RemoteAccessStore(directory: directory, expectedHostID: owner.hostID)
@@ -177,10 +234,25 @@ actor LANSharingService {
     }
 
     func status() -> LANSharingStatus {
-        LANSharingStatus(enabled: false, interface: policy.interface, address: policy.address,
-                         port: policy.port, boundEndpoint: nil, deviceID: identity?.deviceID,
-                         availability: problem == nil ? .disabled : .unavailable,
-                         problem: problem)
+        // `enabled` stays false: this checkpoint opens no listener. A missing
+        // durable opt-in remains disabled even when an authorization object is
+        // present; only a completed authorization reports the listener-off
+        // reason honestly instead of fabricating availability.
+        let availability: DeviceAccessAvailability
+        let detail: String?
+        if let problem {
+            availability = .unavailable
+            detail = problem
+        } else if authorization == nil || !policy.enabled {
+            availability = .disabled
+            detail = nil
+        } else {
+            availability = .unavailable
+            detail = Self.listenerOff
+        }
+        return LANSharingStatus(enabled: false, interface: policy.interface, address: policy.address,
+                                port: policy.port, boundEndpoint: nil, deviceID: identity?.deviceID,
+                                availability: availability, problem: detail)
     }
 
     /// The opened tenure, for isolated lifecycle tests that must seed synthetic

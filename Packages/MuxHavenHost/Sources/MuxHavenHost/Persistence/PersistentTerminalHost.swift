@@ -114,6 +114,30 @@ public actor PersistentTerminalHost: TerminalHost {
         lanSharing = nil
     }
 
+    /// Read-only exact-owner LAN status. It never constructs the service, opens
+    /// the namespace inbound store or activates identity; a missing prerequisite
+    /// is reported as unavailable instead of being created by a status read.
+    func lanSharingStatus() async -> LANSharingStatus {
+        guard policy != nil, !stopped, !lanStopGate.isClosed, let lanSharing else {
+            return LANSharingStatus(availability: .unavailable,
+                                    problem: String(describing: DeviceAdministrationError.unavailable))
+        }
+        return await lanSharing.status()
+    }
+
+    /// Explicit local-owner sharing authorization. The RPC boundary has already
+    /// proved the verified Unix peer and exact request generation; the service
+    /// repeats the exact executing-generation, durable policy, live numeric
+    /// address and trusted-identity checks before opening any namespace
+    /// resource. No listener is started in this checkpoint.
+    func authorizeLANSharing(_ selection: LANSharingSelection) async throws -> LANSharingStatus {
+        guard policy != nil, !stopped, !lanStopGate.isClosed, let lanSharing else {
+            throw DeviceAdministrationError.unavailable
+        }
+        return try await lanSharing.authorize(
+            selection, owner: HostReference(hostID: hostID, generation: generation))
+    }
+
     /// Committed-stop fence. A caller that has irreversibly committed to stopping
     /// calls this before its first awaited teardown: startup is closed, the
     /// coordinator's remote-view gate is flipped, and the opened store's inbound
@@ -125,7 +149,7 @@ public actor PersistentTerminalHost: TerminalHost {
     /// Test-only attach with an explicit owner authorization so the lifecycle fence can
     /// be exercised end to end. Production has no such caller and stays dormant.
     func startLANSharingForTesting(ownership: HostServiceOwnership, directory: URL,
-                                   authorization: LANSharingAuthorization,
+                                   authorization: LANSharingAuthorization? = nil,
                                    identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity) async {
         guard policy != nil, !stopped, !lanStopGate.isClosed, lanSharing == nil else { return }
         let service = LANSharingService(host: self, ownership: ownership, directory: directory,

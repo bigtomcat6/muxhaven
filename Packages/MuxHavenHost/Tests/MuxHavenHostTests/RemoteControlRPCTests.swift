@@ -270,7 +270,7 @@ struct RemoteControlRPCTests {
     }
 }
 
-private struct RPCHostFixture {
+struct RPCHostFixture {
     let root: URL
     let paths: HostServicePaths
     let host: PersistentTerminalHost

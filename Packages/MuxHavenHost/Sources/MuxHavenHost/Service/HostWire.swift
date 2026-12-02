@@ -46,6 +46,11 @@ struct HostHello: Codable, Sendable {
     /// administration. Absence keeps old App clients and old Hosts byte-shape
     /// compatible; a new App must not send administration frames without it.
     var deviceAccessRevision: Int? = nil
+    /// Present only when this exact Host serves the additive local-owner LAN
+    /// sharing status and explicit authorization seam. Absence means an older
+    /// Host; new Apps must not send these frames to it. Revision 1 is the only
+    /// supported value and remains compatible with deviceAccessRevision 1.
+    var deviceAccessAdministrationRevision: Int? = nil
     var buildIdentity: RuntimeBuildIdentity?
     var supportsConversation: Bool {
         (openCodeLaunchRevision ?? 0) >= HostRuntimeInfo.minimumOpenCodeConversationLaunchRevision
@@ -54,6 +59,12 @@ struct HostHello: Codable, Sendable {
     /// Exactly revision 1 is the local-owner control administration contract.
     /// Missing or unrecognized values never enable its request frames.
     var supportsDeviceAccess: Bool { deviceAccessRevision == 1 }
+    /// Exactly revision 1 adds LAN sharing status and explicit local sharing
+    /// authorization on the same verified Unix owner route. It requires the
+    /// existing control revision so old control frames keep their meaning.
+    var supportsDeviceAccessAdministration: Bool {
+        deviceAccessAdministrationRevision == 1 && supportsDeviceAccess
+    }
     var supportsReliableStatus: Bool {
         (buildIdentity?.statusRevision ?? 0) >= RuntimeBuildIdentity.currentStatusRevision
     }
@@ -282,6 +293,10 @@ struct HostResponse: Codable, Sendable {
         /// request it, so their response set keeps the existing shapes.
         case remoteControl(RemoteControlStatus)
         case controlFailure(RemoteControlAccessError)
+        /// Additive local-owner LAN status/authorization result. Only a client
+        /// that negotiated the administration revision receives it.
+        case lanSharing(LANSharingStatus)
+        case deviceAccessFailure(DeviceAdministrationError)
         case endAndForgetReview(HostEndAndForgetReview?)
         case worktree(GitWorktree)
         case worktrees([GitWorktree])
@@ -313,6 +328,26 @@ enum DeviceAdministrationOperation: Codable, Sendable, Equatable {
     case approveControl(UUID)
     case denyControl(UUID)
     case reclaimControl(TerminalSessionID)
+    /// Read-only LAN sharing status for the exact owner. It never creates the
+    /// namespace inbound store or activates a listener.
+    case lanSharingStatus
+    /// Explicit local-owner sharing authorization for this exact managed
+    /// generation. The numeric interface/address is revalidated against the
+    /// live interface table before any mutation; it is never a stale saved
+    /// endpoint, active-pointer or old singleton fallback.
+    case authorizeLANSharing(LANSharingSelection)
+}
+
+/// Local-owner LAN selection carried by the additive administration revision.
+/// It is a request only; the Host mints authorization from its verified peer
+/// context, exact running generation and trusted identity.
+struct LANSharingSelection: Codable, Sendable, Equatable {
+    let interface: String
+    let address: String
+    init(interface: String, address: String) {
+        self.interface = interface
+        self.address = address
+    }
 }
 
 enum WirePresentation: Codable, Sendable {
