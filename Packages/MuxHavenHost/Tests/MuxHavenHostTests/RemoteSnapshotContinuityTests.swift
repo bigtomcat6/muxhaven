@@ -16,10 +16,11 @@ import MuxHavenCore
                                                   snapshotID: first)
         #expect(fence.phase == .proven(position: 1))
         #expect(fence.predecessor == nil)
-        #expect(fence.permitsInput)
-        // Lifetime must be marked delivered (snapshot chunks drained) before deltas or a cut.
+        #expect(!fence.permitsInput)
+        // The exact final handshake write must complete before input, a delta or a cut.
         let firstDelivered = fence.markDelivered(snapshotID: first)
         #expect(firstDelivered)
+        #expect(fence.permitsInput)
         try fence.deliver(position: 2)
         try fence.deliver(position: 3)
 
@@ -36,7 +37,7 @@ import MuxHavenCore
         #expect(!fence.permitsInput)
     }
 
-    /// The cut record the Host enqueues must satisfy the same Core contract a client decodes.
+    /// The dormant cut record must satisfy the same Core contract a client decodes.
     @Test func cutRecordPassesTheWireContract() throws {
         let (session, attachmentID) = fixture()
         let first = UUID(), second = UUID()
@@ -97,7 +98,7 @@ import MuxHavenCore
         try fence.prove(PassiveStreamPosition(attachmentID: attachmentID,
                                               snapshotID: second, position: 2))
         #expect(fence.phase == .proven(position: 2))
-        #expect(fence.permitsInput)
+        #expect(!fence.permitsInput)
         // The client may prove a later delivered position, never an earlier one.
         try fence.prove(PassiveStreamPosition(attachmentID: attachmentID,
                                               snapshotID: second, position: 3))
@@ -133,7 +134,7 @@ import MuxHavenCore
         #expect(thirdDelivered)
         try fence.prove(PassiveStreamPosition(attachmentID: attachmentID,
                                               snapshotID: third, position: 4))
-        #expect(fence.permitsInput)
+        #expect(!fence.permitsInput)
     }
 
     /// Delivery gating: until the successor snapshot's exact bytes drain, the fence may not
@@ -153,13 +154,11 @@ import MuxHavenCore
             try fence.cut(snapshotID: second, position: 2)
         }
         #expect(fence.lifetime.snapshotID == first)
-        #expect(fence.generation == 0)
 
         let firstDelivered = fence.markDelivered(snapshotID: first)
         #expect(firstDelivered)
         _ = try fence.cut(snapshotID: second, position: 2)
-        // The successor is fenced and undelivered: only an actually delivered position may
-        // free input, so even its exact opening position cannot prove yet.
+        // The successor is undelivered, so even its exact opening position cannot prove yet.
         #expect(throws: RemoteSnapshotContinuityError.staleProof) {
             try fence.prove(PassiveStreamPosition(attachmentID: attachmentID,
                                                   snapshotID: second, position: 2))
@@ -173,7 +172,7 @@ import MuxHavenCore
         #expect(successorDelivered)
         try fence.prove(PassiveStreamPosition(attachmentID: attachmentID,
                                               snapshotID: second, position: 2))
-        #expect(fence.permitsInput)
+        #expect(!fence.permitsInput)
     }
 
     /// A late delivery mark for a lifetime the fence already retired must never unfence its
@@ -199,28 +198,5 @@ import MuxHavenCore
         }
     }
 
-    /// Each cut advances the attachment-local input-lane ticket exactly once, and only a cut
-    /// that opened a successor advances it. A rejected cut leaves the ticket untouched.
-    @Test func cutAdvancesTheLaneTicketOnlyOnSuccess() throws {
-        let (session, attachmentID) = fixture()
-        let first = UUID(), second = UUID()
-        var fence = RemoteSnapshotContinuityFence(session: session, attachmentID: attachmentID,
-                                                  snapshotID: first)
-        #expect(fence.generation == 0)
-        let cutDelivered = fence.markDelivered(snapshotID: first)
-        #expect(cutDelivered)
-        #expect(throws: RemoteSnapshotContinuityError.nonContiguousPosition) {
-            try fence.cut(snapshotID: second, position: 5)
-        }
-        #expect(fence.generation == 0)
-        _ = try fence.cut(snapshotID: second, position: 2)
-        #expect(fence.generation == 1)
-        // A second cut is refused while the successor is undelivered, so the ticket cannot
-        // run ahead of the lifetime a client could have applied.
-        let successorDelivered = fence.markDelivered(snapshotID: second)
-        #expect(successorDelivered)
-        _ = try fence.cut(snapshotID: UUID(), position: 3)
-        #expect(fence.generation == 2)
-    }
 }
 #endif

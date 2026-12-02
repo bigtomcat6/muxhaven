@@ -3143,6 +3143,7 @@ public actor LocalTerminalHost: TerminalHost {
     /// Network-read-only attachment for the LAN gateway. The terminal still owns its
     /// PTY, grid and metadata; this attachment only observes canonical presentation.
     func attachPassive(_ id: TerminalSessionID, expected: HostedTerminal,
+                       retireOnReset: Bool,
                        onEnd: @escaping @Sendable () -> Void) throws -> TerminalAttachment {
         guard !retirementGate else {
             throw TerminalHostError.launchFailed(HostLifecycleIssue.cleanupIncomplete.rawValue)
@@ -3150,7 +3151,7 @@ public actor LocalTerminalHost: TerminalHost {
         guard try terminal(id) === expected else { throw TerminalHostError.unknownTerminal }
         pendingAttachments += 1
         defer { pendingAttachments -= 1 }
-        return try expected.attachPassive(onEnd: onEnd)
+        return try expected.attachPassive(retireOnReset: retireOnReset, onEnd: onEnd)
     }
     public func performOpenCodeTabOperation(_ id: TerminalSessionID, attachmentID: UUID, bridgeID: UUID,
                                             layoutGeneration: UInt64, operation: OpenCodeTabOperation) async throws {

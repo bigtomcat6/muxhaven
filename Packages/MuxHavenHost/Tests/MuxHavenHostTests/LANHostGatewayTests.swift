@@ -26,8 +26,7 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
         var rejectedWrites = 0
         var pendingWrites: [(Data, CheckedContinuation<Void, any Error>)] = []
         /// Bounded hold: after this many further writes, every later frame parks. Used to place
-        /// a deterministic cut between the successor descriptor and the snapshot chunks that
-        /// actually deliver it.
+        /// a deterministic stall at the exact final snapshot handshake write.
         var holdAfter: Int?
         var writesSinceHold = 0
     }
@@ -72,8 +71,7 @@ private final class SyntheticGatewayChannel: LANGatewayChannel, @unchecked Senda
                     try state.withLock { value in
                         guard !value.closed else { throw GatewayTestError.closed }
                         // A bounded hold parks writes after N successful frames so a test can
-                        // place a cut between the successor descriptor and the snapshot chunks
-                        // that actually deliver it. The counter only advances on admitted writes;
+                        // hold the handshake after its chunks. The counter only advances on admitted writes;
                         // blocked or closed transports never consume the budget.
                         let parked = value.blocked
                             || (value.holdAfter.map { value.writesSinceHold >= $0 } ?? false)
@@ -379,9 +377,6 @@ private final class GatewayTarget: RemoteControlTerminal, @unchecked Sendable {
         var controlAttachment: UUID?
         /// Holds admitted input as if it were still queued for the kernel, so a test can
         /// observe a presentation cut discarding it before it reaches the PTY.
-        var holding = false
-        var held: [RemoteInputEvent] = []
-        var cutEpochs: [UUID] = []
     }
     let terminalID: TerminalSessionID
     private let state = Mutex(State())
@@ -394,23 +389,9 @@ private final class GatewayTarget: RemoteControlTerminal, @unchecked Sendable {
     var grid: (columns: Int, rows: Int)? { state.withLock { $0.grid } }
     var detached: [UUID] { state.withLock { $0.detached } }
     var controlAttachment: UUID? { state.withLock { $0.controlAttachment } }
-    var cutEpochs: [UUID] { state.withLock { $0.cutEpochs } }
-    var heldInputCount: Int { state.withLock { $0.held.count } }
     let clearingControl = Mutex<(@Sendable () -> Void)?>(nil)
 
     func detach(_ id: UUID) { state.withLock { $0.detached.append(id) } }
-    func holdInputs() { state.withLock { $0.holding = true } }
-
-    /// Applies input a kernel write would have executed after admission.
-    func flushHeldInputs() {
-        let held = state.withLock { value -> [RemoteInputEvent] in
-            let held = value.held
-            value.held.removeAll()
-            return held
-        }
-        for event in held { apply(event) }
-    }
-
     private func apply(_ event: RemoteInputEvent) {
         switch event {
         case .input(let bytes): state.withLock { $0.inputs.append(Array(bytes)) }
@@ -428,23 +409,9 @@ private final class GatewayTarget: RemoteControlTerminal, @unchecked Sendable {
         }
     }
 
-    func cutControlInput(epoch: UUID, attachment: UUID,
-                         remoteAdmission: RemoteEffectAdmission?) {
-        state.withLock { value in
-            guard value.controlAttachment == attachment else { return }
-            value.held.removeAll()
-            value.cutEpochs.append(epoch)
-        }
-    }
-
     func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
                            completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws {
-        let held = state.withLock { value -> Bool in
-            guard value.holding else { return false }
-            value.held.append(event)
-            return true
-        }
-        if !held { apply(event) }
+        apply(event)
         completion?(.success(()))
     }
 }
@@ -458,6 +425,7 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         var streamTerminals: [UUID: TerminalSessionID] = [:]
         var streamGrids: [UUID: TerminalGrid] = [:]
         var streamSequences: [UUID: UInt64] = [:]
+        var retireOnReset: [UUID: @Sendable () -> Void] = [:]
         var attachCount = 0
         var detachCount = 0
         var sessionReads = 0
@@ -510,11 +478,11 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         }
     }
 
-    func attachRemote(_ id: TerminalSessionID,
+    func attachRemote(_ id: TerminalSessionID, retireOnReset: Bool,
                       onEnd: @escaping @Sendable () -> Void) async throws -> LANHostAttachment {
         try requireManagedAttempt(id)
         if let terminal, terminal.terminalID == id, let grid = terminal.currentGrid() {
-            return LANHostAttachment(attachment: try terminal.attachPassive(onEnd: onEnd), control: terminal,
+            return LANHostAttachment(attachment: try terminal.attachPassive(retireOnReset: retireOnReset, onEnd: onEnd), control: terminal,
                                      grid: grid, currentGrid: { terminal.currentGrid() })
         }
         let target = state.withLock { value -> GatewayTarget in
@@ -531,6 +499,7 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
             value.streamTerminals[attachmentID] = id
             value.streamGrids[attachmentID] = grid
             value.streamSequences[attachmentID] = 1
+            if retireOnReset { value.retireOnReset[attachmentID] = onEnd }
             value.attachCount += 1
         }
         // Production attach awaits admission, so the first update is already a full reset.
@@ -549,6 +518,7 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
             value.streamTerminals.removeValue(forKey: attachmentID)
             value.streamGrids.removeValue(forKey: attachmentID)
             value.streamSequences.removeValue(forKey: attachmentID)
+            value.retireOnReset.removeValue(forKey: attachmentID)
             if continuation != nil { value.detachCount += 1 }
         }
         continuation?.finish()
@@ -570,7 +540,8 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
         }
         guard let (continuation, sequence, resetGrid) = entry else { return }
         if let resetGrid {
-            continuation.yield(.passive(.reset(sequence: sequence, grid: resetGrid, bytes: bytes)))
+            emitPassive(attachmentID: attachmentID,
+                        update: .reset(sequence: sequence, grid: resetGrid, bytes: bytes))
         } else {
             continuation.yield(.passive(.delta(sequence: sequence, bytes: bytes)))
         }
@@ -584,8 +555,13 @@ private final class GatewaySource: LANHostSessionSource, @unchecked Sendable {
     /// Delivers an arbitrary passive event without maintaining the source's own linear
     /// sequence bookkeeping, so a test can inject a deliberate continuity gap.
     func emitPassive(attachmentID: UUID, update: PassivePresentationUpdate) {
-        let continuation = state.withLock { $0.streams[attachmentID] }
-        continuation?.yield(.passive(update))
+        let (continuation, retire) = state.withLock { ($0.streams[attachmentID], $0.retireOnReset[attachmentID]) }
+        if case .reset = update, let retire {
+            retire()
+            continuation?.finish()
+        } else {
+            continuation?.yield(.passive(update))
+        }
     }
 
     func finishStream(attachmentID: UUID) {
@@ -763,26 +739,11 @@ private func readAttach(_ channel: SyntheticGatewayChannel,
     }
 }
 
-/// Skips presentation and heartbeat traffic until the next lifetime transition record arrives.
-private func readTransition(_ channel: SyntheticGatewayChannel) async throws -> SnapshotLifetimeTransition {
-    while true {
-        let message = try await channel.nextMessage()
-        switch message.payload {
-        case .continuityTransition(let transition): return transition
-        case .error(let failure): throw failure
-        default: continue
-        }
-    }
-}
-
-/// Reads only the successor descriptor, leaving the snapshot chunks and synchronization ACK
-/// queued behind a held transport. A test uses this to place a cut between "the client can
-/// name the successor" and "the successor's bytes were actually delivered".
+/// Reads only the descriptor, leaving the chunks and exact synchronization ACK unread.
 private func readAttachDescriptor(_ channel: SyntheticGatewayChannel) async throws -> RemoteAttachment {
     while true {
         let message = try await channel.nextMessage()
         switch message.payload {
-        case .continuityTransition: continue
         case .attach(.attached(let attachment)): return attachment
         case .error(let failure): throw failure
         default: continue
@@ -1097,10 +1058,10 @@ struct LANHostGatewayTests {
         #expect(target.grid == nil)
     }
 
-    /// The synthetic seam is internal and never advertised: a peer that offers the continuity
-    /// capability still gets a hello without it. A reset then fences the existing grant's input
-    /// lane before the successor snapshot leaves the Host.
-    @Test func syntheticContinuitySeamFencesResetInputUntilAppliedProof() async throws {
+    enum RetiredBinding: CaseIterable { case absent, predecessor, unknown }
+
+    @Test(arguments: RetiredBinding.allCases)
+    func syntheticResetRetiresAPeerWithAnUnsettledInputAck(binding: RetiredBinding) async throws {
         let fixture = try await GatewayFixture.make(continuity: .synthetic)
         defer { fixture.finish() }
         try await fixture.enableSharing()
@@ -1115,372 +1076,89 @@ struct LANHostGatewayTests {
         client.adopt(hello: hello)
 
         let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        let first = try await channel.nextMessage()
-        guard case .ack(.input(_, _, 1)) = first.payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-        let activeEpochs = try await fixture.coordinator
-            .status(owner: try fixture.local.peer.localOwner()).activeControllers
-            .map(\.identity.epoch)
-        #expect(activeEpochs == [grant.epoch])
-
-        let predecessor = PassiveStreamPosition(attachmentID: attachment.attachmentID,
-                                                snapshotID: attachment.snapshotID, position: 1)
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        #expect(transition.session == session)
-        #expect(transition.attachmentID == attachment.attachmentID)
-        #expect(transition.predecessor == predecessor)
-        #expect(transition.successor.attachmentID == attachment.attachmentID)
-        #expect(transition.successor.snapshotID != attachment.snapshotID)
-        #expect(transition.successor.position == 2)
-        let successor = try await readAttach(channel)
-        #expect(successor.attachment.snapshotID == transition.successor.snapshotID)
-
-        // No applied proof yet: even the exact next input sequence must fail closed before
-        // the coordinator or the PTY. The still-current grant is not consent to type into a
-        // screen the client has not proven it applied.
-        try client.sendInput(grant, sequence: 2, event: .input(Data([66])))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
+        // An independent peer stays usable even while the original writer and close are stalled.
+        let (observer, observerClient) = try await bootstrap(fixture)
+        try observerClient.attach(session)
+        _ = try await readAttach(observer)
         let target = try requireTarget(fixture, fixture.strict.id)
+        channel.blockWrites()
+        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
+        try await waitForGatewayCondition { channel.hasPendingWrite }
         #expect(target.inputs == [[65]])
-        #expect(target.grid == nil)
-        await fixture.gateway.stop()
-    }
 
-    /// Once the client proves it applied the exact successor, the preserved grant continues the
-    /// same monotone input sequence. The proof itself is never an input acknowledgement.
-    @Test func provenSeatPreservesTheGrantAndContinuesOneMonotoneSequence() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, _)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-
+        channel.blockClose()
+        defer { channel.finishBlockedClose() }
         try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
         fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        _ = try await readAttach(channel)
-        try client.prove(AppliedSnapshot(session: session, attachmentID: attachment.attachmentID,
-                                         applied: transition.successor))
-
-        // The next frame is the input ACK, not an ACK for the proof: snapshot application is
-        // never promoted to input acceptance.
-        try client.sendInput(grant, sequence: 2, event: .input(Data([66])))
-        let accepted = try await channel.nextMessage()
-        guard case .ack(.input(let id, let epoch, let sequence)) = accepted.payload else {
-            throw GatewayTestError.unexpectedMessage
+        let snapshotID: UUID? = switch binding {
+        case .absent: nil
+        case .predecessor: attachment.snapshotID
+        case .unknown: UUID()
         }
-        #expect(id == attachment.attachmentID)
-        #expect(epoch == grant.epoch)
-        #expect(sequence == 2)
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65], [66]])
-
-        // Replaying the acknowledged seat fails closed; a proof never reopens old input.
-        try client.sendInput(grant, sequence: 2, event: .input(Data([67])))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(target.inputs == [[65], [66]])
-        await fixture.gateway.stop()
-    }
-
-    /// Old work cut: input admitted into the terminal queue before the reset is discarded at the
-    /// cut, while the exact same grant continues one monotone sequence after the successor is
-    /// proven. No predecessor-lane effect can inherit the successor snapshot.
-    @Test func cutDiscardsQueuedPredecessorInputBeforeTheSuccessor() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        let target = try requireTarget(fixture, fixture.strict.id)
-        target.holdInputs()
-
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, 1)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-        #expect(target.heldInputCount == 1)
-
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        _ = try await readAttach(channel)
-
-        #expect(target.cutEpochs == [grant.epoch])
-        target.flushHeldInputs()
-        #expect(target.inputs.isEmpty)
-        #expect(target.controlAttachment == attachment.attachmentID)
-
-        try client.prove(AppliedSnapshot(session: session, attachmentID: attachment.attachmentID,
-                                         applied: transition.successor))
-        try client.sendInput(grant, sequence: 2, event: .input(Data([66])))
-        guard case .ack(.input(_, _, 2)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-        target.flushHeldInputs()
-        #expect(target.inputs == [[66]])
-        #expect(target.grid == nil)
-        await fixture.gateway.stop()
-    }
-
-    /// A failed continuity proof ends the connection. The reconnect is a fresh read-only
-    /// attachment: no controller, pending approval or old grant input survives it.
-    @Test func nonproofAfterCutReconnectsReadOnlyWithNoOldGrantOrInput() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, 1)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        _ = try await readTransition(channel)
-        _ = try await readAttach(channel)
-        // No successor proof: the retired lifetime is stale and closes this connection.
-        try client.prove(AppliedSnapshot(
-            session: session, attachmentID: attachment.attachmentID,
-            applied: PassiveStreamPosition(attachmentID: attachment.attachmentID,
-                                           snapshotID: attachment.snapshotID, position: 1)))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-
-        let (reconnected, reconnectedClient) = try await bootstrap(fixture)
-        try reconnectedClient.attach(session)
-        _ = try await readAttach(reconnected)
-        let status = try await fixture.coordinator.status(owner: try fixture.local.peer.localOwner())
+        try client.sendInput(grant, sequence: 2, event: .input(Data([66])),
+                             appliedSnapshot: snapshotID.map {
+            AppliedSnapshot(session: session, attachmentID: attachment.attachmentID,
+                            applied: .init(attachmentID: attachment.attachmentID,
+                                           snapshotID: $0, position: 1))
+        })
+        try await waitForGatewayCondition { channel.isClosePending }
+        let owner = try fixture.local.peer.localOwner()
+        let status = try await fixture.coordinator.status(owner: owner)
         #expect(status.activeControllers.isEmpty)
         #expect(status.pendingControl.isEmpty)
-        // The old grant is bound to the retired connection and cannot even be framed under the
-        // new one; an input frame that reuses the old attachment/epoch on the new connection is
-        // rejected by the Host before the PTY.
-        #expect(throws: RemoteContractError.invalidPayload) {
-            try reconnectedClient.sendInput(grant, sequence: 2, event: .input(Data([66])))
-        }
-        let staleLaneGrant = ControlGrant(deviceID: fixture.deviceID,
-                                          connectionID: reconnectedClient.connectionID,
-                                          generation: reconnectedClient.generation,
-                                          session: session,
-                                          attachmentID: attachment.attachmentID,
-                                          epoch: grant.epoch, permissions: .all,
-                                          nextInputSequence: 1)
-        try reconnectedClient.sendInput(staleLaneGrant, sequence: 1,
-                                        event: .input(Data([66])))
-        try await expectAccessDeniedOrClosed(reconnected)
-        let target = try requireTarget(fixture, fixture.strict.id)
+        let challenge = UUID()
+        try observerClient.send(payload: .heartbeat(.ping(challenge)))
+        #expect(try await observer.nextMessage(skipHeartbeats: false).payload == .heartbeat(.pong(challenge)))
+
+        channel.finishBlockedClose()
+        #expect(try await channel.nextMessageOrNil() == nil)
+        let (replacement, reconnect) = try await bootstrap(fixture)
+        try reconnect.attach(session)
+        let fresh = try await readAttach(replacement).attachment
+        #expect(fresh.attachmentID != attachment.attachmentID)
+        #expect(try await fixture.coordinator.status(owner: owner).activeControllers.isEmpty)
         #expect(target.inputs == [[65]])
         await fixture.gateway.stop()
     }
 
-    /// A proof that names the retired lifetime cannot unfence its successor.
-    @Test func retiredLifetimeProofFailsClosedWithoutAdmission() async throws {
+    @Test(arguments: [false, true])
+    func exactSynchronizationWriteGatesProofAndSettlesOnCut(cut: Bool) async throws {
         let fixture = try await GatewayFixture.make(continuity: .synthetic)
         defer { fixture.finish() }
         try await fixture.enableSharing()
         let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, _)) = try await channel.nextMessage().payload else {
+        let session = RemoteSessionReference(hostID: fixture.owner.hostID, terminalID: fixture.strict.id)
+        channel.holdAfterWrites(2) // Descriptor and the entire one-chunk snapshot are delivered.
+        try client.attach(session)
+        let attachment = try await readAttachDescriptor(channel)
+        guard case .snapshot(let chunk) = try await channel.nextMessage().payload,
+              chunk.snapshotID == attachment.snapshotID, chunk.isLast else {
             throw GatewayTestError.unexpectedMessage
         }
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        _ = try await readTransition(channel)
-        _ = try await readAttach(channel)
-
-        try client.prove(AppliedSnapshot(
-            session: session, attachmentID: attachment.attachmentID,
-            applied: PassiveStreamPosition(attachmentID: attachment.attachmentID,
-                                           snapshotID: attachment.snapshotID, position: 1)))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65]])
-        #expect(target.grid == nil)
-        await fixture.gateway.stop()
-    }
-
-    /// A proof may only name a position this Host actually delivered in the current lifetime.
-    @Test func undeliveredPositionProofFailsClosedWithoutAdmission() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, _)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        _ = try await readAttach(channel)
-
-        try client.prove(AppliedSnapshot(
-            session: session, attachmentID: attachment.attachmentID,
-            applied: PassiveStreamPosition(attachmentID: attachment.attachmentID,
-                                           snapshotID: transition.successor.snapshotID,
-                                           position: transition.successor.position + 1)))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65]])
-        await fixture.gateway.stop()
-    }
-
-    /// A proof for the wrong Host session never matches this attachment, even with the exact
-    /// successor position.
-    @Test func foreignSessionProofFailsClosedWithoutAdmission() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (_, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, _)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        _ = try await readAttach(channel)
-
-        try client.prove(AppliedSnapshot(
-            session: RemoteSessionReference(hostID: UUID(), terminalID: fixture.strict.id),
-            attachmentID: attachment.attachmentID, applied: transition.successor))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65]])
-        await fixture.gateway.stop()
-    }
-
-    /// A proof for an older successor can never unfence a newer cut, so no old frame or queued
-    /// effect inherits the newest lifetime.
-    @Test func retiredSuccessorProofCannotUnfenceANewerCut() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, _)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let firstCut = try await readTransition(channel)
-        _ = try await readAttach(channel)
+        try await waitForGatewayCondition { channel.hasPendingWrite }
+        let reads = channel.readCount
         try client.prove(AppliedSnapshot(session: session, attachmentID: attachment.attachmentID,
-                                         applied: firstCut.successor))
-        try client.sendInput(grant, sequence: 2, event: .input(Data([66])))
-        guard case .ack(.input(_, _, _)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
+                                         applied: .init(attachmentID: attachment.attachmentID,
+                                                        snapshotID: attachment.snapshotID, position: 1)))
+        try client.requestControl(session: session, attachmentID: attachment.attachmentID,
+                                  deviceID: fixture.deviceID)
+        #expect(await waitForReads(channel, atLeast: reads + 1))
+        let owner = try fixture.local.peer.localOwner()
+        #expect(try await fixture.coordinator.status(owner: owner).pendingControl.isEmpty)
+        if cut {
+            try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
+            fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
+            #expect(await waitForClosed(channel))
+            #expect(try await channel.nextMessageOrNil() == nil)
+            #expect(try await fixture.coordinator.status(owner: owner).pendingControl.isEmpty)
+        } else {
+            channel.unblockWrites()
+            #expect(try await channel.nextMessage().payload == .ack(.synchronized(
+                attachmentID: attachment.attachmentID, snapshotID: attachment.snapshotID)))
+            // The proof does not grant control; the independent ask can now pend.
+            #expect(try await waitForPending(fixture, channel: channel).request.attachmentID == attachment.attachmentID)
         }
-
-        try fixture.source.setGrid(fixture.strict.id, columns: 120, rows: 40)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x43])
-        let secondCut = try await readTransition(channel)
-        _ = try await readAttach(channel)
-        #expect(secondCut.predecessor?.snapshotID == firstCut.successor.snapshotID)
-        #expect(secondCut.successor.snapshotID != firstCut.successor.snapshotID)
-
-        try client.prove(AppliedSnapshot(session: session, attachmentID: attachment.attachmentID,
-                                         applied: firstCut.successor))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65], [66]])
-        await fixture.gateway.stop()
-    }
-
-    /// A successor becomes nameable by a client as soon as its descriptor is written, but only
-    /// a completed snapshot write may unfence input. A transport that stalls the successor's own
-    /// chunks must never be read as delivery: the bound input stays unadmitted, and teardown
-    /// resumes the wait instead of stranding the connection's reader.
-    @Test func stalledSuccessorDeliveryNeverAdmitsABoundInput() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, 1)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-
-        // Let the transition record and the successor descriptor drain, then park everything
-        // after them: the snapshot chunks and the synchronization ACK never leave the Host.
-        channel.holdAfterWrites(2)
-        defer { channel.unblockWrites() }
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        let successor = try await readAttachDescriptor(channel)
-        #expect(successor.snapshotID == transition.successor.snapshotID)
-
-        // The client can already name the successor position. The Host must wait for the exact
-        // delivery instead of admitting input into a screen the client has not applied.
-        try client.sendInput(grant, sequence: 2, event: .input(Data([66])),
-                             appliedSnapshot: AppliedSnapshot(
-                                session: session, attachmentID: attachment.attachmentID,
-                                applied: transition.successor))
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65]])
-
-        // Teardown while the successor is still undelivered. A stranded wait would keep the
-        // reader parked and make stop() never return; nothing may reach the PTY either way.
-        await fixture.gateway.stop()
-        #expect(target.inputs == [[65]])
-        #expect(target.grid == nil)
-        #expect(await waitForClosed(channel))
-    }
-
-    /// An input binding must name the current successor lifetime. The wire contract already
-    /// pins the attachment and session, so the representable mismatch is a retired snapshot
-    /// ID: the Host must refuse it rather than reinterpret the frame as the legacy unbound
-    /// lane, and nothing may reach the coordinator's sequence or the PTY.
-    @Test func inputBoundToARetiredLifetimeFailsClosedBeforeAdmission() async throws {
-        let fixture = try await GatewayFixture.make(continuity: .synthetic)
-        defer { fixture.finish() }
-        try await fixture.enableSharing()
-        let (channel, client) = try await bootstrap(fixture)
-        let (session, attachment, grant) = try await continuityGrant(fixture, channel, client)
-        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
-        guard case .ack(.input(_, _, 1)) = try await channel.nextMessage().payload else {
-            throw GatewayTestError.unexpectedMessage
-        }
-        try fixture.source.setGrid(fixture.strict.id, columns: 100, rows: 30)
-        fixture.source.emit(attachmentID: attachment.attachmentID, bytes: [0x42])
-        let transition = try await readTransition(channel)
-        _ = try await readAttach(channel)
-        #expect(transition.predecessor?.snapshotID == attachment.snapshotID)
-
-        // Right attachment and session, but the binding names the lifetime the cut retired.
-        try client.sendInput(grant, sequence: 2, event: .input(Data([66])),
-                             appliedSnapshot: AppliedSnapshot(
-                                session: session, attachmentID: attachment.attachmentID,
-                                applied: PassiveStreamPosition(
-                                    attachmentID: attachment.attachmentID,
-                                    snapshotID: attachment.snapshotID,
-                                    position: transition.predecessor?.position ?? 1)))
-        try await expectAccessDeniedOrClosed(channel)
-        #expect(await waitForClosed(channel))
-        let target = try requireTarget(fixture, fixture.strict.id)
-        #expect(target.inputs == [[65]])
-        #expect(target.grid == nil)
+        // Joins the reader; a stranded proof waiter would hang this call.
         await fixture.gateway.stop()
     }
 

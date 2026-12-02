@@ -27,6 +27,7 @@ public struct RemoteOutputScheduler: Sendable {
     private struct Frame: Sendable {
         var message: RemoteMessage?
         var encoded: Data?
+        let requestID: UUID
         let chargedBytes: Int
         let attachmentID: UUID?
         let lane: Lane
@@ -45,6 +46,7 @@ public struct RemoteOutputScheduler: Sendable {
     public init() {}
 
     public var controlByteCount: Int { byteCount(in: .control) }
+    var activeRequestID: UUID? { active?.requestID }
     public var bulkByteCount: Int { byteCount(in: .bulk) }
     public var totalByteCount: Int { frames.reduce(0) { $0 + $1.chargedBytes } + (active?.chargedBytes ?? 0) }
     public func presentationBytes(for id: UUID) -> Int {
@@ -139,7 +141,8 @@ public struct RemoteOutputScheduler: Sendable {
         try nextSnapshot.accept(message)
         snapshot = nextSnapshot
         if let snapshotID, let attachmentID { snapshotOwner = (snapshotID, attachmentID) }
-        frames.append(Frame(message: message, encoded: nil, chargedBytes: chargedBytes, attachmentID: attachmentID,
+        frames.append(Frame(message: message, encoded: nil, requestID: message.requestID,
+                            chargedBytes: chargedBytes, attachmentID: attachmentID,
                             lane: lane, snapshotID: snapshotID, lastSnapshotChunk: lastSnapshotChunk,
                             inputKey: inputKey, decodedInputBytes: decodedInputBytes))
     }

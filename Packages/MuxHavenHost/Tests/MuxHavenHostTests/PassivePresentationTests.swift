@@ -60,6 +60,35 @@ struct PassivePresentationTests {
         expectConverged(state.screen, replica, historyLines: TerminalLimits.scrollbackLines)
     }
 
+    @Test func aResetRetiresOnlyTheOptedInPassiveProducerBeforeBuffering() async throws {
+        let (queue, state) = try makeState("passive-reset-cut")
+        defer { queue.sync { state.finish() } }
+        let (ends, ended) = AsyncStream<Void>.makeStream()
+        let (synthetic, legacy) = try queue.sync {
+            (try state.attachPassive(retireOnReset: true, onEnd: {
+                ended.yield(())
+                ended.finish()
+            }), try state.attachPassive())
+        }
+        var syntheticUpdates = synthetic.updates.makeAsyncIterator()
+        var legacyUpdates = legacy.updates.makeAsyncIterator()
+        _ = try #require(await syntheticUpdates.next())
+        _ = try #require(await legacyUpdates.next())
+
+        queue.sync {
+            state.encode(forceFullResync: true)
+            #expect(state.attachments[synthetic.id] == nil)
+            #expect(state.attachments[legacy.id] != nil)
+        }
+        var end = ends.makeAsyncIterator()
+        _ = try #require(await end.next())
+        #expect(await syntheticUpdates.next() == nil)
+        guard case .passive(.reset(sequence: 2, grid: _, bytes: _)) = await legacyUpdates.next() else {
+            Issue.record("The legacy passive observer must still get the replacement reset")
+            return
+        }
+    }
+
     @Test func aDroppedPassiveFrameRetiresTheAttachmentWithoutReplayingIt() async throws {
         let (queue, state) = try makeState("passive-drop")
         defer { queue.sync { state.finish() } }

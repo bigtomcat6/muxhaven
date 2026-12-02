@@ -93,8 +93,9 @@ final class HostedTerminal: @unchecked Sendable {
     /// presentation but never enters the local OpenCode tab-presentation negotiation,
     /// takes focus or changes the local grid/metadata. A separately approved control
     /// grant still addresses this exact attachment through the shared coordinator.
-    func attachPassive(onEnd: @escaping @Sendable () -> Void) throws -> TerminalAttachment {
-        try queue.sync { try state!.attachPassive(onEnd: onEnd) }
+    func attachPassive(retireOnReset: Bool = false,
+                       onEnd: @escaping @Sendable () -> Void) throws -> TerminalAttachment {
+        try queue.sync { try state!.attachPassive(retireOnReset: retireOnReset, onEnd: onEnd) }
     }
     func attachAwaitingPresentation(openCodeNativeTabsRevision revision: Int?) async throws -> TerminalAttachment {
         let id = UUID(), cancellation = OpenCodeTabCancellation()
@@ -130,16 +131,6 @@ final class HostedTerminal: @unchecked Sendable {
         queue.sync {
             state?.controlInputBarrier(epoch: epoch, attachment: attachment,
                                        bounded: bounded, remoteAdmission: remoteAdmission)
-        }
-    }
-
-    /// Preserves the exact control epoch at a presentation cut while discarding queued
-    /// predecessor-lane input. Focus and the monotone sequence stay unchanged.
-    func cutControlInput(epoch: UUID, attachment: UUID,
-                         remoteAdmission: RemoteEffectAdmission? = nil) {
-        queue.sync {
-            state?.cutControlInput(epoch: epoch, attachment: attachment,
-                                   remoteAdmission: remoteAdmission)
         }
     }
 
@@ -463,6 +454,7 @@ final class HostedTerminal: @unchecked Sendable {
             /// local OpenCode tab strip, local focus or geometry.
             var onPassiveEnd: (@Sendable () -> Void)?
             var passive: Bool { onPassiveEnd != nil }
+            var retireOnPassiveReset = false
             /// Monotonic event counter for passive attachments. Starts at 1 for the
             /// initial reset and advances for every attempted delivery. A dropped
             /// event retires the attachment; there is no replay or replacement reset.
@@ -886,7 +878,8 @@ final class HostedTerminal: @unchecked Sendable {
         /// render snapshot on this queue. A full buffer retires the attachment and signals
         /// its end before EOF, which may be stuck behind an outstanding transport write.
         /// `onEnd` must not wait for any actor or transport work.
-        func attachPassive(onEnd: @escaping @Sendable () -> Void = {}) throws -> TerminalAttachment {
+        func attachPassive(retireOnReset: Bool = false,
+                           onEnd: @escaping @Sendable () -> Void = {}) throws -> TerminalAttachment {
             let id = UUID()
             let (stream, continuation) = AsyncStream<PresentationUpdate>.makeStream(bufferingPolicy: .bufferingOldest(1))
             continuation.onTermination = { [weak self] _ in
@@ -895,7 +888,8 @@ final class HostedTerminal: @unchecked Sendable {
             }
             let sequence: UInt64 = 1
             var attachment = Attachment(openCodeNativeTabsRevision: nil, continuation: continuation,
-                                        onPassiveEnd: onEnd, passiveSequence: sequence)
+                                        onPassiveEnd: onEnd, retireOnPassiveReset: retireOnReset,
+                                        passiveSequence: sequence)
             guard case .reset(let grid, let bytes) = attachment.encoder.fullResyncFrame(
                 from: screen, trace: performanceTrace) else {
                 continuation.finish()
@@ -1355,22 +1349,6 @@ final class HostedTerminal: @unchecked Sendable {
             if let previousAttachment { setFocus(previousAttachment, focused: false) }
         }
 
-        /// A presentation cut preserves the exact controller epoch and focus ownership while
-        /// discarding queued input that the previous snapshot lifetime admitted. Bytes the
-        /// kernel already accepted are never recalled or replayed; the active write reports
-        /// its own result.
-        func cutControlInput(epoch: UUID, attachment: UUID,
-                             remoteAdmission: RemoteEffectAdmission?) {
-            guard controlInputEpoch == epoch, controlInputAttachment == attachment else { return }
-            self.remoteAdmission = remoteAdmission
-            let cancelled = controlInputQueue
-            controlInputQueue.removeAll()
-            for item in cancelled {
-                completeControlInput(item, result: .failure(TerminalHostError.notRunning))
-            }
-            writes.cancelPending(epoch: epoch)
-        }
-
         /// Exact current grant check used by a permission verdict commit. The
         /// nil-epoch form preserves the local seam that never binds a control
         /// epoch; a bound watch requires the exact epoch and attachment.
@@ -1735,6 +1713,12 @@ final class HostedTerminal: @unchecked Sendable {
             // contiguous update, and the attachment is then retired: the producer never
             // replays the lost frame.
             if attachment.passive, case .passive(let event) = update {
+                if attachment.retireOnPassiveReset, case .reset = event {
+                    // This lane has no predecessor input-ACK proof. Its exact producer
+                    // retires before buffering a reset, closing peer admission via onEnd.
+                    detach(id)
+                    return
+                }
                 let nextSequence = attachment.passiveSequence + 1
                 attachment.passiveSequence = nextSequence
                 attachments[id] = attachment
