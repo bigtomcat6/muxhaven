@@ -15,6 +15,9 @@ public actor HostRecordUpgradeCoordinator {
     /// uses the user's login shell; tests inject a controlled private lookup so
     /// preflight never depends on a globally installed provider.
     public typealias HarnessLookup = @Sendable (HarnessKind, String) async -> URL?
+    /// Runs the target-side native OpenCode validation. Production uses the
+    /// account login shell; fixtures inject a controlled shell and environment.
+    typealias NativeRecoveryValidation = @Sendable (OpenCodeResumeContext, OpenCodeConfigurationReference?) async throws -> Void
 
     static func defaultHarnessLookup(_ harness: HarnessKind,
                                      directory: String) async -> URL? {
@@ -32,6 +35,7 @@ public actor HostRecordUpgradeCoordinator {
     private let catalogueBase: URL
     private let harnessLookup: HarnessLookup
     private let resolveOpenCodeVersion: @Sendable (TerminalLaunchSpec) async -> String?
+    private let nativeRecoveryValidation: NativeRecoveryValidation
 
     public init(directory: HostDirectoryStore, peers: MultiplexedTerminalHost) {
         self.directory = directory
@@ -40,16 +44,19 @@ public actor HostRecordUpgradeCoordinator {
             for: .applicationSupportDirectory, in: .userDomainMask)[0]
         harnessLookup = Self.defaultHarnessLookup
         resolveOpenCodeVersion = RemoteTerminalHost.resolvedOpenCodeVersion
+        nativeRecoveryValidation = PersistentTerminalHost.validateNativeRecovery
     }
 
     init(directory: HostDirectoryStore, peers: MultiplexedTerminalHost,
          catalogueBase: URL, harnessLookup: HarnessLookup? = nil,
-         resolveOpenCodeVersion: (@Sendable (TerminalLaunchSpec) async -> String?)? = nil) {
+         resolveOpenCodeVersion: (@Sendable (TerminalLaunchSpec) async -> String?)? = nil,
+         nativeRecoveryValidation: NativeRecoveryValidation? = nil) {
         self.directory = directory
         self.peers = peers
         self.catalogueBase = catalogueBase
         self.harnessLookup = harnessLookup ?? Self.defaultHarnessLookup
         self.resolveOpenCodeVersion = resolveOpenCodeVersion ?? RemoteTerminalHost.resolvedOpenCodeVersion
+        self.nativeRecoveryValidation = nativeRecoveryValidation ?? PersistentTerminalHost.validateNativeRecovery
     }
 
     // MARK: - Review
@@ -789,7 +796,7 @@ public actor HostRecordUpgradeCoordinator {
             }
             for tab in restoration.tabs {
                 do {
-                    try await PersistentTerminalHost.validateNativeRecovery(
+                    try await nativeRecoveryValidation(
                         OpenCodeResumeContext(sessionID: tab, launch: restoration.launch,
                             configuration: restoration.configuration), restoration.configuration)
                 } catch { throw failure(issue(from: error) ?? .recoveryUnavailable) }
@@ -802,7 +809,7 @@ public actor HostRecordUpgradeCoordinator {
                 catch { throw failure(.recoveryUnavailable) }
             }
             do {
-                try await PersistentTerminalHost.validateNativeRecovery(
+                try await nativeRecoveryValidation(
                     resume, resume.configuration)
             } catch {
                 throw failure(issue(from: error) ?? .recoveryUnavailable)

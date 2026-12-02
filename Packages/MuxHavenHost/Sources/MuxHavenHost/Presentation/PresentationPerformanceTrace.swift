@@ -4,11 +4,11 @@ import Foundation
 import os
 #endif
 
-/// Opt-in structural timing for Host-side presentation encoding.
+/// Opt-in structural timing for Host-side terminal presentation and input.
 ///
-/// The tracer stores only an opaque sample identifier, monotonic time, phase and
-/// byte/row counts. It never receives terminal bytes, titles, commands,
-/// directories or provider text. It is enabled only when
+/// The tracer stores only an opaque sample identifier, monotonic time, phase,
+/// byte/row counts and a duration. It never receives terminal bytes, key values,
+/// titles, commands, directories or provider text. It is enabled only when
 /// `MUXHAVEN_PERFORMANCE_TRACE=1` is present in the Host process environment.
 /// The UUID identifies this tracer, not an input or a cross-process sample.
 ///
@@ -18,6 +18,12 @@ final class PresentationPerformanceTrace: @unchecked Sendable {
     enum Phase: String, Sendable, Equatable {
         case encode
         case fullResync
+        /// Time from a client input call to the terminal queue running it.
+        case inputQueueWait
+        /// Time on the terminal queue before the PTY writer accepted the bytes.
+        case inputWriteWait
+        /// Actual PTY writer completion, excluding earlier queue waits.
+        case inputWrite
     }
 
     struct Mark: Equatable, Sendable {
@@ -26,6 +32,7 @@ final class PresentationPerformanceTrace: @unchecked Sendable {
         let monotonicNanoseconds: UInt64
         let byteCount: Int
         let rowCount: Int
+        let durationNanoseconds: UInt64
     }
 
     static let environmentKey = "MUXHAVEN_PERFORMANCE_TRACE"
@@ -65,7 +72,8 @@ final class PresentationPerformanceTrace: @unchecked Sendable {
     }
 
     /// Returns without a lock, a timestamp or a sample UUID when tracing is off.
-    func record(phase: Phase, byteCount: Int, rowCount: Int) {
+    func record(phase: Phase, byteCount: Int, rowCount: Int,
+                durationNanoseconds: UInt64 = 0) {
         guard isEnabled else { return }
         let timestamp = now()
         lock.lock()
@@ -76,7 +84,8 @@ final class PresentationPerformanceTrace: @unchecked Sendable {
             phase: phase,
             monotonicNanoseconds: timestamp,
             byteCount: byteCount,
-            rowCount: rowCount
+            rowCount: rowCount,
+            durationNanoseconds: durationNanoseconds
         )
         if marks.count == capacity { marks.removeFirst(marks.count - capacity + 1) }
         marks.append(mark)
@@ -98,7 +107,7 @@ final class PresentationPerformanceTrace: @unchecked Sendable {
         signposter.emitEvent(
             "terminalMark",
             id: id,
-            "\(mark.phase.rawValue, privacy: .public) bytes=\(mark.byteCount, privacy: .public) rows=\(mark.rowCount, privacy: .public)"
+            "\(mark.phase.rawValue, privacy: .public) bytes=\(mark.byteCount, privacy: .public) rows=\(mark.rowCount, privacy: .public) duration_us=\(mark.durationNanoseconds / 1_000, privacy: .public)"
         )
 #endif
     }

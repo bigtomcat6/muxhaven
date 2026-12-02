@@ -22,7 +22,10 @@ struct SSHObservationClientTests {
                          "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8", "--", "mac-m4", "exec '/a b/'\\''$(touch nope);'"])
     }
 
-    private func fixture(_ action: String, timeout: TimeInterval = 1) -> SSHObservationClient {
+    /// The fixture's deadline also covers Python startup. Tests that are not
+    /// about the deadline use the production transport budget; the slow-frame
+    /// case passes its own short deadline explicitly.
+    private func fixture(_ action: String, timeout: TimeInterval = 8) -> SSHObservationClient {
         let script = """
         import sys,struct,json,time
         n=struct.unpack('>I',sys.stdin.buffer.read(4))[0]

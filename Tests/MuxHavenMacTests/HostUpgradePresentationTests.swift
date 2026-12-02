@@ -1035,19 +1035,27 @@ struct HostUpgradePresentationTests {
 
     @Test func failedRecreateRetryQueriesExistingOperationWithoutSecondSpawn() async throws {
         try await withUpgradeFixture(failFirstTargetImport: true) { fixture in
-            let source = try await fixture.createSource()
+            let running = try await fixture.createSource()
+            // Isolate the import failure from live PTY teardown. The upgrade
+            // still requires the source owner's receipt for this exact attempt.
+            try await fixture.sourceHost.terminateForQuit([running.id])
             try await fixture.activateTarget()
             let model = fixture.model()
             model.apply(await fixture.facade.sessions())
+            let source = try #require(model.session(running.id))
+            try #require(!source.process.isLive)
             await model.reviewHostUpgrade(source)
             let review = try #require(model.hostUpgradeReview)
 
             await model.confirmHostUpgrade(review.plan)
             let failed = try #require(model.hostUpgradeProgress)
             #expect(failed.operationID == review.plan.id)
-            #expect(failed.phase == .failed)
+            try #require(failed.phase == .failed)
             #expect(failed.canRetry)
-            #expect(await fixture.targetPeer.importCallCount == 1)
+            try #require(try await fixture.directory.upgrade(review.plan.id)?.phase == .failed)
+            let receipt = try #require(try await fixture.directory.sourceEnd(operationID: review.plan.id))
+            #expect(receipt.source.terminalID == source.id)
+            try #require(await fixture.targetPeer.importCallCount == 1)
             #expect(await fixture.targetHost.sessions().isEmpty)
 
             await model.retryHostUpgrade()
@@ -1057,8 +1065,10 @@ struct HostUpgradePresentationTests {
             #expect(await fixture.targetPeer.importCallCount == 2)
             #expect(await fixture.sourcePeer.endCallCount == 1)
             #expect(await fixture.targetHost.sessions().count == 1)
-            let replacement = await fixture.targetHost.sessions().first
-            #expect(model.sessions.first { $0.recordID == source.recordID }?.id == replacement?.id)
+            #expect(await fixture.targetHost.upgradeSubmissionCountsForTesting().importSpawn == 1)
+            let replacement = try #require(await fixture.targetHost.sessions().first)
+            #expect(replacement.id != source.id)
+            #expect(model.sessions.first { $0.recordID == source.recordID }?.id == replacement.id)
         }
     }
 
