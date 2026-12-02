@@ -153,8 +153,8 @@ private func installSyntheticOpenCodeBinary(in directory: URL) throws -> URL {
 
 private func installSyntheticOpenCodeProvider(_ history: RecoveryHistoryFixture) throws {
     _ = try installSyntheticOpenCodeBinary(in: history.directory)
-    try Data("export PATH=\"$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin\"\\n".utf8)
-        .write(to: history.directory.appendingPathComponent(".zshrc"))
+    try installLoginShellStartup("export PATH=\"$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin\"\n",
+                                 in: history.directory)
 }
 
 /// A login-shell environment whose only OpenCode provider is the synthetic
@@ -459,7 +459,8 @@ private final class CoordinatorFixture: @unchecked Sendable {
         self.facade = facade
     }
 
-    static func make(syntheticOpenCode: Bool = false, syntheticClaude: Bool = false) async throws -> CoordinatorFixture {
+    static func make(syntheticOpenCode: Bool = false, syntheticClaude: Bool = false,
+                     environment: [String: String]? = nil) async throws -> CoordinatorFixture {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("MH-coordinator-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false,
@@ -530,6 +531,11 @@ private final class CoordinatorFixture: @unchecked Sendable {
                     configuration: HostConfiguration(
                         hookExecutable: hook, runtimeBase: runtimeRoot),
                     monitorSession: .shared, environment: targetEnvironment)
+            } else if let environment {
+                targetLocal = LocalTerminalHost(
+                    configuration: HostConfiguration(
+                        hookExecutable: hook, runtimeBase: runtimeRoot),
+                    monitorSession: .shared, environment: environment)
             } else {
                 targetLocal = LocalTerminalHost(configuration: HostConfiguration(
                     hookExecutable: hook, runtimeBase: runtimeRoot))
@@ -1482,14 +1488,15 @@ struct HostRecordUpgradeCoordinatorTests {
         await fixture.shutdown()
     }
 
-    @Test func retainedRecoveryAcceptsReviewedParentRootAndConfigurationRepair() async throws {
+    @Test(RecoveryShellIsolation()) func retainedRecoveryAcceptsReviewedParentRootAndConfigurationRepair() async throws {
         let history = try RecoveryHistoryFixture("""
         INSERT INTO session VALUES('ses-child','ses-root','project','$DIRECTORY');
         INSERT INTO session VALUES('ses-root',NULL,'project','$DIRECTORY');
         """)
         defer { history.remove() }
         try installSyntheticOpenCodeProvider(history)
-        let fixture = try await CoordinatorFixture.make()
+        let fixture = try await CoordinatorFixture.make(
+            environment: fixtureLaunchEnvironment(home: history.directory))
         do {
             try fixture.startRPC()
             let saved = history.target("ses-child")
@@ -1515,7 +1522,8 @@ struct HostRecordUpgradeCoordinatorTests {
             destination.configuration = configuration
             let coordinator = HostRecordUpgradeCoordinator(
                 directory: fixture.directory, peers: fixture.facade,
-                catalogueBase: fixture.base)
+                catalogueBase: fixture.base,
+                nativeRecoveryValidation: fixtureRecoveryValidation(home: history.directory))
             let operationID = UUID()
             let review = try await coordinator.prepareRecovery(
                 recordID: seeded.record.id, restoration: .openCode(destination),

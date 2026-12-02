@@ -1438,15 +1438,6 @@ public actor LocalTerminalHost: TerminalHost {
         #if canImport(Darwin)
         permissionIngress?.stop()
         #endif
-        let clients = Array(conversations.values).map(\.client)
-        #if canImport(Darwin)
-        // Emergency handoff only: the task captures already-owned Sendable
-        // handles, never this deinitializing actor.
-        let broker = openCodeBroker, services = openCodeServices
-        Task { for client in clients { await client.stop() }; await broker?.stop(); await services?.shutdown() }
-        #else
-        Task { for client in clients { await client.stop() } }
-        #endif
         #if canImport(Darwin)
         agentMessagingServer?.stop()
         #endif
@@ -1457,6 +1448,16 @@ public actor LocalTerminalHost: TerminalHost {
         let owned = Array(lookupOwners.values)
         if !owned.isEmpty { Task { for locator in owned { await locator.shutdown() } } }
         if case .success(let runtime) = runtime { runtime.removeAll() }
+
+        let clients = Array(conversations.values).map(\.client)
+        #if canImport(Darwin)
+        // The broker's cancel handler also unlinks its socket, so hand off only
+        // after the runtime walk. Capture the owned handles, never this actor.
+        let broker = openCodeBroker, services = openCodeServices
+        Task { for client in clients { await client.stop() }; await broker?.stop(); await services?.shutdown() }
+        #else
+        Task { for client in clients { await client.stop() } }
+        #endif
     }
 
     // MARK: - Managed Claude GUI permission

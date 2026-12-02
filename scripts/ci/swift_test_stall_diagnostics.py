@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Run a CI command and print owned process stacks while it makes no output.
+
+The macOS job can sit in one test longer than its 60-minute limit, and the
+runner then discards the useful state. This wrapper leaves the command's
+stdout, exit status and tests unchanged. When the child has produced no output
+for STALL_SECONDS, it prints the owned process tree and a bounded one-second
+`sample` of the command and any live swiftpm-testing helper. The diagnostic is
+best-effort: it never passes, aborts or retries the tests, and may be a false
+positive when the child is only block-buffering its stdout.
+"""
+import datetime
+import os
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+
+STALL_SECONDS = 150.0
+FINAL_DRAIN_SECONDS = 2.0
+MAX_SAMPLE_LINES = 240
+MAX_TREE_ROWS = 40
+
+
+def _write(data):
+    if isinstance(data, bytes):
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(data)
+            stream.flush()
+            return
+        data = data.decode("utf-8", "replace")
+    sys.stdout.write(data)
+    sys.stdout.flush()
+
+
+def _process_tree(root):
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,stat=,etime=,time=,%cpu=,comm="],
+            capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        return {}, [], f"ps unavailable: {error}"
+    rows, children = {}, {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 6)
+        if len(fields) != 7:
+            continue
+        try:
+            pid, ppid = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        rows[pid] = fields[1:]
+        children.setdefault(ppid, []).append(pid)
+    ordered, pending = [], [root]
+    while pending:
+        pid = pending.pop(0)
+        if pid in rows and pid not in ordered:
+            ordered.append(pid)
+            pending.extend(sorted(children.get(pid, [])))
+    return rows, ordered, None
+
+
+def _sample_excerpt(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read(262144).splitlines()
+    except OSError as error:
+        return [f"sample file unavailable: {error}"]
+    for index, line in enumerate(lines):
+        if line.startswith("Binary Images:"):
+            lines = lines[:index]
+            break
+    if len(lines) <= MAX_SAMPLE_LINES:
+        return lines
+    for marker in ("Total number in stack", "Sort by top of stack"):
+        try:
+            summary = lines.index(marker)
+        except ValueError:
+            continue
+        if summary > 200:
+            return lines[:200] + ["... [truncated]"] + lines[summary:summary + 40]
+        break
+    return lines[:MAX_SAMPLE_LINES] + ["... [truncated]"]
+
+
+def _sample(pid):
+    try:
+        handle = tempfile.NamedTemporaryFile(
+            prefix="swift-test-diagnostics-", suffix=".sample", delete=False)
+    except OSError as error:
+        return [f"sample file unavailable: {error}"]
+    path = handle.name
+    handle.close()
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sample", str(pid), "1", "10", "-mayDie", "-file", path],
+            capture_output=True, text=True, timeout=5, check=False)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            return [f"sample failed: {detail[-1] if detail else result.returncode}"]
+        return _sample_excerpt(path)
+    except (OSError, subprocess.SubprocessError) as error:
+        return [f"sample unavailable: {error}"]
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _diagnose(root, started, last_output):
+    now = time.monotonic()
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write(f"\n[swift-test-diagnostics] {stamp} no child output for "
+           f"{now - last_output:.0f}s (elapsed {now - started:.0f}s); "
+           "child stdout may be block-buffered.\n")
+    rows, pids, error = _process_tree(root)
+    if error:
+        _write(f"[swift-test-diagnostics] {error}\n")
+        return
+    if not pids:
+        _write("[swift-test-diagnostics] command is no longer running.\n")
+        return
+    _write("[swift-test-diagnostics] owned process tree:\n")
+    for pid in pids[:MAX_TREE_ROWS]:
+        ppid, state, elapsed, cpu, percent, command = rows[pid]
+        _write(f"{pid:6d} {ppid:>6} {state:<6} {elapsed:>10} {cpu:>8} "
+               f"{percent:>5} {command[:200]}\n")
+    if len(pids) > MAX_TREE_ROWS:
+        _write(f"... {len(pids) - MAX_TREE_ROWS} more owned processes\n")
+    targets = [(pid, rows[pid][-1]) for pid in pids
+               if "swiftpm-testing" in os.path.basename(rows[pid][-1])]
+    if root in rows and all(pid != root for pid, _ in targets):
+        targets.append((root, rows[root][-1]))
+    for pid, command in targets[:2]:
+        _write(f"[swift-test-diagnostics] sample {pid} ({command[:200]})\n")
+        for line in _sample(pid):
+            _write(line + "\n")
+    _write("[swift-test-diagnostics] end\n")
+
+
+def main(argv=None, stall_seconds=STALL_SECONDS):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv:
+        print("usage: swift_test_stall_diagnostics.py -- COMMAND [ARG...]",
+              file=sys.stderr)
+        return 2
+    started = time.monotonic()
+    last_output = started
+    next_diagnostic = started + stall_seconds
+    try:
+        child = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    except OSError as error:
+        print(f"[swift-test-diagnostics] cannot start command: {error}",
+              file=sys.stderr)
+        return 127
+    fd = child.stdout.fileno()
+    os.set_blocking(fd, False)
+    try:
+        while True:
+            # Check the owned command on every pass. A descendant can inherit
+            # stdout and keep the pipe readable forever, so exit detection must
+            # not depend on the pipe ever going idle.
+            if child.poll() is not None:
+                # Do not wait for an inherited pipe to close once the owned
+                # command has exited. Forward output that is still queued, but
+                # bound the drain because a descendant may keep writing forever.
+                deadline = time.monotonic() + FINAL_DRAIN_SECONDS
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    last_output = time.monotonic()
+                    _write(chunk)
+                break
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if ready:
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                last_output = time.monotonic()
+                _write(chunk)
+            else:
+                now = time.monotonic()
+                if now - last_output >= stall_seconds and now >= next_diagnostic:
+                    try:
+                        _diagnose(child.pid, started, last_output)
+                    except Exception as error:
+                        _write(f"[swift-test-diagnostics] diagnostic failed: {error}\n")
+                    next_diagnostic = time.monotonic() + stall_seconds
+    finally:
+        child.stdout.close()
+    code = child.wait()
+    return 128 - code if code < 0 else code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
