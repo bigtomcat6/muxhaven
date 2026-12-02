@@ -23,3 +23,5 @@ Terminal output and agent sessions can expose source code, environment variables
 ## Pull requests
 
 Include scope, tests run (with platform), documentation changes, security implications and known limitations. Avoid claiming that a planned feature is implemented.
+
+Pull requests from branches in this repository land through the MergeSpan merge queue: a maintainer adds the `queue` label, MergeSpan tests the change on top of the latest `main` and squash-merges it. The `mergespan` check and comments from `mergespan[bot]` come from that queue. Pull requests from forks are not queued; a maintainer reviews and merges them.
