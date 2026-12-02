@@ -320,6 +320,159 @@ struct RemoteWorkspaceTests {
         coordinator.detach()
     }
 
+    @Test func synchronousKeyEncodingsUseOnlyTheirDispatchGrant() async throws {
+        let terminalID = TerminalSessionID()
+        let host = EpochRecordingHost()
+        let terminal = RemoteFocusTrackingTerminalView(
+            frame: NSRect(x: 0, y: 0, width: 500, height: 300),
+            font: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        let container = TerminalContainerView(terminal: terminal)
+        let attachmentID = host.attachmentID
+        var epoch = UUID()
+        let (ready, signal) = AsyncStream<Void>.makeStream()
+        let coordinator = TerminalAttachmentView.Coordinator(
+            host: host, terminalID: terminalID, allowsInput: true,
+            allowsLinkActivation: false, openLink: nil,
+            inputAuthorization: { TerminalInputAuthorization(
+                attachmentID: attachmentID, epoch: epoch) },
+            requiresInputAuthorization: true,
+            onUnavailable: {}) { event in
+                if case .synchronized = event { signal.yield(()); signal.finish() }
+            }
+        coordinator.attach(to: container)
+        terminal.terminalDelegate = coordinator
+        await host.present()
+        var iterator = ready.makeAsyncIterator()
+        await iterator.next()
+        defer { coordinator.detach() }
+
+        let first = epoch
+        let controlC = keyEvent("c", modifiers: .control, keyCode: 8)
+        // The grant observed at native key dispatch is the one the encoded bytes carry,
+        // even when the model's current grant changes before delivery.
+        terminal.captureNativeKeyDispatch()
+        let second = UUID(); epoch = second
+        terminal.keyDown(with: controlC)
+        terminal.nativeKeyDispatchDidFinish()
+
+        let upArrow = String(UnicodeScalar(UInt32(NSUpArrowFunctionKey))!)
+        terminal.captureNativeKeyDispatch()
+        terminal.keyDown(with: keyEvent(upArrow, keyCode: 126))
+        terminal.nativeKeyDispatchDidFinish()
+
+        // A callback outside a native key dispatch has no authority, even with an active grant.
+        terminal.insertText("z", replacementRange: NSRange(location: 0, length: 0))
+        terminal.keyDown(with: controlC)
+
+        try await settle { await host.inputs.count == 2 }
+        try await Task.sleep(for: .milliseconds(50))
+        let inputs = await host.inputs
+        #expect(inputs.map(\.bytes) == [[3], [27, 91, 65]])
+        #expect(inputs.map(\.authorization.epoch) == [first, second])
+        #expect(inputs.allSatisfy { $0.authorization.attachmentID == attachmentID })
+        #expect(await host.unqualifiedInputs == 0)
+    }
+
+    @Test func readOnlyCompositionCannotSurviveAGrantAndCannotCommit() async throws {
+        let terminalID = TerminalSessionID()
+        let host = EpochRecordingHost()
+        let terminal = RemoteFocusTrackingTerminalView(
+            frame: NSRect(x: 0, y: 0, width: 500, height: 300),
+            font: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        // Composition cleanup must not wake a real input context in this isolated fixture.
+        terminal.inputContexts.context = { _ in nil }
+        let container = TerminalContainerView(terminal: terminal)
+        let attachmentID = host.attachmentID
+        let epoch = UUID()
+        let (ready, signal) = AsyncStream<Void>.makeStream()
+        let coordinator = TerminalAttachmentView.Coordinator(
+            host: host, terminalID: terminalID, allowsInput: true,
+            allowsLinkActivation: false, openLink: nil,
+            inputAuthorization: { TerminalInputAuthorization(
+                attachmentID: attachmentID, epoch: epoch) },
+            requiresInputAuthorization: true,
+            onUnavailable: {}) { event in
+                if case .synchronized = event { signal.yield(()); signal.finish() }
+            }
+        coordinator.attach(to: container)
+        terminal.terminalDelegate = coordinator
+        await host.present()
+        var iterator = ready.makeAsyncIterator()
+        await iterator.next()
+
+        coordinator.setAllowsInput(false)
+        let markedRange = NSRange(location: 1, length: 0)
+        terminal.setMarkedText("あ", selectedRange: markedRange,
+                               replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(terminal.hasMarkedText())
+        // The grant arrives while the composition is still buffered: it belongs to no grant.
+        coordinator.setAllowsInput(true)
+        #expect(!terminal.hasMarkedText())
+        terminal.insertText("あ", replacementRange: markedRange)
+
+        // Detach releases a composition started without authority as well.
+        coordinator.setAllowsInput(false)
+        terminal.setMarkedText("い", selectedRange: markedRange,
+                               replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(terminal.hasMarkedText())
+        coordinator.detach()
+        #expect(!terminal.hasMarkedText())
+
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await host.inputs.isEmpty)
+        #expect(await host.unqualifiedInputs == 0)
+    }
+
+    @Test func compositionCommitRequiresTheGrantItBeganUnder() async throws {
+        let terminalID = TerminalSessionID()
+        let host = EpochRecordingHost()
+        let terminal = RemoteFocusTrackingTerminalView(
+            frame: NSRect(x: 0, y: 0, width: 500, height: 300),
+            font: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        terminal.inputContexts.context = { _ in nil }
+        let container = TerminalContainerView(terminal: terminal)
+        let attachmentID = host.attachmentID
+        var epoch = UUID()
+        let (ready, signal) = AsyncStream<Void>.makeStream()
+        let coordinator = TerminalAttachmentView.Coordinator(
+            host: host, terminalID: terminalID, allowsInput: true,
+            allowsLinkActivation: false, openLink: nil,
+            inputAuthorization: { TerminalInputAuthorization(
+                attachmentID: attachmentID, epoch: epoch) },
+            requiresInputAuthorization: true,
+            onUnavailable: {}) { event in
+                if case .synchronized = event { signal.yield(()); signal.finish() }
+            }
+        coordinator.attach(to: container)
+        terminal.terminalDelegate = coordinator
+        await host.present()
+        var iterator = ready.makeAsyncIterator()
+        await iterator.next()
+        defer { coordinator.detach() }
+
+        let markedRange = NSRange(location: 1, length: 0)
+        terminal.setMarkedText("あ", selectedRange: markedRange,
+                               replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(terminal.hasMarkedText())
+        let second = UUID(); epoch = second
+        // A later key dispatch must not lend its (new) grant to the buffered composition.
+        terminal.captureNativeKeyDispatch()
+        terminal.insertText("あ", replacementRange: markedRange)
+        terminal.nativeKeyDispatchDidFinish()
+        #expect(!terminal.hasMarkedText())
+
+        // The same composition lifetime under one unchanged grant still commits normally.
+        terminal.setMarkedText("い", selectedRange: markedRange,
+                               replacementRange: NSRange(location: NSNotFound, length: 0))
+        terminal.insertText("い", replacementRange: markedRange)
+        try await settle { await host.inputs.count == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        let inputs = await host.inputs
+        #expect(inputs.map(\.bytes) == [Array("い".utf8)])
+        #expect(inputs.map(\.authorization.epoch) == [second])
+        #expect(await host.unqualifiedInputs == 0)
+    }
+
     @Test func closingTheRemoteWindowClosesTheWorkspace() async throws {
         _ = NSApplication.shared
         let client = WorkspaceClientFixture()
@@ -398,6 +551,15 @@ struct RemoteWorkspaceTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         Issue.record("Condition not met before the settle deadline")
+    }
+    private func keyEvent(_ characters: String,
+                          modifiers: NSEvent.ModifierFlags = [],
+                          keyCode: UInt16 = 0) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                         context: nil, characters: characters,
+                         charactersIgnoringModifiers: characters,
+                         isARepeat: false, keyCode: keyCode)!
     }
 }
 
