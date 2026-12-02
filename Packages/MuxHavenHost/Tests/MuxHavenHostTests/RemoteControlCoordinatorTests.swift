@@ -128,6 +128,48 @@ struct RemoteControlCoordinatorTests {
         #expect(observed?.requestEnvelopeID != request.id)
     }
 
+    /// A denial or expiry answers the same peer envelope captured with the pending request.
+    /// The client can then retire only that consent request instead of the whole connection.
+    @Test func denialAndExpiryEventsCarryTheEnvelopeCapturedWithThePendingRequest() async throws {
+        let clock = ControlClock()
+        let fixture = try await ControlFixture.make(now: { clock.now })
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let attachment = UUID()
+        _ = try await fixture.coordinator.register(
+            peer: fixture.remote, terminalID: fixture.target.terminalID,
+            attachmentID: attachment, target: fixture.target)
+        let stream = await fixture.coordinator.changes()
+        var changes = stream.makeAsyncIterator()
+
+        let deniedEnvelope = UUID()
+        let denied = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: deniedEnvelope)
+        try await fixture.coordinator.deny(requestID: denied.id, owner: fixture.owner)
+        var observed: HostAccessCoordinator.ControlChange?
+        while let change = await changes.next() {
+            if change.requestID == denied.id { observed = change; break }
+        }
+        #expect(observed?.requestEnvelopeID == deniedEnvelope)
+        #expect(observed?.requestID != deniedEnvelope)
+        #expect(observed?.failure == .accessDenied)
+        #expect(observed?.grant == nil)
+
+        let expiredEnvelope = UUID()
+        let expiring = try await fixture.coordinator.requestControl(
+            peer: fixture.remote, attachmentID: attachment, requestEnvelopeID: expiredEnvelope)
+        clock.advance(.seconds(RemoteProtocolLimits.controlRequestLifetime))
+        #expect(try await fixture.coordinator.status(owner: fixture.owner)
+            .pendingControl.isEmpty)
+        observed = nil
+        while let change = await changes.next() {
+            if change.requestID == expiring.id { observed = change; break }
+        }
+        #expect(observed?.requestEnvelopeID == expiredEnvelope)
+        #expect(observed?.requestEnvelopeID != expiring.id)
+        #expect(observed?.failure == .timeout)
+    }
+
     /// A second approved ask for the attachment that already controls mints a fresh epoch
     /// through the same admission barrier. Only the exact superseded grant's release is a
     /// no-op; it cannot touch the current controller or admit input.

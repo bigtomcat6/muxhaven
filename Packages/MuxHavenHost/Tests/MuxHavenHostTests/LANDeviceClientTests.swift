@@ -476,20 +476,23 @@ private struct AttachedFixture {
 private func attach(
     _ fixture: Fixture,
     host: SyntheticHost,
+    session: TerminalSessionID? = nil,
     grid: TerminalGrid? = nil,
     channel: SyntheticChannel? = nil,
     collectUpdates: Bool = true
 ) async throws -> AttachedFixture {
     let resolvedGrid = try grid ?? TerminalGrid(columns: 80, rows: 24)
+    let resolvedSession = session ?? fixture.session
     let channel = channel ?? fixture.channel
-    let attaching = Task { try await fixture.client.attach(fixture.session) }
+    let attaching = Task { try await fixture.client.attach(resolvedSession) }
     let request = try await nextMessage(channel)
-    guard case .attach(.request(let session)) = request.payload else {
+    guard case .attach(.request(let requestedSession)) = request.payload else {
         throw SyntheticTestError.unexpectedMessage
     }
-    #expect(session == RemoteSessionReference(hostID: fixture.hostID, terminalID: fixture.session))
+    #expect(requestedSession == RemoteSessionReference(hostID: fixture.hostID,
+                                                       terminalID: resolvedSession))
     let descriptor = RemoteAttachment(
-        session: session,
+        session: requestedSession,
         attachmentID: UUID(),
         grid: resolvedGrid,
         snapshotID: UUID(),
@@ -1428,6 +1431,85 @@ struct LANDeviceClientTests {
         }
         attached.collector.cancel()
         await fixture.client.disconnect()
+    }
+
+    /// A denial or expiry that answers the exact pending ask is nonfatal: only that consent
+    /// request fails, while another grant and the live read-only view remain usable.
+    @Test func correlatedControlDenialOrExpiryKeepsOtherGrantsAndTheLiveView() async throws {
+        let fixture = try makeFixture()
+        let host = SyntheticHost(hostID: fixture.hostID)
+        try await handshake(fixture, host: host)
+        let controlling = try await attach(fixture, host: host)
+        try await synchronize(fixture, host: host, attached: controlling)
+        let grant = try await requestAndGrant(
+            fixture, host: host, attachmentID: controlling.descriptor.attachmentID)
+
+        let waiting = try await attach(fixture, host: host, session: TerminalSessionID())
+        try await synchronize(fixture, host: host, attached: waiting)
+        let waitingID = waiting.descriptor.attachmentID
+
+        let denied = try await fixture.client.requestControl(attachmentID: waitingID)
+        let deniedFrame = try await nextMessage(fixture.channel)
+        try #require(deniedFrame.payload == .requestControl(denied))
+        fixture.channel.feed(try host.frame(.error(.accessDenied),
+                                            requestID: deniedFrame.requestID))
+        try await eventually {
+            await fixture.client.currentState.control[waitingID] == .failed(.accessDenied)
+        }
+        #expect(await fixture.client.currentState.connection == .connected)
+        #expect(await fixture.client.currentState.control[controlling.descriptor.attachmentID]
+            == .controlling(grant))
+        #expect(await fixture.client.currentState.synchronization[waitingID] == .synchronized)
+        try fixture.client.enqueue(
+            .input(Data([0x41])),
+            attachmentID: controlling.descriptor.attachmentID,
+            expectedEpoch: grant.epoch)
+        let input = try await nextMessage(fixture.channel)
+        guard case .input(let sentInput) = input.payload else {
+            throw SyntheticTestError.unexpectedMessage
+        }
+        #expect(sentInput.grant == grant)
+        fixture.channel.feed(try host.frame(
+            .ack(.input(attachmentID: grant.attachmentID, epoch: grant.epoch,
+                        acceptedSequence: 1)),
+            requestID: input.requestID))
+
+        let expired = try await fixture.client.requestControl(attachmentID: waitingID)
+        let expiredFrame = try await nextMessage(fixture.channel)
+        try #require(expiredFrame.payload == .requestControl(expired))
+        fixture.channel.feed(try host.frame(.error(.timeout),
+                                            requestID: expiredFrame.requestID))
+        try await eventually {
+            await fixture.client.currentState.control[waitingID] == .failed(.timeout)
+        }
+        #expect(await fixture.client.currentState.connection == .connected)
+        #expect(await fixture.client.currentState.control[controlling.descriptor.attachmentID]
+            == .controlling(grant))
+        #expect(await fixture.client.currentState.synchronization[waitingID] == .synchronized)
+
+        controlling.collector.cancel()
+        waiting.collector.cancel()
+        await fixture.client.disconnect()
+    }
+
+    /// An outcome that no pending ask explains is not converted into a local consent result;
+    /// it remains a connection failure so the viewer cannot keep unverified authority state.
+    @Test func uncorrelatedControlFailureStillFailsClosed() async throws {
+        let fixture = try makeFixture()
+        let host = SyntheticHost(hostID: fixture.hostID)
+        try await handshake(fixture, host: host)
+        let attached = try await attach(fixture, host: host)
+        try await synchronize(fixture, host: host, attached: attached)
+        _ = try await fixture.client.requestControl(
+            attachmentID: attached.descriptor.attachmentID)
+        _ = try await nextMessage(fixture.channel)
+        fixture.channel.feed(try host.frame(.error(.accessDenied), requestID: UUID()))
+        try await eventually {
+            if case .failed = await fixture.client.currentState.connection { return true }
+            return false
+        }
+        #expect(await fixture.client.currentState.connection == .failed(.accessDenied))
+        attached.collector.cancel()
     }
 
     /// The hello reply can be read before `connect` reaches its await. Installing the completion

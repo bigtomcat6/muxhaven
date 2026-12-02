@@ -591,10 +591,16 @@ public actor LANHostGateway {
         }
         guard !change.controlling else { return false }
         if let failure = change.failure {
-            // An approval outcome is not loss of the connection or of another grant.
+            // An approval outcome is not loss of the connection or of another grant. It must
+            // answer the exact peer ask the coordinator captured. A missing envelope is a
+            // broken invariant; close so no fabricated or borrowed correlation is accepted.
+            guard let requestEnvelopeID = change.requestEnvelopeID else {
+                close(state)
+                return true
+            }
             do {
                 try await send(state, try RemoteMessage(
-                    requestID: UUID(), connectionID: state.negotiatedConnectionID,
+                    requestID: requestEnvelopeID, connectionID: state.negotiatedConnectionID,
                     generation: owner.generation, sequence: 1, payload: .error(failure)))
                 return false
             } catch {

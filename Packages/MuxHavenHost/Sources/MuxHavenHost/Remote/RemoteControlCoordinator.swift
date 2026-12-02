@@ -192,8 +192,9 @@ actor HostAccessCoordinator {
         let controlling: Bool
         let grant: ControlGrant?
         var requestID: UUID?
-        /// The peer's original request envelope for an approval grant. The coordinator
-        /// captures it with the pending request so a grant can never borrow a newer ask.
+        /// The peer's original request envelope captured with the pending approval. A grant
+        /// or denial/expiry outcome answers exactly this ask, never a later request, the
+        /// attachment, a grant epoch or a Host-minted ID.
         var requestEnvelopeID: UUID?
         var failure: RemoteConnectionFailure?
         var connectionClosed = false
@@ -478,9 +479,13 @@ actor HostAccessCoordinator {
             throw RemoteControlAccessError.stale
         }
         let expired = now() >= value.deadline
+        // Echo the exact peer ask envelope captured with the pending approval so the client
+        // can mark only that consent request denied/expired. A missing envelope is a broken
+        // invariant; the gateway closes the connection instead of borrowing another ID.
         emit(ControlChange(connectionID: value.request.connectionID,
                            attachmentID: value.request.attachmentID,
                            controlling: false, grant: nil, requestID: value.request.id,
+                           requestEnvelopeID: value.requestEnvelopeID,
                            failure: expired ? .timeout : .accessDenied))
         publishStatus()
         if expired { throw RemoteControlAccessError.expired }
@@ -815,10 +820,16 @@ actor HostAccessCoordinator {
             }
             guard now() >= value.deadline || !live else { continue }
             pending.removeValue(forKey: id)
+            // A timed-out consent answers its exact retained peer envelope; the client marks
+            // only that request denied/expired instead of discarding unrelated grants and its
+            // live read-only view. A missing envelope is a broken invariant that closes the
+            // connection rather than borrowing another request or ID.
+            let expired = now() >= value.deadline
             emit(ControlChange(connectionID: value.request.connectionID,
                                attachmentID: value.request.attachmentID,
                                controlling: false, grant: nil, requestID: value.request.id,
-                               failure: now() >= value.deadline ? .timeout : .cancelled))
+                               requestEnvelopeID: expired ? value.requestEnvelopeID : nil,
+                               failure: expired ? .timeout : .cancelled))
         }
         scheduleExpiry()
     }

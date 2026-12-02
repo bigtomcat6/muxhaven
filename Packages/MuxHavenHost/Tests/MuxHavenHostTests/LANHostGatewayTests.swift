@@ -566,7 +566,8 @@ private struct GatewayFixture {
     let relaxed: TerminalSession
     let grid: TerminalGrid
 
-    static func make(disabled: Bool = false, terminal: HostedTerminal? = nil) async throws -> GatewayFixture {
+    static func make(disabled: Bool = false, terminal: HostedTerminal? = nil,
+                     controlClock: GatewayTestClock? = nil) async throws -> GatewayFixture {
         let local = try GatewayLocalPeer()
         let clock = GatewayTestClock()
         let owner = HostReference(hostID: UUID(), generation: UUID())
@@ -578,7 +579,8 @@ private struct GatewayFixture {
         let relaxed = TerminalSession(title: "beta terminal", workingDirectory: "/tmp/beta",
                                       harness: .shell, process: .running)
         let source = GatewaySource(sessions: [strict, relaxed], grid: grid, terminal: terminal)
-        let coordinator = HostAccessCoordinator(owner: owner, now: { clock.now() })
+        let coordinator = HostAccessCoordinator(owner: owner,
+                                                now: { (controlClock ?? clock).now() })
         let gateway = LANHostGateway(owner: owner, trust: trust, coordinator: coordinator,
                                      source: source, clock: clock)
         return GatewayFixture(owner: owner, deviceID: deviceID, clock: clock, trust: trust,
@@ -1471,16 +1473,68 @@ struct LANHostGatewayTests {
 
         try client.attach(second)
         let b = try await readAttach(channel)
-        try client.requestControl(session: second, attachmentID: b.attachment.attachmentID,
-                                  deviceID: fixture.deviceID)
+        let envelope = try client.requestControl(session: second, attachmentID: b.attachment.attachmentID,
+                                                 deviceID: fixture.deviceID)
         let denied = try await waitForPending(fixture, channel: channel)
         try await fixture.coordinator.deny(requestID: denied.request.id, owner: owner)
         let outcome = try await channel.nextMessage()
+        #expect(outcome.requestID == envelope)
+        #expect(outcome.requestID != denied.request.id)
         #expect(outcome.payload == .error(.accessDenied))
         try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
         let ack = try await channel.nextMessageOrNil()
         #expect(ack?.payload == .ack(.input(attachmentID: grant.attachmentID, epoch: grant.epoch,
                                           acceptedSequence: 1)))
+        await fixture.gateway.stop()
+    }
+
+    /// Expiry answers the exact original ask envelope and is nonfatal: the viewer keeps its
+    /// synchronized read-only view and an unrelated grant stays usable.
+    @Test func expiredControlEchoesItsOriginalEnvelopeAndKeepsTheViewerConnected() async throws {
+        let controlClock = GatewayTestClock()
+        let fixture = try await GatewayFixture.make(controlClock: controlClock)
+        defer { fixture.finish() }
+        try await fixture.enableSharing()
+        let (channel, client) = try await bootstrap(fixture)
+        let owner = try fixture.local.peer.localOwner()
+        let first = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                           terminalID: fixture.strict.id)
+        let second = RemoteSessionReference(hostID: fixture.owner.hostID,
+                                            terminalID: fixture.relaxed.id)
+        try client.attach(first)
+        let a = try await readAttach(channel)
+        try client.requestControl(session: first, attachmentID: a.attachment.attachmentID,
+                                  deviceID: fixture.deviceID)
+        let requested = try await waitForPending(fixture, channel: channel)
+        let grant = try await fixture.coordinator.approve(requestID: requested.request.id, owner: owner)
+        #expect(try await channel.nextMessage().payload == .ack(.controlGranted(grant)))
+
+        try client.attach(second)
+        let b = try await readAttach(channel)
+        let envelope = try client.requestControl(session: second,
+                                                 attachmentID: b.attachment.attachmentID,
+                                                 deviceID: fixture.deviceID)
+        _ = try await waitForPending(fixture, channel: channel)
+        controlClock.advance(by: .seconds(RemoteProtocolLimits.controlRequestLifetime))
+        #expect(try await fixture.coordinator.status(owner: owner).pendingControl.isEmpty)
+        let outcome = try await channel.nextMessage()
+        #expect(outcome.requestID == envelope)
+        #expect(outcome.payload == .error(.timeout))
+        #expect(!(await channel.isClosed))
+
+        // The view and the unrelated grant survive the expired consent.
+        try client.send(payload: .catalogue(.subscribe))
+        guard case .catalogue(.update) = try await channel.nextMessage().payload else {
+            throw GatewayTestError.unexpectedMessage
+        }
+        try client.sendInput(grant, sequence: 1, event: .input(Data([65])))
+        let ack = try await channel.nextMessage()
+        guard case .ack(.input(let id, let epoch, let sequence)) = ack.payload else {
+            throw GatewayTestError.unexpectedMessage
+        }
+        #expect(id == grant.attachmentID)
+        #expect(epoch == grant.epoch)
+        #expect(sequence == 1)
         await fixture.gateway.stop()
     }
 
