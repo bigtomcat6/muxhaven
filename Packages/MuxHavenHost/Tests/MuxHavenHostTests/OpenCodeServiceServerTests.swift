@@ -878,17 +878,37 @@ struct OpenCodeServiceServerTests {
     @Test func clientExitWithoutRetireStillEnds() async throws {
         try await run { f, snapshot, generation, path, _, _ in
             let client = try startBoundClient(path: path, root: f.root, acquire: acquire(snapshot, generation))
-            defer {
+            // waitUntilExit can miss an exit that races its run-loop join, so poll the
+            // borrowed child from a cooperative task instead. Both success and cleanup
+            // use the deadline; the join must never hang the suite.
+            func waitForChildExit(timeout: Duration = TestDeadline.progress) async -> Bool {
+                let deadline = ContinuousClock.now + timeout
+                while client.child.isRunning {
+                    guard ContinuousClock.now < deadline else { return false }
+                    await withCheckedContinuation { continuation in
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(10)) {
+                            continuation.resume()
+                        }
+                    }
+                }
+                return true
+            }
+            do {
+                try await waitForGate(client.gate, child: client.child)
+                try client.input.fileHandleForWriting.close()
+                try #require(await waitForChildExit(), "client process did not exit before the deadline")
+                #expect(client.child.terminationStatus == 0)
+                #expect(try await waitForEvent(f, "eof"))
+                #expect(try !f.events().contains(where: { $0.hasPrefix("interrupt:") }))
+            } catch {
                 try? client.input.fileHandleForWriting.close()
                 if client.child.isRunning { client.child.terminate() }
-                client.child.waitUntilExit()
+                if !(await waitForChildExit(timeout: .seconds(2))) {
+                    _ = kill(client.child.processIdentifier, SIGKILL)
+                    #expect(await waitForChildExit(timeout: .seconds(1)), "client did not exit after SIGKILL")
+                }
+                throw error
             }
-            try await waitForGate(client.gate, child: client.child)
-            try client.input.fileHandleForWriting.close()
-            client.child.waitUntilExit()
-            #expect(client.child.terminationStatus == 0)
-            #expect(try await waitForEvent(f, "eof"))
-            #expect(try !f.events().contains(where: { $0.hasPrefix("interrupt:") }))
         }
     }
 
