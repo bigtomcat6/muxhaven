@@ -41,7 +41,8 @@ struct LANSharingServiceTests {
              identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity
                 = { _ in throw DeviceIdentityError.signedProductionACLUnverified },
              validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
-                = LANSharingService.productionValidateBinding) throws {
+                = LANSharingService.productionValidateBinding,
+             listenerFactory: LANInboundListenerFactory? = nil) throws {
             root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
                 .appendingPathComponent("mh-lan-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
@@ -66,7 +67,8 @@ struct LANSharingServiceTests {
             service = LANSharingService(host: host, ownership: ownership, directory: remote,
                                         authorization: authorize ? authorization : nil,
                                         identityProvider: identityProvider,
-                                        validateBinding: validateBinding)
+                                        validateBinding: validateBinding,
+                                        listenerFactory: listenerFactory)
         }
 
         /// Live-binding proof for this fixture's exact loopback selection. Tests
