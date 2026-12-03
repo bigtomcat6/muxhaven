@@ -179,7 +179,6 @@ private final class ListenerFactoryProbe: @unchecked Sendable {
         let owner: HostReference
         let deviceID: DeviceID
         let store: RemoteAccessStore
-        let trustIsDisabled: Bool
         let gateway: LANHostGateway
     }
 
@@ -190,36 +189,33 @@ private final class ListenerFactoryProbe: @unchecked Sendable {
 
     private let endpoint: LANEndpoint
     private let state = Mutex(State())
-    private let gate = StartupGate()
     private let listenerStopGate: StartupGate?
+    private let didBind: @Sendable () -> Void
 
-    init(endpoint: LANEndpoint, listenerStopGate: StartupGate? = nil) {
+    init(endpoint: LANEndpoint, listenerStopGate: StartupGate? = nil,
+         didBind: @escaping @Sendable () -> Void) {
         self.endpoint = endpoint
         self.listenerStopGate = listenerStopGate
+        self.didBind = didBind
     }
 
     var invocations: [Invocation] { state.withLock { $0.invocations } }
     var listeners: [SyntheticInboundListener] { state.withLock { $0.listeners } }
 
-    func holdStartup() { gate.hold() }
-    func releaseStartup() { gate.release() }
-    var arrivalCount: Int { gate.arrivalCount }
-
     func make(binding: LANListenerBinding, policy: LANSharingPolicy,
               identity: DeviceTLSIdentity, owner: HostReference,
-              trust: RemoteAccessStore, gateway: LANHostGateway) async throws -> any LANInboundListener {
-        await gate.arrive()
+              trust: RemoteAccessStore, gateway: LANHostGateway) -> any LANInboundListener {
         let invocation = Invocation(binding: binding, policy: policy, owner: owner,
-                                     deviceID: identity.deviceID, store: trust,
-                                     trustIsDisabled: trust.isAccessDisabled, gateway: gateway)
+                                     deviceID: identity.deviceID, store: trust, gateway: gateway)
         let listener = SyntheticInboundListener(endpoint: endpoint,
                                                 stopGate: listenerStopGate)
         state.withLock { $0.invocations.append(invocation); $0.listeners.append(listener) }
+        didBind()
         return listener
     }
 }
 
-/// One-shot startup hold so a test can place a committed stop inside the bind.
+/// One-shot hold at a synthetic preparation or listener-close boundary.
 private final class StartupGate: @unchecked Sendable {
     private struct State {
         var held = false
@@ -269,9 +265,10 @@ private struct LANLifecycleFixture {
          identity: DeviceTLSIdentity? = nil,
          validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
             = LANSharingServiceTests.Fixture.loopbackBinding,
-         listenerStopGate: StartupGate? = nil) throws {
+         listenerStopGate: StartupGate? = nil,
+         didBind: @escaping @Sendable () -> Void = {}) throws {
         let probe = ListenerFactoryProbe(endpoint: endpoint,
-                                         listenerStopGate: listenerStopGate)
+                                         listenerStopGate: listenerStopGate, didBind: didBind)
         let resolvedIdentity = try identity ?? LANSharingServiceTests.syntheticIdentity()
         factory = probe
         self.identity = resolvedIdentity
@@ -281,8 +278,8 @@ private struct LANLifecycleFixture {
             authorization: nil, identityProvider: { _ in resolvedIdentity },
             validateBinding: validateBinding,
             listenerFactory: { binding, policy, identity, owner, trust, gateway in
-                try await probe.make(binding: binding, policy: policy, identity: identity,
-                                     owner: owner, trust: trust, gateway: gateway)
+                probe.make(binding: binding, policy: policy, identity: identity,
+                           owner: owner, trust: trust, gateway: gateway)
             })
     }
 
@@ -366,7 +363,7 @@ struct LANSharingLifecycleTests {
         #expect(invocation.policy.enabled && invocation.policy.address == "127.0.0.1")
         #expect(invocation.owner == f.owner)
         #expect(invocation.deviceID == f.identity.deviceID)
-        #expect(!invocation.trustIsDisabled)
+        #expect(!invocation.store.isAccessDisabled)
         try invocation.store.verifyOwner(f.base.host.hostID)
         let gateway = try #require(await f.service.gateway)
         #expect(invocation.gateway === gateway)
@@ -401,35 +398,20 @@ struct LANSharingLifecycleTests {
         await f.finish()
     }
 
-    /// The live address vanishes while the bind is suspended at the factory. The
-    /// late listener is closed and nothing is published.
+    /// The live address vanishes at bind. The listener is closed without publishing.
     @Test func staleLiveAddressAfterFactoryClosesListenerWithoutPublishing() async throws {
         let available = Mutex(true)
         let live: @Sendable (LANSharingPolicy) throws -> Void = { _ in
             guard available.withLock({ $0 }) else { throw LANTLSError.interfaceUnavailable }
         }
-        let f = try LANLifecycleFixture(endpoint: try makeEndpoint(), validateBinding: live)
+        let f = try LANLifecycleFixture(endpoint: try makeEndpoint(), validateBinding: live,
+                                        didBind: { available.withLock { $0 = false } })
         try await f.publish()
         try f.enablePolicy()
-        f.factory.holdStartup()
         await f.service.start()
-        let attempt = Task { () -> DeviceAdministrationError? in
-            do {
-                _ = try await f.service.authorize(f.selection, owner: f.owner)
-                return nil
-            } catch let error as DeviceAdministrationError {
-                return error
-            } catch {
-                return .unavailable
-            }
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await f.service.authorize(f.selection, owner: f.owner)
         }
-        let arrived = await waitForArrival(f.factory, count: 1)
-        #expect(arrived)
-        // The exact live address vanishes while the bind is suspended.
-        available.withLock { $0 = false }
-        f.factory.releaseStartup()
-        let outcome = await attempt.value
-        #expect(outcome == .unavailable)
         let listener = try #require(f.factory.listeners.first)
         #expect(listener.isStopped)
         #expect(await f.service.gateway == nil)
@@ -437,16 +419,15 @@ struct LANSharingLifecycleTests {
         await f.finish()
     }
 
-    /// A committed stop while the bind is still suspended waits for the late
-    /// listener and owns its cleanup: the listener is closed before stop returns
-    /// and the attempt reports the typed refusal. No endpoint is published.
-    @Test func stopDuringStartupOwnsTheLateListener() async throws {
-        let listenerStopGate = StartupGate()
-        let f = try LANLifecycleFixture(endpoint: try makeEndpoint(),
-                                        listenerStopGate: listenerStopGate)
+    /// A suspended preparation owns no listener: stop completes without it,
+    /// and resuming preparation cannot initiate a bind after the fence.
+    @Test func stopDoesNotWaitForSuspendedPreparation() async throws {
+        let prepare = StartupGate()
+        let f = try LANLifecycleFixture(endpoint: try makeEndpoint())
         try await f.publish()
         try f.enablePolicy()
-        f.factory.holdStartup()
+        prepare.hold()
+        await f.service.setBindPreparationForTesting { await prepare.arrive() }
         await f.service.start()
         let attempt = Task { () -> DeviceAdministrationError? in
             do {
@@ -458,50 +439,32 @@ struct LANSharingLifecycleTests {
                 return .unavailable
             }
         }
-        let arrived = await waitForArrival(f.factory, count: 1)
-        #expect(arrived)
+        #expect(await waitForArrival(prepare))
         let stopFinished = Mutex(false)
         let stopping = Task {
             await f.service.stop()
             stopFinished.withLock { $0 = true }
         }
-        for _ in 0..<200 where !(await f.base.host.lanSharingClosedForTesting) {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(await f.base.host.lanSharingClosedForTesting)
-        listenerStopGate.hold()
-        f.factory.releaseStartup()
-        let listenerStopEntered = await waitForListenerStop(listenerStopGate)
-        #expect(listenerStopEntered)
-        // The stop lost the bind claim race and must still be waiting for the
-        // externally created listener to close; it may not report success early.
-        #expect(!stopFinished.withLock { $0 })
-        listenerStopGate.release()
+        #expect(await waitForFlag(stopFinished))
+        prepare.release()
         await stopping.value
         let outcome = await attempt.value
         #expect(outcome == .unavailable)
-        let listener = try #require(f.factory.listeners.first)
-        #expect(listener.isStopped)
+        #expect(f.factory.invocations.isEmpty)
         #expect(await f.service.gateway == nil)
         #expect(!(await f.service.status().enabled))
         await f.finish()
     }
 
-    /// A stop that commits after the pre-bind proof but before the synchronous
-    /// bind claim wins: no listener factory is invoked at all, the admitted
-    /// tenure is dropped dirty and no endpoint is published.
-    @Test func stopWinsBeforeBindInitiationWithoutInvokingTheFactory() async throws {
+    /// Cancellation during effect-free preparation must not reach the factory.
+    @Test func cancelledPreparationCannotInitiateBind() async throws {
         let f = try LANLifecycleFixture(endpoint: try makeEndpoint())
         try await f.publish()
         try f.enablePolicy()
         await f.service.start()
-        let (arrivalStream, arrival) = AsyncStream<Void>.makeStream()
-        let (releaseStream, release) = AsyncStream<Void>.makeStream()
-        await f.service.setBindBarrierForTesting {
-            arrival.yield(())
-            var iterator = releaseStream.makeAsyncIterator()
-            _ = await iterator.next()
-        }
+        let prepare = StartupGate()
+        prepare.hold()
+        await f.service.setBindPreparationForTesting { await prepare.arrive() }
         let attempt = Task { () -> DeviceAdministrationError? in
             do {
                 _ = try await f.service.authorize(f.selection, owner: f.owner)
@@ -512,10 +475,9 @@ struct LANSharingLifecycleTests {
                 return .unavailable
             }
         }
-        var iterator = arrivalStream.makeAsyncIterator()
-        #expect(await iterator.next() != nil)
-        await f.service.stop()
-        release.yield(())
+        #expect(await waitForArrival(prepare))
+        attempt.cancel()
+        prepare.release()
         let outcome = await attempt.value
         #expect(outcome == .unavailable)
         #expect(f.factory.invocations.isEmpty)
@@ -531,14 +493,23 @@ struct LANSharingLifecycleTests {
         await f.finish()
     }
 
-    /// The managed generation is superseded while the listener factory is
-    /// suspended. Re-proving the exact published generation after the factory
-    /// returns closes the late listener and keeps the endpoint unavailable.
-    @Test func retiredGenerationAtFactoryReturnKeepsEndpointUnavailable() async throws {
-        let f = try LANLifecycleFixture(endpoint: try makeEndpoint())
+    /// After bind, let a different directory connection supersede the owner
+    /// during the final selection proof, before any endpoint is published.
+    @Test func supersededGenerationDuringFinalProofCannotPublish() async throws {
+        let checking = Mutex(false)
+        let release = DispatchSemaphore(value: 0)
+        let (proof, arrived) = AsyncStream<Void>.makeStream()
+        let f = try LANLifecycleFixture(endpoint: try makeEndpoint(), validateBinding: { policy in
+            try LANSharingServiceTests.Fixture.loopbackBinding(policy)
+            guard checking.withLock({ $0 }) else { return }
+            arrived.yield(())
+            guard release.wait(timeout: .now() + .seconds(5)) == .success else {
+                throw LANLifecycleTestError.timeout
+            }
+        }, didBind: { checking.withLock { $0 = true } })
+        let writer = try HostDirectoryStore(directory: f.base.root.appendingPathComponent("directory"))
         try await f.publish()
         try f.enablePolicy()
-        f.factory.holdStartup()
         await f.service.start()
         let attempt = Task { () -> DeviceAdministrationError? in
             do {
@@ -550,14 +521,12 @@ struct LANSharingLifecycleTests {
                 return .unavailable
             }
         }
-        let arrived = await waitForArrival(f.factory, count: 1)
-        #expect(arrived)
-        // A successor generation is published for the same managed build while
-        // the factory is still suspended.
-        try await f.base.directory.publishExecutingGeneration(
+        var iterator = proof.makeAsyncIterator()
+        #expect(await iterator.next() != nil)
+        try await writer.publishExecutingGeneration(
             HostReference(hostID: f.base.host.hostID, generation: UUID()),
             build: f.base.build)
-        f.factory.releaseStartup()
+        release.signal()
         let outcome = await attempt.value
         #expect(outcome == .unavailable)
         let listener = try #require(f.factory.listeners.first)
@@ -567,6 +536,7 @@ struct LANSharingLifecycleTests {
         let status = await f.service.status()
         #expect(!status.enabled && status.boundEndpoint == nil)
         #expect(status.availability == .unavailable)
+        #expect(listener.acceptWaiterCount == 0)
         await f.finish()
     }
 
@@ -664,7 +634,7 @@ struct LANSharingLifecycleTests {
                 return .unavailable
             }
         }
-        let entered = await waitForListenerStop(stopGate)
+        let entered = await waitForArrival(stopGate)
         #expect(entered)
         let invocation = try #require(f.factory.invocations.first)
         // The factory retained this store; it must already be fenced while the
@@ -690,9 +660,10 @@ struct LANSharingLifecycleTests {
 
     /// Unexpected accept EOF for the current listener clears availability and
     /// tears down its gateway and viewer connection. A local terminal is not
-    /// touched, and an intentional stop afterwards stays idempotent.
-    @Test func unexpectedAcceptEndRetiresTheViewingLane() async throws {
-        let f = try LANLifecycleFixture(endpoint: try makeEndpoint())
+    /// touched, and an intentional stop joins the exact cleanup in flight.
+    @Test func stopJoinsUnexpectedAcceptEndTeardown() async throws {
+        let close = StartupGate()
+        let f = try LANLifecycleFixture(endpoint: try makeEndpoint(), listenerStopGate: close)
         try await f.publish()
         try f.enablePolicy()
         await f.service.start()
@@ -719,15 +690,16 @@ struct LANSharingLifecycleTests {
         #expect(!channel.isClosed)
 
         // The external listener stops accepting without an intentional stop.
+        close.hold()
         listener.finishAccepting()
-        let stopped = await waitForStopped(listener)
-        #expect(stopped)
+        #expect(await waitForArrival(close))
         let unavailable = await waitForLaneUnavailable(f.service)
         #expect(unavailable)
         let closed = await waitForClosed(channel)
         #expect(closed)
         #expect(await f.service.gateway == nil)
         #expect(await f.service.trustForTesting() == nil)
+        #expect(trust.isAccessDisabled && !trust.isShutDown)
         let status = await f.service.status()
         #expect(!status.enabled && status.boundEndpoint == nil)
         #expect(status.availability == .unavailable)
@@ -735,9 +707,22 @@ struct LANSharingLifecycleTests {
         // Local Host and terminals stay out of LAN teardown.
         #expect(!(await f.base.host.stopped))
         #expect(await f.base.host.runtimeInfo() != nil)
-        // An intentional stop after the unexpected end remains idempotent.
-        await f.service.stop()
-        #expect(listener.isStopped)
+        let stopFinished = Mutex(false)
+        let stopping = Task {
+            await f.service.stop()
+            stopFinished.withLock { $0 = true }
+            return listener.isStopped
+        }
+        for _ in 0..<200 where !(await f.base.host.lanSharingClosedForTesting) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await f.base.host.lanSharingClosedForTesting)
+        #expect(!(await waitForFlag(stopFinished, attempts: 20)))
+        #expect(!listener.isStopped)
+        #expect(await f.base.host.runtimeInfo() != nil)
+        close.release()
+        #expect(await stopping.value)
+        #expect(close.arrivalCount == 1)
         #expect(!(await f.base.host.stopped))
         await f.finish()
     }
@@ -938,14 +923,6 @@ struct LANSharingLifecycleTests {
     }
 }
 
-private func waitForArrival(_ probe: ListenerFactoryProbe, count: Int) async -> Bool {
-    for _ in 0..<200 {
-        if probe.arrivalCount >= count { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return probe.arrivalCount >= count
-}
-
 private func waitForClosed(_ channel: LifecycleChannel) async -> Bool {
     for _ in 0..<200 {
         if channel.isClosed { return true }
@@ -962,7 +939,7 @@ private func waitForNoAcceptWaiters(_ listener: SyntheticInboundListener) async 
     return listener.acceptWaiterCount == 0
 }
 
-private func waitForListenerStop(_ gate: StartupGate) async -> Bool {
+private func waitForArrival(_ gate: StartupGate) async -> Bool {
     for _ in 0..<200 {
         if gate.arrivalCount > 0 { return true }
         try? await Task.sleep(for: .milliseconds(10))
@@ -970,12 +947,12 @@ private func waitForListenerStop(_ gate: StartupGate) async -> Bool {
     return gate.arrivalCount > 0
 }
 
-private func waitForStopped(_ listener: SyntheticInboundListener) async -> Bool {
-    for _ in 0..<200 {
-        if listener.isStopped { return true }
+private func waitForFlag(_ flag: borrowing Mutex<Bool>, attempts: Int = 200) async -> Bool {
+    for _ in 0..<attempts {
+        if flag.withLock({ $0 }) { return true }
         try? await Task.sleep(for: .milliseconds(10))
     }
-    return listener.isStopped
+    return flag.withLock { $0 }
 }
 
 private func waitForLaneUnavailable(_ service: LANSharingService) async -> Bool {

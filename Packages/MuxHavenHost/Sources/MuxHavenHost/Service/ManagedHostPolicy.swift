@@ -351,6 +351,14 @@ public actor ManagedHostPolicy {
         }
     }
 
+    #if os(macOS)
+    func publishLANListener(_ endpoint: LANEndpoint, namespace: String,
+                            store: RemoteAccessStore, gate: LANSharingStopGate) async throws {
+        try await directory.publishLANListener(endpoint, host: reference, build: build,
+                                               namespace: namespace, store: store, gate: gate)
+    }
+    #endif
+
     /// Forward the owner admission with this policy's exact Host reference. The
     /// directory remains the only authority that can return a new `.execute`.
     func admitMaintenance(
