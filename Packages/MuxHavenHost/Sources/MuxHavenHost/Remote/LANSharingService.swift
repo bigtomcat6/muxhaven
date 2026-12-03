@@ -18,6 +18,16 @@ final class LANSharingStopGate: Sendable {
     private struct State {
         var closed = false
         var store: RemoteAccessStore?
+        /// One external listener bind has been initiated and its result has not
+        /// settled yet. It is set under the same mutex as the stop commit: a
+        /// stop that commits first refuses the claim, so no factory runs; a
+        /// stop that commits afterwards cannot prove that no external listener
+        /// exists and never publishes the late result. Production supplies no
+        /// factory, so no external bind exists there.
+        var binding = false
+        /// Stops that lost the bind claim race and are waiting for that exact
+        /// result to be published or closed.
+        var bindWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
     private let state = Mutex(State())
@@ -76,6 +86,76 @@ final class LANSharingStopGate: Sendable {
         }
     }
 
+    /// Claims the one external listener bind that may start for this activation.
+    /// The claim is decided under the same mutex as the synchronous stop
+    /// commit: a stop that has committed or been requested first refuses the
+    /// claim, so no listener factory runs after that fence. A claim that wins
+    /// stays recorded until the binder publishes or closes the returned
+    /// listener, so a stop that loses the race can wait for that exact result
+    /// instead of assuming an unresolved await means no external listener
+    /// exists.
+    func claimBind() -> Bool {
+        state.withLock { state in
+            guard !state.closed, !state.binding, !isClosingLocked else { return false }
+            state.binding = true
+            return true
+        }
+    }
+
+    /// Publishes the bound listener atomically with the stop commit. The
+    /// publication closure runs while the stop mutex is held, so a stop either
+    /// commits first (publication is refused and the caller closes the late
+    /// listener) or sees the published listener and owns its teardown. Returns
+    /// false when this exact claim may not publish.
+    func commitBind(_ publish: () -> Void) -> Bool {
+        state.withLock { state in
+            guard state.binding, !state.closed, !isClosingLocked else { return false }
+            publish()
+            return true
+        }
+    }
+
+    /// Settles the claim after its listener was published or closed, resuming
+    /// every stop that lost the claim race and waited for this exact outcome.
+    func settleBind() {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.binding = false
+            let waiters = state.bindWaiters
+            state.bindWaiters.removeAll()
+            return waiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Waits for every claimed bind to publish or close its listener before a
+    /// committed stop reports success. A bind that loses the publication race
+    /// closes its own late handle and only then settles, so this wait is also
+    /// the proof that the stop's cleanup includes external late results.
+    func waitForBindSettlement() async {
+        await withCheckedContinuation { continuation in
+            let registered = state.withLock { state -> Bool in
+                guard state.binding else { return false }
+                state.bindWaiters.append(continuation)
+                return true
+            }
+            if !registered { continuation.resume() }
+        }
+    }
+
+    /// Synchronously closes the inbound admission of the store this gate
+    /// registered for the refused activation, before any awaited cleanup. A
+    /// store handle retained by the factory, gateway or pairing coordinator
+    /// then cannot admit trust, pairing or writes while teardown suspends. The
+    /// tenure is not certified clean and stays dirty for explicit local
+    /// recovery.
+    @discardableResult
+    func refuseStoreAdmission(_ store: RemoteAccessStore) -> Bool {
+        state.withLock { state in
+            guard state.store === store else { return false }
+            return store.closeInboundAdmission { true }
+        }
+    }
+
     private var isClosingLocked: Bool { closing.withLock { $0 > 0 } }
 }
 
@@ -93,10 +173,14 @@ protocol LANInboundListener: Sendable {
 /// Injected listener boundary. It receives only the already-proven exact live
 /// numeric selection, this generation's current durable opt-in, the enrolled
 /// identity (read-only), and the owner-bound trust/gateway admitted under the
-/// stop gate. Returning a listener grants no authority; the service repeats the
-/// owner, opt-in and live numeric proof after the await before publishing it.
-/// A factory must not retain a listener when it throws; production never
-/// supplies this seam, so no external listener is created there.
+/// stop gate. The service claims the one external bind under that same stop
+/// mutex before calling the factory. Returning a listener grants no authority:
+/// the service re-proves the exact published generation, owner lock, selection
+/// and endpoint after the await before publishing it. A stop that commits after
+/// the claim waits for the late result to be closed or published, so an in-flight
+/// factory is never treated as proof that no external listener exists. A factory
+/// must not retain a listener when it throws; production never supplies this
+/// seam, so no external listener is created there.
 typealias LANInboundListenerFactory = @Sendable (
     _ binding: LANListenerBinding,
     _ policy: LANSharingPolicy,
@@ -139,6 +223,10 @@ actor LANSharingService {
     /// Controlled interleaving seam after the exact attempt reservation and
     /// before its first asynchronous owner check. Inert in production.
     private var authorizationBarrierForTesting: (@Sendable () async -> Void)?
+    /// Controlled interleaving seam after the pre-bind selection proof and
+    /// before the synchronous bind claim. Inert in production; tests use it to
+    /// commit a stop before any external listener can start.
+    private var bindBarrierForTesting: (@Sendable () async -> Void)?
     private var policy: LANSharingPolicy
     private var trust: RemoteAccessStore?
     private var identity: DeviceTLSIdentity?
@@ -196,6 +284,13 @@ actor LANSharingService {
         authorizationBarrierForTesting = barrier
     }
 
+    /// Controlled interleaving seam after the pre-bind proof and before the
+    /// synchronous bind claim. Inert in production; tests use it to place a
+    /// committed stop before any external bind starts.
+    func setBindBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
+        bindBarrierForTesting = barrier
+    }
+
     func start() async {
         guard !started, !stopGate.isClosed else { return }
         started = true
@@ -203,6 +298,10 @@ actor LANSharingService {
         // the visible `problem` already keeps the status honest.
         _ = await activate()
     }
+
+    /// Trailing recovery detail for a lost inbound source, distinct from the
+    /// disabled-by-default production listener reason.
+    private static let listenerEnded = "LAN listener stopped accepting connections"
 
     /// The only durable reason a successful authorization leaves LAN access
     /// unavailable: this checkpoint never starts the external listener.
@@ -358,19 +457,34 @@ actor LANSharingService {
     }
 
     /// Opens the one accepted activation's inbound source. This checkpoint still
-    /// never opens a listener in production (`listenerFactory == nil`); only a test
-    /// supplies a deterministic in-memory source. The factory runs after the
-    /// owner-bound store and view-only gateway exist, and its result is published
-    /// only if this exact activation is still live. Every accepted channel is
-    /// handed to that same gateway; nothing else may serve a remote peer.
+    /// never opens a listener in production (`listenerFactory == nil`); only a
+    /// test supplies a deterministic in-memory source.
+    ///
+    /// The pre-bind selection proof is preparation. Its last synchronous step
+    /// claims the one external bind under the same mutex as the stop commit, so
+    /// a stop that commits first prevents the factory from running. A stop that
+    /// commits after the claim owns the late result: it waits for this attempt
+    /// to publish or close the listener before reporting success. Returning a
+    /// listener still grants no authority; the exact published generation,
+    /// owner lock, selection and endpoint are re-proved after the await before
+    /// anything is published. Every accepted channel is handed only to the
+    /// activation's owner-bound, view-only gateway.
     private func bindInbound(policy: LANSharingPolicy, binding: LANListenerBinding,
                              identity: DeviceTLSIdentity, admitted: Admission,
                              factory: LANInboundListenerFactory) async throws {
-        // Refuse before invoking any external bind if this activation was already
-        // stopped or replaced in the await window preceding this call. No listener
-        // is opened after the synchronous stop fence.
+        // Preparation: refuse a stale selection before any external code can bind.
+        do {
+            try requireFreshSelection(policy)
+        } catch {
+            refuseAdmission(admitted)
+            throw error
+        }
+        if let bindBarrierForTesting { await bindBarrierForTesting() }
         guard !stopGate.isClosed, !stopGate.isClosing,
-              let currentGateway = gateway, currentGateway === admitted.gateway else {
+              let currentGateway = gateway, currentGateway === admitted.gateway,
+              listenerToken == nil,
+              stopGate.claimBind() else {
+            refuseAdmission(admitted)
             throw DeviceAdministrationError.unavailable
         }
         let token = UUID()
@@ -379,45 +493,78 @@ actor LANSharingService {
             created = try await factory(binding, policy, identity, owner,
                                         admitted.store, admitted.gateway)
         } catch {
-            // No listener was handed back, so there is nothing to close.
+            // A throwing factory retains no listener by contract. The admitted
+            // store still loses inbound authority before awaited cleanup.
+            refuseAdmission(admitted)
+            stopGate.settleBind()
             throw DeviceAdministrationError.unavailable
         }
-        // A stop, replaced activation or vanished opt-in during the factory's await
-        // owns the outcome: the just-created listener is closed before this attempt
-        // reports refusal, so no unproven lane stays active. The listener must also
-        // prove the same exact numeric selection it was handed; a different address,
-        // missing port or unresolved link-local scope is a stale/broadened bind.
-        guard !stopGate.isClosed, !stopGate.isClosing, listenerToken == nil,
-              let gateway, gateway === admitted.gateway,
-              created.boundEndpoint.address == binding.address,
-              created.boundEndpoint.port > 0,
-              binding.port.map({ created.boundEndpoint.port == $0 }) ?? true,
-              !created.boundEndpoint.requiresScope || created.boundEndpoint.scope != nil else {
-            await created.stop()
-            throw stopGate.isClosed || stopGate.isClosing
-                ? DeviceAdministrationError.unavailable
-                : DeviceAdministrationError.invalidSelection
-        }
         do {
-            // The proof is repeated after the await, before any channel is accepted:
-            // durable opt-in, original owner lock and the exact live numeric address.
+            // Re-prove the exact published managed generation after the factory
+            // returns, then the current stop gate, original owner lock and exact
+            // live selection. Each was already proven before the claim; none may
+            // change across the external await. The listener is closed and the
+            // endpoint stays unavailable if any proof fails.
+            try await verifyExecutingOwner()
+            guard !stopGate.isClosed, !stopGate.isClosing else {
+                throw DeviceAdministrationError.unavailable
+            }
             try requireFreshSelection(policy)
+            guard listenerToken == nil,
+                  let current = gateway, current === admitted.gateway,
+                  Self.isExactSelection(created.boundEndpoint, binding) else {
+                throw stopGate.isClosed || stopGate.isClosing
+                    ? DeviceAdministrationError.unavailable
+                    : DeviceAdministrationError.invalidSelection
+            }
+            // The publication itself is decided under the stop mutex. A stop
+            // that commits here either refuses publication (and this attempt
+            // closes its late listener) or observes the published listener and
+            // owns its teardown.
+            let published = stopGate.commitBind { [self] in
+                listener = created
+                listenerToken = token
+            }
+            guard published else { throw DeviceAdministrationError.unavailable }
         } catch {
+            refuseAdmission(admitted)
             await created.stop()
-            throw error
+            stopGate.settleBind()
+            if let error = error as? DeviceAdministrationError { throw error }
+            throw DeviceAdministrationError.unavailable
         }
-        listener = created
-        listenerToken = token
         accepting = Task { [weak self] in
             while !Task.isCancelled {
                 let channel: (any LANGatewayChannel)?
                 do { channel = try await created.acceptNext() }
                 catch { break }
                 guard let channel else { break }
-                guard let self else { await channel.close(); break }
+                guard let self else { await channel.close(); return }
                 await self.accept(channel, token: token)
             }
+            // A cancelled loop belongs to an intentional stop or rollback,
+            // which already owns teardown. Any other end for this exact token
+            // means the listener stopped accepting; retire it instead of
+            // continuing to report an endpoint that can no longer admit.
+            guard !Task.isCancelled, let self else { return }
+            await self.listenerEnded(token: token)
         }
+        stopGate.settleBind()
+    }
+
+    /// The listener's reported endpoint must be this exact local selection.
+    /// For an IPv6 link-local address, `LANListenerBinding` fixes its local
+    /// scope to the selected interface name, so that exact name is required.
+    /// No numeric index translation is implemented or verified here; any other
+    /// scope is refused rather than guessed at. Every non-link-local address has
+    /// no scope, and address, kernel-allocated or durable port stay exact.
+    private static func isExactSelection(_ endpoint: LANEndpoint,
+                                         _ binding: LANListenerBinding) -> Bool {
+        let expectedScope = endpoint.requiresScope ? binding.interface : nil
+        return endpoint.address == binding.address
+            && endpoint.port > 0
+            && (binding.port.map { endpoint.port == $0 } ?? true)
+            && endpoint.scope == expectedScope
     }
 
     /// Admitted inbound work is allowed only for the exact live activation and only
@@ -432,10 +579,55 @@ actor LANSharingService {
         await gateway.accept(channel)
     }
 
+    /// Closes the inbound admission of this refused or ended activation
+    /// synchronously, before any awaited cleanup. The factory, gateway and
+    /// pairing coordinator may retain the store handle, so dropping the
+    /// service's own reference is not proof that admission stopped. The
+    /// tenure remains dirty; only explicit local recovery may open it again.
+    private func refuseAdmission(_ admitted: Admission) {
+        stopGate.refuseStoreAdmission(admitted.store)
+    }
+
+    /// An accept loop ended without an intentional stop. Only the exact current
+    /// listener token may retire this activation; a successor or a stop that
+    /// already cleared the token is left untouched. Availability is cleared and
+    /// inbound admission fenced synchronously before awaited teardown, and the
+    /// local Host and its terminals are never part of this cleanup.
+    private func listenerEnded(token: UUID) async {
+        guard token == listenerToken, stopTask == nil, !stopGate.isClosed else { return }
+        problem = Self.listenerEnded
+        listenerToken = nil
+        accepting = nil
+        let ended = listener
+        listener = nil
+        let closingGateway = gateway
+        gateway = nil
+        let closingPairing = pairing
+        pairing = nil
+        let closingTrust = trust
+        trust = nil
+        identity = nil
+        // Fence this lane synchronously before the first await: a retained
+        // store handle must not admit a new peer while its gateway and
+        // connection teardown suspends. The Host-lifetime gate stays open so a
+        // successor or an explicit local stop is not taken down by this loss.
+        if let closingTrust { stopGate.refuseStoreAdmission(closingTrust) }
+        await access.disableRemoteSharing()
+        await closingGateway?.stop()
+        await closingPairing?.cancel()
+        await ended?.stop()
+        // Keep authorization and started: this activation stays unbound until
+        // an explicit stop, and a lost source never silently rebinds.
+    }
+
     /// Closes the resources a refused bind opened while this attempt still owns
-    /// them. A concurrent stop owns teardown and the guard leaves it untouched. The
-    /// store handle is dropped fenced, never certified clean by a failed startup.
+    /// them. The admitted store's inbound admission is closed synchronously
+    /// before any await, so retained factory references cannot admit trust,
+    /// pairing or writes while cleanup runs. A concurrent stop owns teardown and
+    /// the guard leaves it untouched. The store handle is dropped fenced, never
+    /// certified clean by a failed startup.
     private func rollbackAdmission(_ admitted: Admission) async {
+        refuseAdmission(admitted)
         guard let gateway, gateway === admitted.gateway else { return }
         accepting?.cancel()
         accepting = nil
@@ -488,23 +680,38 @@ actor LANSharingService {
         await task.value
     }
 
+    /// The synchronous fence is already committed when this runs. A bind that
+    /// won the claim before the fence may still be suspended at the injected
+    /// factory; this stop waits for that exact claim to publish or close its
+    /// listener, and it never treats cancellation or an unresolved await as
+    /// proof that no external listener exists. A bind that lost the claim race
+    /// never invokes a factory. A published listener or late result is closed
+    /// here or by the binder before the settlement this stop awaits.
     private func finishStop() async {
-        // The synchronous fence already refuses new admission. A bind that is still
-        // suspended at the injected factory cannot publish its listener: the bind
-        // guard rechecks the fence and closes that late-created listener itself. Stop
-        // never waits unboundedly for an external bind to hand back a handle.
         accepting?.cancel()
         accepting = nil
         listenerToken = nil
         let closing = listener
         listener = nil
-        await access.disableRemoteSharing()
-        await gateway?.stop()
-        await pairing?.cancel()
-        await closing?.stop()
+        let closingGateway = gateway
         gateway = nil
+        let closingPairing = pairing
         pairing = nil
         identity = nil
+        await access.disableRemoteSharing()
+        await closingGateway?.stop()
+        await closingPairing?.cancel()
+        await closing?.stop()
+        // A bind claim that was already initiated hands its listener back and
+        // closes it before settling. Wait for that exact outcome; do not infer
+        // absence from the cancellation above.
+        await stopGate.waitForBindSettlement()
+        // A bind that settled just before the fence may have published after
+        // the first capture; take the exact late result too.
+        let late = listener
+        listener = nil
+        listenerToken = nil
+        await late?.stop()
         // The runtime lock doesn't exclude directory publication through a
         // clean checkpoint. Drop this fenced handle without certifying a clean
         // handoff; a later owner would need explicit local recovery.
