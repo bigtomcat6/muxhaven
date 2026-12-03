@@ -3210,6 +3210,25 @@ struct MultiplexedTerminalHostTests {
         await hosts.shutdown()
     }
 
+    @Test func passiveLANStatusRefusesRetiredOwnerWithoutSubstituting() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let generation = UUID()
+        let (retainedRecord, _) = try await hosts.addPeer("b", generation: generation)
+        let facade = hosts.facade()
+        _ = await facade.sessions()
+        #expect(hosts.connectCount(retainedRecord.key) == 1)
+        try await hosts.retire(retainedRecord, generation: generation)
+        await #expect(throws: DeviceAdministrationError.self) {
+            _ = try await facade.lanSharingStatus(for: HostReference(
+                hostID: retainedRecord.hostID, generation: generation))
+        }
+        // A retired owner is refused without reconnecting or substituting
+        // another owner, and the retained connection is never used again.
+        #expect(hosts.connectCount(retainedRecord.key) == 1)
+        await facade.disconnect()
+    }
+
     /// A Host that never advertised the administration revision is refused
     /// before a status frame is sent, even through an already-connected route.
     @Test func passiveLANStatusRefusesHostWithoutAdministrationRevision() async throws {
