@@ -79,6 +79,33 @@ final class LANSharingStopGate: Sendable {
     private var isClosingLocked: Bool { closing.withLock { $0 > 0 } }
 }
 
+/// One already-bound inbound channel source for the exact accepted activation.
+/// Production still opens no listener in this checkpoint; an isolated lifecycle
+/// test injects a deterministic in-memory listener through `listenerFactory`.
+/// Every yielded channel carries verifier-produced peer evidence and is handed
+/// only to the activation's owner-bound, view-only gateway.
+protocol LANInboundListener: Sendable {
+    var boundEndpoint: LANEndpoint { get }
+    func acceptNext() async throws -> (any LANGatewayChannel)?
+    func stop() async
+}
+
+/// Injected listener boundary. It receives only the already-proven exact live
+/// numeric selection, this generation's current durable opt-in, the enrolled
+/// identity (read-only), and the owner-bound trust/gateway admitted under the
+/// stop gate. Returning a listener grants no authority; the service repeats the
+/// owner, opt-in and live numeric proof after the await before publishing it.
+/// A factory must not retain a listener when it throws; production never
+/// supplies this seam, so no external listener is created there.
+typealias LANInboundListenerFactory = @Sendable (
+    _ binding: LANListenerBinding,
+    _ policy: LANSharingPolicy,
+    _ identity: DeviceTLSIdentity,
+    _ owner: HostReference,
+    _ trust: RemoteAccessStore,
+    _ gateway: LANHostGateway
+) async throws -> any LANInboundListener
+
 /// One managed generation's inbound resources. No listener, pairing invitation
 /// or namespace inbound store is opened until a separate, authenticated owner
 /// opt-in supplies `LANSharingAuthorization` for this exact Host generation.
@@ -100,6 +127,15 @@ actor LANSharingService {
     /// table; production always validates the exact numeric address via
     /// `LANListenerBinding(address:port:interface:)`.
     private let validateBinding: @Sendable (LANSharingPolicy) throws -> Void
+    /// Opens the accepted activation's inbound source. Production is nil here:
+    /// this checkpoint starts no external listener at all. Only an explicit
+    /// isolated lifecycle test supplies an in-memory listener; it runs after the
+    /// exact owner, policy and live numeric proof are repeated under the stop
+    /// gate, so a listener can never precede that proof.
+    private let listenerFactory: LANInboundListenerFactory?
+    private var listener: (any LANInboundListener)?
+    private var listenerToken: UUID?
+    private var accepting: Task<Void, Never>?
     /// Controlled interleaving seam after the exact attempt reservation and
     /// before its first asynchronous owner check. Inert in production.
     private var authorizationBarrierForTesting: (@Sendable () async -> Void)?
@@ -138,7 +174,8 @@ actor LANSharingService {
          authorization: LANSharingAuthorization? = nil,
          identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity,
          validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
-            = LANSharingService.productionValidateBinding) {
+            = LANSharingService.productionValidateBinding,
+         listenerFactory: LANInboundListenerFactory? = nil) {
         self.host = host
         self.policyOwner = host.policy
         self.owner = HostReference(hostID: host.hostID, generation: host.generation)
@@ -150,6 +187,7 @@ actor LANSharingService {
         self.policy = LANSharingPolicy(namespace: ownership.paths.namespace)
         self.identityProvider = identityProvider
         self.validateBinding = validateBinding
+        self.listenerFactory = listenerFactory
     }
 
     /// Controlled interleaving seam after the exact attempt reservation. Inert in
@@ -296,6 +334,19 @@ actor LANSharingService {
             pairing = admitted.pairing
             self.authorization = authorization
             started = true
+            if let listenerFactory {
+                do {
+                    try await bindInbound(policy: resolved, binding: binding,
+                                          identity: reopened, admitted: admitted,
+                                          factory: listenerFactory)
+                } catch {
+                    // Close what this attempt opened. The tenure is dropped fenced
+                    // rather than certified clean, so a later open needs explicit
+                    // local recovery; no admitted lane stays silently active.
+                    await rollbackAdmission(admitted)
+                    throw error
+                }
+            }
             return nil
         } catch let error as DeviceAdministrationError {
             problem = String(describing: error)
@@ -304,6 +355,97 @@ actor LANSharingService {
             problem = String(describing: error)
             return .unavailable
         }
+    }
+
+    /// Opens the one accepted activation's inbound source. This checkpoint still
+    /// never opens a listener in production (`listenerFactory == nil`); only a test
+    /// supplies a deterministic in-memory source. The factory runs after the
+    /// owner-bound store and view-only gateway exist, and its result is published
+    /// only if this exact activation is still live. Every accepted channel is
+    /// handed to that same gateway; nothing else may serve a remote peer.
+    private func bindInbound(policy: LANSharingPolicy, binding: LANListenerBinding,
+                             identity: DeviceTLSIdentity, admitted: Admission,
+                             factory: LANInboundListenerFactory) async throws {
+        let token = UUID()
+        let created: any LANInboundListener
+        do {
+            created = try await factory(binding, policy, identity, owner,
+                                        admitted.store, admitted.gateway)
+        } catch {
+            // No listener was handed back, so there is nothing to close.
+            throw DeviceAdministrationError.unavailable
+        }
+        // A stop, replaced activation or vanished opt-in during the factory's await
+        // owns the outcome: the just-created listener is closed before this attempt
+        // reports refusal, so no unproven lane stays active. The listener must also
+        // prove the same exact numeric selection it was handed; a different address,
+        // missing port or unresolved link-local scope is a stale/broadened bind.
+        guard !stopGate.isClosed, !stopGate.isClosing, listenerToken == nil,
+              let gateway, gateway === admitted.gateway,
+              created.boundEndpoint.address == binding.address,
+              created.boundEndpoint.port > 0,
+              binding.port.map({ created.boundEndpoint.port == $0 }) ?? true,
+              !created.boundEndpoint.requiresScope || created.boundEndpoint.scope != nil else {
+            await created.stop()
+            throw stopGate.isClosed || stopGate.isClosing
+                ? DeviceAdministrationError.unavailable
+                : DeviceAdministrationError.invalidSelection
+        }
+        do {
+            // The proof is repeated after the await, before any channel is accepted:
+            // durable opt-in, original owner lock and the exact live numeric address.
+            try requireFreshSelection(policy)
+        } catch {
+            await created.stop()
+            throw error
+        }
+        listener = created
+        listenerToken = token
+        accepting = Task { [weak self] in
+            while !Task.isCancelled {
+                let channel: (any LANGatewayChannel)?
+                do { channel = try await created.acceptNext() }
+                catch { break }
+                guard let channel else { break }
+                guard let self else { await channel.close(); break }
+                await self.accept(channel, token: token)
+            }
+        }
+    }
+
+    /// Admitted inbound work is allowed only for the exact live activation and only
+    /// through its owner-bound gateway. A closed gate, replaced activation or absent
+    /// gateway closes the channel instead of dispatching any remote message.
+    private func accept(_ channel: any LANGatewayChannel, token: UUID) async {
+        guard token == listenerToken, !stopGate.isClosed, !stopGate.isClosing,
+              let gateway, self.gateway === gateway else {
+            await channel.close()
+            return
+        }
+        await gateway.accept(channel)
+    }
+
+    /// Closes the resources a refused bind opened while this attempt still owns
+    /// them. A concurrent stop owns teardown and the guard leaves it untouched. The
+    /// store handle is dropped fenced, never certified clean by a failed startup.
+    private func rollbackAdmission(_ admitted: Admission) async {
+        guard let gateway, gateway === admitted.gateway else { return }
+        accepting?.cancel()
+        accepting = nil
+        listenerToken = nil
+        let closing = listener
+        listener = nil
+        await access.disableRemoteSharing()
+        await admitted.gateway.stop()
+        await admitted.pairing.cancel()
+        await closing?.stop()
+        self.gateway = nil
+        pairing = nil
+        identity = nil
+        trust = nil
+        // Keep the accepted authorization and started mark: this exact activation
+        // stays unbound until an explicit stop. A retry must not reopen a tenure
+        // that was already admitted and dropped dirty.
     }
 
     /// Re-prove the original lock and selection inside admission, including
@@ -340,9 +482,19 @@ actor LANSharingService {
     }
 
     private func finishStop() async {
+        // The synchronous fence already refuses new admission. A bind that is still
+        // suspended at the injected factory cannot publish its listener: the bind
+        // guard rechecks the fence and closes that late-created listener itself. Stop
+        // never waits unboundedly for an external bind to hand back a handle.
+        accepting?.cancel()
+        accepting = nil
+        listenerToken = nil
+        let closing = listener
+        listener = nil
         await access.disableRemoteSharing()
         await gateway?.stop()
         await pairing?.cancel()
+        await closing?.stop()
         gateway = nil
         pairing = nil
         identity = nil
@@ -353,24 +505,27 @@ actor LANSharingService {
     }
 
     func status() -> LANSharingStatus {
-        // `enabled` stays false: this checkpoint opens no listener. A missing
-        // durable opt-in remains disabled even when an authorization object is
-        // present; only a completed authorization reports the listener-off
-        // reason honestly instead of fabricating availability.
+        // Production still opens no listener and reports that honestly. A bound
+        // injected listener is the only source that may report an exact endpoint.
         let availability: DeviceAccessAvailability
         let detail: String?
+        let boundEndpoint = listener?.boundEndpoint
         if let problem {
             availability = .unavailable
             detail = problem
         } else if authorization == nil || !policy.enabled {
             availability = .disabled
             detail = nil
-        } else {
+        } else if boundEndpoint == nil {
             availability = .unavailable
             detail = Self.listenerOff
+        } else {
+            availability = .available
+            detail = nil
         }
-        return LANSharingStatus(enabled: false, interface: policy.interface, address: policy.address,
-                                port: policy.port, boundEndpoint: nil, deviceID: identity?.deviceID,
+        return LANSharingStatus(enabled: boundEndpoint != nil, interface: policy.interface,
+                                address: policy.address, port: policy.port,
+                                boundEndpoint: boundEndpoint, deviceID: identity?.deviceID,
                                 availability: availability, problem: detail)
     }
 

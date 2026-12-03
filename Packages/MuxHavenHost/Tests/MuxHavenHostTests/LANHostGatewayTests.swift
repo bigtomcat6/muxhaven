@@ -2584,7 +2584,7 @@ struct LANHostGatewayTests {
         #expect(await waitForClosed(channel))
     }
 
-    @Test func serviceJoinsReadOnlyGatewayBeforeWritingCleanCheckpoint() async throws {
+    @Test func serviceJoinsReadOnlyGatewayBeforeLeavingDirtyTenure() async throws {
         let key = try #require(SecKeyCreateRandomKey([
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeySizeInBits as String: 256,
@@ -2625,10 +2625,16 @@ struct LANHostGatewayTests {
         channel.finishBlockedClose()
         await stop.value
         #expect(channel.isClosed)
-        #expect(trust.isShutDown)
+        // The managed lane deliberately leaves tenure dirty: its runtime lock does
+        // not prove exclusion of a directory publication through a clean checkpoint.
+        #expect(!trust.isShutDown)
+        #expect(trust.isAccessDisabled)
         #expect(!(await fixture.host.stopped))
         let reopened = try RemoteAccessStore(directory: fixture.remote, expectedHostID: fixture.host.hostID)
-        #expect(try reopened.isTrustedInbound(device))
+        #expect(reopened.requiresRecovery)
+        #expect(try !reopened.isTrustedInbound(device))
+        try reopened.recoverAfterUncleanShutdown(hostID: fixture.host.hostID)
+        #expect(!reopened.requiresRecovery)
         try reopened.cleanShutdown(hostID: fixture.host.hostID)
         await fixture.finish()
     }
