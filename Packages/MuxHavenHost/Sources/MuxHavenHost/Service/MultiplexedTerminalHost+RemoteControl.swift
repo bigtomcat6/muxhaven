@@ -119,12 +119,18 @@ extension MultiplexedTerminalHost: LANSharingAdministrationHost {
     /// its exact generation is already connected. It never connects, starts a
     /// service or falls back to another owner; an absent cached route is
     /// unavailable.
-    public func lanSharingStatusOfActiveConnectedOwner() async throws -> LANSharingStatus {
+    ///
+    /// The owner is captured before the send and revalidated after the response
+    /// against the directory's active pointer and the cached connection, so a
+    /// selection or generation change in flight cannot publish the old owner's
+    /// status as current. Any missing proof is unavailable, never a substitute.
+    public func lanSharingStatusOfActiveConnectedOwner() async throws -> OwnedLANSharingStatus {
         guard !stopped else { throw DeviceAdministrationError.unavailable }
         let snapshot: HostDirectorySnapshot
         do { snapshot = try await directory.snapshot() }
         catch { throw DeviceAdministrationError.unavailable }
-        guard let active = snapshot.active,
+        guard !stopped,
+              let active = snapshot.active,
               let record = snapshot.runtimes.first(where: {
                   $0.key == active && $0.phase != .retired
               }),
@@ -134,8 +140,23 @@ extension MultiplexedTerminalHost: LANSharingAdministrationHost {
               let generation = entry.info.generation else {
             throw DeviceAdministrationError.unavailable
         }
-        return try await lanSharingStatus(for: HostReference(hostID: record.hostID,
-                                                             generation: generation))
+        let owner = HostReference(hostID: record.hostID, generation: generation)
+        let status = try await lanSharingStatus(for: owner)
+        // Re-prove the same active record and live connection after the read;
+        // a selection, generation or connection change in flight is unavailable.
+        guard !stopped,
+              let current = try? await directory.snapshot(),
+              current.active == active,
+              let stillConnected = connected[record.key],
+              stillConnected.record.hostID == owner.hostID,
+              stillConnected.info.hostID == owner.hostID,
+              stillConnected.info.generation == owner.generation,
+              let live = await stillConnected.peer.runtimeInfo(),
+              live.hostID == owner.hostID,
+              live.generation == owner.generation else {
+            throw DeviceAdministrationError.unavailable
+        }
+        return OwnedLANSharingStatus(owner: owner, status: status)
     }
 }
 #endif

@@ -143,7 +143,7 @@ struct LocalizationTests {
             "LAN sharing", "Sharing status", "Interface",
             "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled.",
             "Off", "Unavailable",
-            "LAN sharing status is unavailable. No connection was opened; start the background Host and open a terminal, then refresh.",
+            "LAN sharing status is unavailable for the current Host connection. Nothing was started or changed.",
             "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.",
             "Refresh LAN sharing status"
         ]

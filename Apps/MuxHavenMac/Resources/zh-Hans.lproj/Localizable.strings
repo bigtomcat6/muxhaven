@@ -901,7 +901,7 @@
 "Sharing status" = "共享状态";
 "Interface" = "接口";
 "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled." = "仅显示状态。此构建尚未完成开发者 ID 验证注册，不会启动局域网监听，共享控制保持不可用，远程输入仍处于禁用状态。";
-"LAN sharing status is unavailable. No connection was opened; start the background Host and open a terminal, then refresh." = "局域网共享状态不可用。没有建立任何连接；请启动后台 Host 并打开一个终端，然后刷新。";
+"LAN sharing status is unavailable for the current Host connection. Nothing was started or changed." = "当前 Host 连接的局域网共享状态不可用。没有启动或更改任何内容。";
 "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting." = "正在运行的 Host 的局域网共享只读状态。刷新不会启动 Host、打开监听或更改设置。";
 "Refresh LAN sharing status" = "刷新局域网共享状态";
 "Off" = "关闭";

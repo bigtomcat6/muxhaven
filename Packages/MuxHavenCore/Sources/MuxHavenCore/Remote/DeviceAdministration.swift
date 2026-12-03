@@ -90,6 +90,18 @@ public struct DeviceAccessStatus: Equatable, Codable, Sendable {
 }
 public enum DeviceAdministrationError: Error, Equatable, Codable, Sendable { case unsupported, unavailable, busy, invalidSelection }
 
+/// Local-owner result of one passive LAN sharing read. `owner` is the exact
+/// already-connected `(hostID, generation)` that produced the value, so a
+/// caller can drop a response whose owner changed while it was in flight.
+/// This is a local client value, never a network operation.
+public struct OwnedLANSharingStatus: Equatable, Sendable {
+    public let owner: HostReference
+    public let status: LANSharingStatus
+    public init(owner: HostReference, status: LANSharingStatus) {
+        self.owner = owner; self.status = status
+    }
+}
+
 /// Local-owner snapshot of one exact Host owner's remote control authority.
 /// `owner` is the runtime generation that produced the values, never the
 /// directory's active pointer.

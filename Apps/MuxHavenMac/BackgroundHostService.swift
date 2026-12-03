@@ -900,7 +900,7 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
     /// This deliberately reads no controller selection and resolves nothing:
     /// an unresolved or legacy endpoint is unavailable, never a reason to
     /// connect, adopt or start a Host.
-    func lanSharingStatusOfActiveConnectedOwner() async throws -> LANSharingStatus {
+    func lanSharingStatusOfActiveConnectedOwner() async throws -> OwnedLANSharingStatus {
         guard !resolvedLegacy, let facade = resolved as? MultiplexedTerminalHost else {
             throw DeviceAdministrationError.unavailable
         }

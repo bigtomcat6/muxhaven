@@ -104,7 +104,9 @@ struct SettingsView: View {
         .task {
             await model.refreshRuntimeInfo()
             await model.refreshHostRuntimes()
-            model.installPassiveLANSharingSurface()
+            // The surface was installed with the authenticated Host. This only
+            // reads the already-connected owner; it never installs, resolves or
+            // reruns runtime/host selection work.
             await model.deviceAccess?.refreshSharing()
             await model.refreshHostDistributionOrders()
         }

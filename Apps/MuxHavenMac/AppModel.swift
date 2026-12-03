@@ -206,7 +206,20 @@ final class AppModel {
     let branchSleep: @Sendable () async throws -> Void
     private let healthSleep: @Sendable () async throws -> Void
     var connectionProblem: String?
-    private(set) var hostRuntimeInfo: HostRuntimeInfo?
+    private(set) var hostRuntimeInfo: HostRuntimeInfo? {
+        didSet {
+            // The existing runtime-info refresh is the published owner seam: a
+            // selection or generation change drops stale passive evidence
+            // without a second poller or an endpoint probe.
+            guard let info = hostRuntimeInfo,
+                  let hostID = info.hostID, let generation = info.generation else {
+                deviceAccess?.publishedOwnerChanged(to: nil)
+                return
+            }
+            deviceAccess?.publishedOwnerChanged(
+                to: HostReference(hostID: hostID, generation: generation))
+        }
+    }
     enum HostStatusCompatibility { case unknown, older, current }
     var hostStatusCompatibility: HostStatusCompatibility {
         guard let identity = hostRuntimeInfo?.buildIdentity else { return .unknown }
@@ -231,10 +244,17 @@ final class AppModel {
     /// Installs the passive LAN status surface when the running endpoint can
     /// answer it. `BackgroundHostSwitch` answers only from an endpoint it has
     /// already resolved; this check reads no selection and resolves nothing.
+    /// It runs as the authenticated Host is installed so Settings never has to
+    /// mutate the model or be reopened, and it neither refreshes runtime info
+    /// nor reads a host selection itself.
     func installPassiveLANSharingSurface() {
         guard deviceAccess == nil,
               let reading = host as? any LANSharingStatusReading else { return }
-        deviceAccess = DeviceAccessModel(sharing: reading)
+        deviceAccess = DeviceAccessModel(sharing: reading, publishedOwner: { [weak self] in
+            guard let info = self?.hostRuntimeInfo,
+                  let hostID = info.hostID, let generation = info.generation else { return nil }
+            return HostReference(hostID: hostID, generation: generation)
+        })
     }
 
     /// Existing work is authorized by its current owner, never by the new-work default.
@@ -323,6 +343,10 @@ final class AppModel {
         self.hostLifecycle = hostLifecycle
         self.hostUpgrades = hostUpgrades
         terminalProfile = TerminalProfile.current(preferences.appearance)
+        // The status row is installed with the authenticated Host, before any
+        // Settings page exists. It reads nothing; it is present for the first
+        // Settings open and needs no model mutation or reopen to appear.
+        installPassiveLANSharingSurface()
     }
 
     deinit {

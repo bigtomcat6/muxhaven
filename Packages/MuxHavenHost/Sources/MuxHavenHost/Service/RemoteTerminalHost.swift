@@ -49,7 +49,9 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
     /// It creates no store and activates nothing; an older Host without the
     /// additive revision is refused before any frame is sent. A status read
     /// never opens, replaces or restarts the connection: only the already
-    /// handshaken channel may answer.
+    /// handshaken channel may answer. Its deadline expires only this read
+    /// (see `HostRPCChannel.requestPassive`) and cannot close, reconnect or
+    /// disturb another caller's request on the shared channel.
     public func lanSharingStatus(for owner: HostReference) async throws -> LANSharingStatus {
         guard let channel, !channel.isClosed, let hello else {
             throw DeviceAdministrationError.unavailable
@@ -62,12 +64,23 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
         }
         // Send on the channel captured above instead of re-entering `connected()`:
         // a status read must not cold-connect, start a service or retry a Host.
-        let response = try await channel.request(HostRequest(
+        let response = try await channel.requestPassive(HostRequest(
             generation: hello.generation,
             operation: .deviceAdministration(.lanSharingStatus)))
+        // A response carrying another generation is a protocol-integrity
+        // failure for this exact connection and keeps the pre-existing fence.
         guard response.generation == hello.generation else {
             channel.close()
             throw RemoteControlAccessError.stale
+        }
+        // Revalidate the exact connection after the await: an intervening
+        // reconnect or generation change makes this evidence stale, so no old
+        // response may be published as the current owner.
+        guard !stopped, channel === self.channel, !channel.isClosed,
+              let current = self.hello,
+              current.hostID == owner.hostID,
+              current.generation == owner.generation else {
+            throw DeviceAdministrationError.unavailable
         }
         if case .deviceAccessFailure(let error) = response.body { throw error }
         if case .controlFailure(let error) = response.body { throw error }

@@ -78,9 +78,9 @@ private actor ConversationSwitchPeer: TerminalHost {
 }
 
 extension ConversationSwitchPeer: LANSharingStatusReading {
-    func lanSharingStatusOfActiveConnectedOwner() async throws -> LANSharingStatus {
+    func lanSharingStatusOfActiveConnectedOwner() async throws -> OwnedLANSharingStatus {
         lanReads += 1
-        return LANSharingStatus(availability: .disabled)
+        throw DeviceAdministrationError.unavailable
     }
 }
 

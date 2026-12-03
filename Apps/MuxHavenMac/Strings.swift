@@ -253,7 +253,7 @@ enum Strings {
     static var lanSharingSignedBuildNotice: String { String(localized: "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled.", bundle: bundle) }
     static var lanSharingStatusOff: String { String(localized: "Off", bundle: bundle) }
     static var lanSharingStatusUnavailable: String { String(localized: "Unavailable", bundle: bundle) }
-    static var lanSharingUnavailableDetail: String { String(localized: "LAN sharing status is unavailable. No connection was opened; start the background Host and open a terminal, then refresh.", bundle: bundle) }
+    static var lanSharingUnavailableDetail: String { String(localized: "LAN sharing status is unavailable for the current Host connection. Nothing was started or changed.", bundle: bundle) }
     static var lanSharingStatusHelp: String { String(localized: "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.", bundle: bundle) }
     static var lanSharingRefresh: String { String(localized: "Refresh LAN sharing status", bundle: bundle) }
     static var reconnectDevice: String { String(localized: "Reconnect", bundle: bundle) }

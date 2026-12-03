@@ -335,6 +335,8 @@ private actor FakePeer: HostLifecyclePeer {
     private var attachContinuation: AsyncStream<PresentationUpdate>.Continuation?
     private var appearanceGate: AsyncGate?
     private var runtimeInfoGate: AsyncGate?
+    private var lanStatusGate: AsyncGate?
+    private var lanStatusCalls = 0
     private var appearanceCalls = 0
     private var disconnected = false
     private var disconnectCalls = 0
@@ -433,6 +435,8 @@ private actor FakePeer: HostLifecyclePeer {
     func setAttachGate(_ gate: AsyncGate) { attachGate = gate }
     func setAppearanceGate(_ gate: AsyncGate) { appearanceGate = gate }
     func setRuntimeInfoGate(_ gate: AsyncGate) { runtimeInfoGate = gate }
+    func setLANStatusGate(_ gate: AsyncGate) { lanStatusGate = gate }
+    func lanStatusCallCount() -> Int { lanStatusCalls }
     func setGeneration(_ generation: UUID) {
         info = HostRuntimeInfo(
             buildIdentity: info.buildIdentity, hostID: info.hostID, generation: generation,
@@ -593,6 +597,20 @@ private actor FakePeer: HostLifecyclePeer {
         disconnected = true
         attachContinuation?.finish()
         attachContinuation = nil
+    }
+}
+
+/// Owner-qualified LAN status is part of the same external peer boundary. The
+/// read is held by a gate so a test can change the directory's active owner or
+/// the live generation while the response is in flight.
+extension FakePeer: LANSharingAdministrationHost {
+    func lanSharingStatus(for owner: HostReference) async throws -> LANSharingStatus {
+        lanStatusCalls += 1
+        if let gate = lanStatusGate { await gate.wait() }
+        guard info.hostID == owner.hostID, info.generation == owner.generation else {
+            throw RemoteControlAccessError.wrongOwner
+        }
+        return LANSharingStatus(interface: "en0", availability: .disabled)
     }
 }
 
@@ -3160,8 +3178,7 @@ struct MultiplexedTerminalHostTests {
     /// An owner with no cached connection is unavailable without a connect,
     /// service start or active-pointer substitution, and a status read emits
     /// no frame to a Host that never negotiated the administration revision.
-    @Test func passiveLANStatusNeverConnectsOrSubstitutesAnOwner() async throws {
-        let hosts = try await FacadeFixture.make(ownerCount: 2)
+    @Test func passiveLANStatusNeverConnectsOrSubstitutesAnOwner() async throws {        let hosts = try await FacadeFixture.make(ownerCount: 2)
         do {
             let active = hosts.owners[0], retained = hosts.owners[1]
             try await hosts.activate(active)
@@ -3186,9 +3203,10 @@ struct MultiplexedTerminalHostTests {
             #expect(hosts.connectCount(active) == 1)
             #expect(hosts.connectCount(retained) == 1)
             let before = hosts.connectCount(active) + hosts.connectCount(retained)
-            let activeStatus = try await facade.lanSharingStatus(for: active.reference)
+            let activeStatus = try await facade.lanSharingStatusOfActiveConnectedOwner()
             let retainedStatus = try await facade.lanSharingStatus(for: retained.reference)
-            #expect(!activeStatus.enabled && activeStatus.boundEndpoint == nil)
+            #expect(activeStatus.owner == active.reference)
+            #expect(!activeStatus.status.enabled && activeStatus.status.boundEndpoint == nil)
             #expect(!retainedStatus.enabled && retainedStatus.boundEndpoint == nil)
             await #expect(throws: RemoteControlAccessError.self) {
                 _ = try await facade.lanSharingStatus(for: HostReference(
@@ -3226,6 +3244,34 @@ struct MultiplexedTerminalHostTests {
         // A retired owner is refused without reconnecting or substituting
         // another owner, and the retained connection is never used again.
         #expect(hosts.connectCount(retainedRecord.key) == 1)
+        await facade.disconnect()
+    }
+
+    /// A response that races a selection change must not publish the previous
+    /// Host's status as the current owner. The facade revalidates the directory's
+    /// active pointer and cached connection after the awaited read.
+    @Test func passiveLANStatusSupersededBySelectionChangeNeverPublishesOldOwner() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (firstRecord, firstPeer) = try await hosts.addPeer("a")
+        let (secondRecord, _) = try await hosts.addPeer("b")
+        try await hosts.activate(firstRecord)
+        let facade = hosts.facade()
+        _ = await facade.sessions()
+        let gate = AsyncGate()
+        await firstPeer.setLANStatusGate(gate)
+        let reading = Task { try await facade.lanSharingStatusOfActiveConnectedOwner() }
+        #expect(await waitUntil { await firstPeer.lanStatusCallCount() == 1 })
+
+        // The user selects the other Host while the first read is in flight.
+        try await hosts.activate(secondRecord)
+        gate.open()
+        await #expect(throws: DeviceAdministrationError.self) {
+            _ = try await reading.value
+        }
+        // The status read neither reconnected nor substituted another owner.
+        #expect(hosts.connectCount(firstRecord.key) == 1)
+        #expect(hosts.connectCount(secondRecord.key) == 1)
         await facade.disconnect()
     }
 
