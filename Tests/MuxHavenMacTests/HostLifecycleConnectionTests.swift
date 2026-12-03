@@ -71,6 +71,17 @@ private actor ConversationSwitchPeer: TerminalHost {
     func preview(_ id: TerminalSessionID, lines: Int) async throws -> [String] { [] }
     func sessionUpdates() async -> AsyncStream<[TerminalSession]> { AsyncStream { $0.finish() } }
     func setAppearance(_ appearance: TerminalAppearance) async {}
+
+    /// Stand-in for the legacy singleton's LAN surface. The switch must never
+    /// consult it once a legacy selection is cached; the counter proves it.
+    private(set) var lanReads = 0
+}
+
+extension ConversationSwitchPeer: LANSharingStatusReading {
+    func lanSharingStatusOfActiveConnectedOwner() async throws -> LANSharingStatus {
+        lanReads += 1
+        return LANSharingStatus(availability: .disabled)
+    }
 }
 
 private final class ManagedEnsureObservation: @unchecked Sendable {
@@ -448,6 +459,37 @@ private func retirement(_ results: [HostRetirementResult],
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
 struct HostLifecycleConnectionTests {
+    /// The passive LAN status surface must not follow a cached legacy selection
+    /// into the old singleton, and must not resolve/activate a candidate for it.
+    @Test func passiveLANStatusNeverFollowsTheLegacySelection() async throws {
+        let fixture = try await HostMaintenanceFixture.make()
+        do {
+            let peer = ConversationSwitchPeer()
+            let facade = MultiplexedTerminalHost(
+                directory: fixture.directory, catalogueBase: fixture.root,
+                connect: { _ in throw TerminalHostError.notRunning })
+            let probe = MaintenanceProbe()
+            let host = BackgroundHostSwitch(
+                controller: fixture.controller(probe: probe), facade: facade, legacy: peer,
+                bundledSupport: fixture.targetVerified.published.bundleURL,
+                deployment: HostRuntimeDeployment(baseDirectory: fixture.baseDirectory),
+                desktopNamespace: fixture.namespace, initialLegacySelectionForTesting: true)
+            await #expect(throws: DeviceAdministrationError.self) {
+                _ = try await host.lanSharingStatusOfActiveConnectedOwner()
+            }
+            // The status read neither queried the legacy endpoint nor asked the
+            // controller to inspect or activate a candidate.
+            #expect(await peer.lanReads == 0)
+            #expect(await probe.events().isEmpty)
+            await host.disconnect()
+            await facade.disconnect()
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
     @Test func selectedEndpointForwardsEveryConversationMethodWithoutProtocolDefaults() async throws {
         let fixture = try await HostMaintenanceFixture.make()
         do {

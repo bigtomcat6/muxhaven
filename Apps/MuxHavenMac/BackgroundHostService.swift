@@ -896,6 +896,17 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         await facade.blockNewWorkForHostCandidate(reason)
     }
 
+    /// Passive LAN status for the endpoint already published by the switch.
+    /// This deliberately reads no controller selection and resolves nothing:
+    /// an unresolved or legacy endpoint is unavailable, never a reason to
+    /// connect, adopt or start a Host.
+    func lanSharingStatusOfActiveConnectedOwner() async throws -> LANSharingStatus {
+        guard !resolvedLegacy, let facade = resolved as? MultiplexedTerminalHost else {
+            throw DeviceAdministrationError.unavailable
+        }
+        return try await facade.lanSharingStatusOfActiveConnectedOwner()
+    }
+
     private static func describe(_ error: TerminalHostError) -> String {
         switch error {
         case .launchFailed(let reason) where reason == Strings.hostAdoptionPending:
@@ -906,6 +917,8 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         }
     }
 }
+
+extension BackgroundHostSwitch: LANSharingStatusReading {}
 
 /// One catalogue subscriber whose endpoint may move from the legacy singleton
 /// to the managed facade after adoption. The generation guard makes a late

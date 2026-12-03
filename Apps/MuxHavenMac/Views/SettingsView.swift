@@ -90,6 +90,9 @@ struct SettingsView: View {
             }
             OpenCodeConfigurationSettings(model: model)
             if !model.isDemo {
+                if let deviceAccess = model.deviceAccess {
+                    PassiveLANSharingSettings(model: deviceAccess)
+                }
                 HostRuntimeSettings(model: model)
             }
         }
@@ -101,7 +104,62 @@ struct SettingsView: View {
         .task {
             await model.refreshRuntimeInfo()
             await model.refreshHostRuntimes()
+            model.installPassiveLANSharingSurface()
+            await model.deviceAccess?.refreshSharing()
             await model.refreshHostDistributionOrders()
+        }
+    }
+}
+
+/// Passive LAN sharing status. It shows only what the exact running managed
+/// owner reports; it cannot enable sharing, open a listener, pair a device or
+/// take remote input. Refresh re-reads the already-connected owner.
+struct PassiveLANSharingSettings: View {
+    @Bindable var model: DeviceAccessModel
+
+    var body: some View {
+        Section {
+            LabeledContent(Strings.lanSharingStatus) {
+                Text(statusText).foregroundStyle(.secondary)
+            }
+            if let status = model.sharingStatus {
+                if let interface = status.interface {
+                    LabeledContent(Strings.lanSharingInterface, value: interface)
+                        .textSelection(.enabled)
+                }
+            }
+            Button(Strings.lanSharingRefresh) {
+                Task { await model.refreshSharing() }
+            }
+            .disabled(model.sharingBusy)
+            .accessibilityIdentifier("refresh-lan-sharing-status")
+            if let problem = model.sharingProblem {
+                Text(problem)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text(Strings.lanSharing)
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Strings.lanSharingStatusHelp)
+                Text(Strings.lanSharingSignedBuildNotice)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var statusText: String {
+        guard let status = model.sharingStatus else {
+            return model.sharingBusy ? Strings.remoteSynchronizing : Strings.lanSharingStatusUnavailable
+        }
+        switch status.availability {
+        case .unsupported: return Strings.remoteUnsupported
+        case .disabled: return Strings.lanSharingStatusOff
+        case .available, .unavailable: return Strings.lanSharingStatusUnavailable
         }
     }
 }

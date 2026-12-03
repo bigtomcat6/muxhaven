@@ -246,6 +246,16 @@ enum Strings {
     static var remoteWorkspace: String { String(localized: "Remote workspace", bundle: bundle) }
     static var remoteWindowCompositionUnavailable: String { String(localized: "Remote device access is unavailable until the authenticated Host composition and saved-device trust are installed in this build.", bundle: bundle) }
     static var devicesMenu: String { String(localized: "Devices", bundle: bundle) }
+    // MARK: - LAN sharing status (passive checkpoint)
+    static var lanSharing: String { String(localized: "LAN sharing", bundle: bundle) }
+    static var lanSharingStatus: String { String(localized: "Sharing status", bundle: bundle) }
+    static var lanSharingInterface: String { String(localized: "Interface", bundle: bundle) }
+    static var lanSharingSignedBuildNotice: String { String(localized: "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled.", bundle: bundle) }
+    static var lanSharingStatusOff: String { String(localized: "Off", bundle: bundle) }
+    static var lanSharingStatusUnavailable: String { String(localized: "Unavailable", bundle: bundle) }
+    static var lanSharingUnavailableDetail: String { String(localized: "LAN sharing status is unavailable. No connection was opened; start the background Host and open a terminal, then refresh.", bundle: bundle) }
+    static var lanSharingStatusHelp: String { String(localized: "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.", bundle: bundle) }
+    static var lanSharingRefresh: String { String(localized: "Refresh LAN sharing status", bundle: bundle) }
     static var reconnectDevice: String { String(localized: "Reconnect", bundle: bundle) }
     static var requestControl: String { String(localized: "Request control", bundle: bundle) }
     static var releaseControl: String { String(localized: "Release control", bundle: bundle) }

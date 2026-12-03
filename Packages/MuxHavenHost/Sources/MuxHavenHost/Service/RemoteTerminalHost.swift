@@ -4,7 +4,7 @@ import MuxHavenCore
 import MuxHavenIngress
 
 /// GUI-side client. Closing a connection never sends terminal termination or Host shutdown.
-public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlAdministrationHost {
+public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlAdministrationHost, LANSharingAdministrationHost {
     public func runtimeInfo() async -> HostRuntimeInfo? {
         guard let channel, !channel.isClosed, let hello else { return nil }
         return HostRuntimeInfo(buildIdentity: hello.buildIdentity, hostID: hello.hostID, generation: hello.generation, openCodeLaunchRevision: hello.openCodeLaunchRevision, openCodeTabAttentionRevision: hello.openCodeTabAttentionRevision, openCodeNativeTabsRevision: hello.openCodeNativeTabsRevision, openCodeSharedServiceRevision: hello.openCodeSharedServiceRevision, repositoryRevision: hello.repositoryRevision, worktreeRevision: hello.worktreeRevision, openCodeConversationRevision: hello.openCodeConversationRevision, hostLifecycleRevision: hello.hostLifecycleRevision, recordTransferRevision: hello.recordTransferRevision, maintenanceRevision: hello.maintenanceRevision, surfaceLifecycleRevision: hello.surfaceLifecycleRevision, endAndForgetRevision: hello.endAndForgetRevision, claudeRecoveryRevision: hello.claudeRecoveryRevision, claudePermissionRevision: hello.claudePermissionRevision, agentMessagingRevision: hello.agentMessagingRevision, openCodeAutomationsRevision: hello.openCodeAutomationsRevision,
@@ -47,9 +47,31 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
 
     /// Read-only LAN sharing status for the exact connected Host generation.
     /// It creates no store and activates nothing; an older Host without the
-    /// additive revision is refused before any frame is sent.
+    /// additive revision is refused before any frame is sent. A status read
+    /// never opens, replaces or restarts the connection: only the already
+    /// handshaken channel may answer.
     public func lanSharingStatus(for owner: HostReference) async throws -> LANSharingStatus {
-        let response = try await deviceAccessAdministration(.lanSharingStatus, owner: owner)
+        guard let channel, !channel.isClosed, let hello else {
+            throw DeviceAdministrationError.unavailable
+        }
+        guard hello.supportsDeviceAccessAdministration else {
+            throw DeviceAdministrationError.unsupported
+        }
+        guard owner.hostID == hello.hostID, owner.generation == hello.generation else {
+            throw RemoteControlAccessError.wrongOwner
+        }
+        // Send on the channel captured above instead of re-entering `connected()`:
+        // a status read must not cold-connect, start a service or retry a Host.
+        let response = try await channel.request(HostRequest(
+            generation: hello.generation,
+            operation: .deviceAdministration(.lanSharingStatus)))
+        guard response.generation == hello.generation else {
+            channel.close()
+            throw RemoteControlAccessError.stale
+        }
+        if case .deviceAccessFailure(let error) = response.body { throw error }
+        if case .controlFailure(let error) = response.body { throw error }
+        if case .failure(let error) = response.body { throw error }
         guard case .lanSharing(let status) = response.body else {
             throw DeviceAdministrationError.unavailable
         }

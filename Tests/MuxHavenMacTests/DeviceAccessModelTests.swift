@@ -77,6 +77,131 @@ struct DeviceAccessModelTests {
         model.receive(RemoteControlStatus(owner: HostReference(hostID: UUID(), generation: UUID()), sharingEnabled: false))
         #expect(model.error == Strings.deviceOperationFailed)
     }
+
+    @Test func sharingStatusPublishesOnlyWhatTheRunningOwnerReports() async throws {
+        let reader = LANSharingReaderFixture()
+        await reader.setResult(.success(LANSharingStatus(
+            interface: "en0", address: "192.0.2.10", availability: .disabled)))
+        let model = DeviceAccessModel(sharing: reader)
+        await model.refreshSharing()
+        #expect(model.sharingStatus?.interface == "en0")
+        #expect(model.sharingStatus?.availability == .disabled)
+        #expect(model.sharingProblem == nil)
+        // The status surface is passive: the model performs exactly one read
+        // and starts nothing else.
+        #expect(await reader.reads == 1)
+    }
+
+    @Test func sharingStatusAbsenceIsReportedNotFollowedByAConnect() async throws {
+        let reader = LANSharingReaderFixture()
+        await reader.setResult(.failure(DeviceAdministrationError.unavailable))
+        let model = DeviceAccessModel(sharing: reader)
+        await model.refreshSharing()
+        #expect(model.sharingStatus == nil)
+        #expect(model.sharingProblem == Strings.lanSharingUnavailableDetail)
+        #expect(await reader.reads == 1)
+    }
+
+    @Test func sharingStatusUnsupportedHostIsNamedAsUnsupported() async throws {
+        let reader = LANSharingReaderFixture()
+        await reader.setResult(.failure(DeviceAdministrationError.unsupported))
+        let model = DeviceAccessModel(sharing: reader)
+        await model.refreshSharing()
+        #expect(model.sharingStatus == nil)
+        #expect(model.sharingProblem == Strings.remoteUnsupported)
+    }
+
+    @Test func sharingStatusStaleOwnerClearsPreviouslyPublishedStatus() async throws {
+        let reader = LANSharingReaderFixture()
+        await reader.setResult(.success(LANSharingStatus(interface: "en0", availability: .disabled)))
+        let model = DeviceAccessModel(sharing: reader)
+        await model.refreshSharing()
+        #expect(model.sharingStatus != nil)
+        // A later refusal for a different/stale owner must not keep showing the
+        // previous owner's sharing as current.
+        await reader.setResult(.failure(RemoteControlAccessError.wrongOwner))
+        await model.refreshSharing()
+        #expect(model.sharingStatus == nil)
+        #expect(model.sharingProblem == Strings.lanSharingUnavailableDetail)
+    }
+
+    @Test func concurrentSharingRefreshesDoNotOverlapOrInventASecondRead() async throws {
+        let reader = LANSharingReaderFixture()
+        await reader.setGate(AsyncGateFixture())
+        let gate = try #require(await reader.gate)
+        let model = DeviceAccessModel(sharing: reader)
+        let first = Task { await model.refreshSharing() }
+        await reader.waitForReads(1)
+        let second = Task { await model.refreshSharing() }
+        await Task.yield()
+        #expect(await reader.reads == 1)
+        gate.open()
+        await first.value
+        await second.value
+        #expect(await reader.reads == 1)
+        #expect(model.sharingBusy == false)
+    }
+
+    @Test func passiveSurfaceIsInstalledOnlyForAReadyManagedReader() async throws {
+        let model = AppModel(host: UnavailableTerminalHost(reason: Strings.hostAuthenticating), isDemo: false,
+                             captureBuildIdentity: { RuntimeBuildIdentity(version: "test", build: "1") })
+        model.installPassiveLANSharingSurface()
+        // A non-managed endpoint must not gain a status surface that could
+        // resolve, connect to or replace a Host.
+        #expect(model.deviceAccess == nil)
+    }
+}
+
+/// A read-only stand-in for the already-connected managed owner. It never
+/// connects anywhere; it records how many status reads were attempted.
+final actor LANSharingReaderFixture: LANSharingStatusReading {
+    private(set) var reads = 0
+    private var result: Result<LANSharingStatus, any Error> = .failure(DeviceAdministrationError.unavailable)
+    private(set) var gate: AsyncGateFixture?
+
+    func setResult(_ value: Result<LANSharingStatus, any Error>) { result = value }
+    func setGate(_ value: AsyncGateFixture?) { gate = value }
+
+    func waitForReads(_ count: Int) async {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while reads < count, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func lanSharingStatusOfActiveConnectedOwner() async throws -> LANSharingStatus {
+        reads += 1
+        if let gate { await gate.wait() }
+        return try result.get()
+    }
+}
+
+final class AsyncGateFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if lock.withLock({ opened }) { return }
+        await withCheckedContinuation { continuation in
+            let resumeNow = lock.withLock { () -> Bool in
+                if opened { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func open() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            opened = true
+            let values = waiters
+            waiters.removeAll()
+            return values
+        }
+        for continuation in pending { continuation.resume() }
+    }
 }
 final actor DeviceAdminFixture: DeviceAccessAdmin {
     let owner: HostReference

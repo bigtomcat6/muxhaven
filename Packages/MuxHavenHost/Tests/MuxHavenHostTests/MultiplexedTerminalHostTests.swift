@@ -143,14 +143,15 @@ private final class FacadeFixture: @unchecked Sendable {
                                      expectedRevision: revision, explicit: true)
     }
 
-    func start(_ owner: Owner) throws {
+    func start(_ owner: Owner, deviceAccessEnabled: Bool = true) throws {
         // A managed runtime reports its own host-build.json key. The in-process
         // test server does not carry one, so inject the fixture's exact build.
         let identity = RuntimeBuildIdentity(
             version: "fixture", build: "1",
             hostBuild: HostBuildIdentity(key: owner.build, inputsSchema: 1))
         let server = HostRPCServer(host: owner.host, paths: owner.paths,
-                                   buildIdentity: identity)
+                                   buildIdentity: identity,
+                                   deviceAccessEnabled: deviceAccessEnabled)
         try server.start()
         owner.server = server
     }
@@ -3147,6 +3148,87 @@ struct MultiplexedTerminalHostTests {
                 _ = try await facade.remoteControlStatus(for: HostReference(
                     hostID: retained.reference.hostID, generation: UUID()))
             }
+            await facade.disconnect()
+        } catch {
+            await hosts.shutdown()
+            throw error
+        }
+        await hosts.shutdown()
+    }
+
+    /// Passive LAN status reads only an already-authenticated connected route.
+    /// An owner with no cached connection is unavailable without a connect,
+    /// service start or active-pointer substitution, and a status read emits
+    /// no frame to a Host that never negotiated the administration revision.
+    @Test func passiveLANStatusNeverConnectsOrSubstitutesAnOwner() async throws {
+        let hosts = try await FacadeFixture.make(ownerCount: 2)
+        do {
+            let active = hosts.owners[0], retained = hosts.owners[1]
+            try await hosts.activate(active)
+            try hosts.start(active)
+            try hosts.start(retained)
+            let facade = hosts.facade()
+
+            // No route has been read yet, so nothing is cached and no socket,
+            // service or active-pointer fallback may be used.
+            for owner in [active.reference, retained.reference] {
+                await #expect(throws: DeviceAdministrationError.self) {
+                    _ = try await facade.lanSharingStatus(for: owner)
+                }
+                #expect(hosts.connectCount(active) == 0)
+                #expect(hosts.connectCount(retained) == 0)
+            }
+
+            // A catalogue read publishes the exact owners' connections. Status
+            // then answers from the retained non-active owner and from the
+            // active one, never from a wrong generation.
+            _ = await facade.sessions()
+            #expect(hosts.connectCount(active) == 1)
+            #expect(hosts.connectCount(retained) == 1)
+            let before = hosts.connectCount(active) + hosts.connectCount(retained)
+            let activeStatus = try await facade.lanSharingStatus(for: active.reference)
+            let retainedStatus = try await facade.lanSharingStatus(for: retained.reference)
+            #expect(!activeStatus.enabled && activeStatus.boundEndpoint == nil)
+            #expect(!retainedStatus.enabled && retainedStatus.boundEndpoint == nil)
+            await #expect(throws: RemoteControlAccessError.self) {
+                _ = try await facade.lanSharingStatus(for: HostReference(
+                    hostID: retained.reference.hostID, generation: UUID()))
+            }
+            // The status reads reused the cached sockets: no reconnect occurred.
+            #expect(hosts.connectCount(active) + hosts.connectCount(retained) == before)
+
+            // A disconnected facade refuses rather than reopening a Host.
+            await facade.disconnect()
+            await #expect(throws: DeviceAdministrationError.self) {
+                _ = try await facade.lanSharingStatus(for: active.reference)
+            }
+            #expect(hosts.connectCount(active) + hosts.connectCount(retained) == before)
+        } catch {
+            await hosts.shutdown()
+            throw error
+        }
+        await hosts.shutdown()
+    }
+
+    /// A Host that never advertised the administration revision is refused
+    /// before a status frame is sent, even through an already-connected route.
+    @Test func passiveLANStatusRefusesHostWithoutAdministrationRevision() async throws {
+        let hosts = try await FacadeFixture.make(ownerCount: 1)
+        do {
+            let owner = hosts.owners[0]
+            try await hosts.activate(owner)
+            try hosts.start(owner, deviceAccessEnabled: false)
+            let facade = hosts.facade()
+            _ = await facade.sessions()
+            #expect(hosts.connectCount(owner) == 1)
+            await #expect(throws: DeviceAdministrationError.self) {
+                _ = try await facade.lanSharingStatus(for: owner.reference)
+            }
+            // The refusal came from the negotiated hello, so no administration
+            // frame reached the Host and no reconnect was attempted.
+            let server = try #require(owner.server)
+            #expect(await server.deviceAdministrationFrameCountForTesting() == 0)
+            #expect(hosts.connectCount(owner) == 1)
             await facade.disconnect()
         } catch {
             await hosts.shutdown()

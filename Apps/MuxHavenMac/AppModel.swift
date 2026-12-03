@@ -36,6 +36,10 @@ final class AppModel {
     /// The runtime build key and verified bundle identity stay authoritative.
     var hostDistributionOrders = HostDistributionCatalog.empty
     @ObservationIgnored var hostDistributionCatalogReader: HostDistributionCatalogReader?
+    /// Passive LAN sharing status surface. It is created only when the installed
+    /// host can answer it from an already-resolved endpoint; it never resolves a
+    /// Host, reads a selection or starts a service itself.
+    var deviceAccess: DeviceAccessModel?
     var hiddenRetiredSessionProblem: String?
     var hostNewWorkProblem: String?
     var hostAdoptionPresentation: HostAdoptionPresentation = .unavailable
@@ -222,6 +226,15 @@ final class AppModel {
         if let hostLifecycle {
             hostReconciliationReport = await hostLifecycle.lastReconciliation()
         }
+    }
+
+    /// Installs the passive LAN status surface when the running endpoint can
+    /// answer it. `BackgroundHostSwitch` answers only from an endpoint it has
+    /// already resolved; this check reads no selection and resolves nothing.
+    func installPassiveLANSharingSurface() {
+        guard deviceAccess == nil,
+              let reading = host as? any LANSharingStatusReading else { return }
+        deviceAccess = DeviceAccessModel(sharing: reading)
     }
 
     /// Existing work is authorized by its current owner, never by the new-work default.

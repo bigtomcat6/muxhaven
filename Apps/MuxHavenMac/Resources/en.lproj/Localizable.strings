@@ -744,3 +744,13 @@
 "Remote mouse and terminal resize are unavailable until exact Host grid sync is supported." = "Remote mouse and terminal resize are unavailable until exact Host grid sync is supported.";
 "Remote device is unreachable. Check its address and network connection." = "Remote device is unreachable. Check its address and network connection.";
 "Remote connection timed out. Try again." = "Remote connection timed out. Try again.";
+
+/* LAN sharing status (passive checkpoint) */
+"LAN sharing" = "LAN sharing";
+"Sharing status" = "Sharing status";
+"Interface" = "Interface";
+"Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled." = "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled.";
+"LAN sharing status is unavailable. No connection was opened; start the background Host and open a terminal, then refresh." = "LAN sharing status is unavailable. No connection was opened; start the background Host and open a terminal, then refresh.";
+"Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting." = "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.";
+"Refresh LAN sharing status" = "Refresh LAN sharing status";
+"Off" = "Off";
