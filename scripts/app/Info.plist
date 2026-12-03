@@ -15,6 +15,7 @@
     <key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string></array>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>MuxHaven uses the local network only when you explicitly enable LAN sharing to view a paired Mac's terminals. Sharing is off by default, and denying access leaves local terminals unaffected.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>UTExportedTypeDeclarations</key>
     <array>

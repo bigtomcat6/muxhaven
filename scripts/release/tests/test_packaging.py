@@ -1037,5 +1037,48 @@ class PackagingInventoryTests(unittest.TestCase):
                                   f"{name} is missing from the native source inventory")
 
 
+class LocalNetworkPurposeTests(unittest.TestCase):
+    """Static packaging check for the LAN-local-network opt-in purpose.
+
+    The responsible bundles are: the development app (local assembly through
+    scripts/build-app.sh), the distribution app (release project via
+    release/project.yml), and the staged Host support template (shared by both
+    assembly paths through scripts/app/assemble-host-runtime.sh).
+    """
+
+    RECIPES = {
+        "development app": ROOT / "scripts/app/Info.plist",
+        "distribution app": ROOT / "release/Info.plist",
+        "staged Host support template": ROOT / "scripts/app/HostRuntime-Info.plist",
+    }
+
+    def test_package_recipes_declare_opt_in_local_network_purpose_without_wildcards(self):
+        purposes = {}
+        for label, path in self.RECIPES.items():
+            with self.subTest(recipe=label):
+                info = plistlib.loads(path.read_bytes())
+                self.assertIn("NSLocalNetworkUsageDescription", info)
+                purpose = info.get("NSLocalNetworkUsageDescription")
+                self.assertIsInstance(purpose, str)
+                self.assertTrue(purpose.strip())
+                # No wildcard/Bonjour declaration: pairing uses an explicitly
+                # chosen address and mutual TLS, never auto-discovery.
+                self.assertNotIn("NSBonjourServices", info)
+                self.assertNotIn("NSIncludesSubdomains", info)
+                purposes[label] = purpose.strip()
+        self.assertEqual(len(set(purposes.values())), 1,
+                         "all staged app bundles must share one local network purpose")
+
+    def test_packaging_paths_use_checked_in_recipes(self):
+        build_script = (ROOT / "scripts/build-app.sh").read_text()
+        self.assertIn('cp "$root/scripts/app/Info.plist" "$app/Contents/Info.plist"', build_script)
+        project = RELEASE_PROJECT.read_text()
+        self.assertIn('INFOPLIST_FILE: Info.plist', project)
+        assembler = (ROOT / "scripts/app/assemble-host-runtime.sh").read_text()
+        self.assertIn('template_info="$root/scripts/app/HostRuntime-Info.plist"', assembler)
+        support_phase = (ROOT / "release/assemble-support-app.sh").read_text()
+        self.assertIn("scripts/app/assemble-host-runtime.sh", support_phase)
+
+
 if __name__ == "__main__":
     unittest.main()
