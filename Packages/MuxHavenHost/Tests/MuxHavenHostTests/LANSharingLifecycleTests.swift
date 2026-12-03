@@ -495,6 +495,34 @@ struct LANSharingLifecycleTests {
         await f.finish()
     }
 
+    /// A refused bind drops the admitted tenure dirty and publishes no trust or
+    /// gateway. A later open must take the explicit local recovery path; it cannot
+    /// silently resume the failed activation. The local Host stays operational.
+    @Test func refusedBindLeavesDirtyTenureWithoutTrustOrGateway() async throws {
+        let f = try LANLifecycleFixture(
+            endpoint: try LANEndpoint(address: "10.255.255.1", port: 47_321, scope: nil))
+        try await f.publish()
+        try f.enablePolicy()
+        await f.service.start()
+        await #expect(throws: DeviceAdministrationError.invalidSelection) {
+            _ = try await f.service.authorize(f.selection, owner: f.owner)
+        }
+        let listener = try #require(f.factory.listeners.first)
+        #expect(listener.isStopped)
+        #expect(await f.service.gateway == nil)
+        #expect(await f.service.trustForTesting() == nil)
+        #expect(!(await f.base.host.stopped))
+        #expect(await f.base.host.runtimeInfo() != nil)
+
+        let reopened = try RemoteAccessStore(directory: f.base.remote,
+                                             expectedHostID: f.base.host.hostID)
+        #expect(reopened.requiresRecovery)
+        try reopened.recoverAfterUncleanShutdown(hostID: f.base.host.hostID)
+        #expect(!reopened.requiresRecovery)
+        try reopened.cleanShutdown(hostID: f.base.host.hostID)
+        await f.finish()
+    }
+
     /// Unknown and revoked identities reach the gateway only as closed channels
     /// with no application read or write. No frame from any other route is served.
     @Test func staleAndDeniedIdentityChannelsNeverDispatch() async throws {

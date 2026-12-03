@@ -366,6 +366,13 @@ actor LANSharingService {
     private func bindInbound(policy: LANSharingPolicy, binding: LANListenerBinding,
                              identity: DeviceTLSIdentity, admitted: Admission,
                              factory: LANInboundListenerFactory) async throws {
+        // Refuse before invoking any external bind if this activation was already
+        // stopped or replaced in the await window preceding this call. No listener
+        // is opened after the synchronous stop fence.
+        guard !stopGate.isClosed, !stopGate.isClosing,
+              let currentGateway = gateway, currentGateway === admitted.gateway else {
+            throw DeviceAdministrationError.unavailable
+        }
         let token = UUID()
         let created: any LANInboundListener
         do {
