@@ -132,10 +132,7 @@ struct DeviceAccessModelTests {
         #expect(model.sharingProblem == Strings.lanSharingUnavailableDetail)
     }
 
-    /// A response arriving after the app published a different owner must not
-    /// render the previous Host's sharing as current. The published owner is
-    /// revalidated before the model publishes the read.
-    @Test func sharingResponseSupersededByOwnerChangeNeverPublishesOldHost() async throws {
+    @Test func sharingResponseCannotReviveAfterPublishedOwnerChangesAndReturns() async throws {
         let old = HostReference(hostID: UUID(), generation: UUID())
         let new = HostReference(hostID: UUID(), generation: UUID())
         let published = PublishedOwnerBox(old)
@@ -147,8 +144,12 @@ struct DeviceAccessModelTests {
                                       publishedOwner: { published.value })
         let reading = Task { await model.refreshSharing() }
         await reader.waitForReads(1)
-        // Selection/generation changes while the old read is in flight.
+        // Both notifications predate the response. Owner equality at reply
+        // time alone cannot detect this selection round trip.
         published.value = new
+        model.invalidateSharingEvidence()
+        published.value = old
+        model.invalidateSharingEvidence()
         gate.open()
         await reading.value
         #expect(model.sharingStatus == nil)
@@ -181,7 +182,8 @@ struct DeviceAccessModelTests {
         let model = DeviceAccessModel(sharing: reader, publishedOwner: { box.value })
         await model.refreshSharing()
         #expect(model.sharingStatus != nil)
-        model.publishedOwnerChanged(to: second)
+        box.value = second
+        model.invalidateSharingEvidence()
         #expect(model.sharingStatus == nil)
         #expect(model.sharingOwner == nil)
         #expect(model.sharingProblem == Strings.lanSharingUnavailableDetail)

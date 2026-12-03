@@ -634,6 +634,11 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
     /// notification and cancels the previous owner's stream. Events that arrive
     /// after the switch are never published from the old endpoint.
     func sessionUpdates() async -> AsyncStream<[TerminalSession]> {
+        await sessionUpdates(onSelectionChange: nil)
+    }
+
+    func sessionUpdates(onSelectionChange: (@MainActor @Sendable () -> Void)?) async
+        -> AsyncStream<[TerminalSession]> {
         let streamID = UUID()
         let (stream, continuation) = AsyncStream<[TerminalSession]>.makeStream(
             bufferingPolicy: .bufferingNewest(1))
@@ -645,6 +650,9 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
             Task {
                 await owner.switchEndpoint(selection: selection, facade: self.facade,
                                            legacy: self.legacy)
+                // Managed-to-managed selection may keep the same catalogue
+                // endpoint. Invalidate status even if no new rows are yielded.
+                await onSelectionChange?()
             }
         }
         streamRegistrations[streamID] = StreamRegistration(owner: owner,
@@ -896,10 +904,8 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         await facade.blockNewWorkForHostCandidate(reason)
     }
 
-    /// Passive LAN status for the endpoint already published by the switch.
-    /// This deliberately reads no controller selection and resolves nothing:
-    /// an unresolved or legacy endpoint is unavailable, never a reason to
-    /// connect, adopt or start a Host.
+    /// Use only the already-resolved managed facade; it fails closed until
+    /// passive status can be isolated from the shared command channel.
     func lanSharingStatusOfActiveConnectedOwner() async throws -> OwnedLANSharingStatus {
         guard !resolvedLegacy, let facade = resolved as? MultiplexedTerminalHost else {
             throw DeviceAdministrationError.unavailable

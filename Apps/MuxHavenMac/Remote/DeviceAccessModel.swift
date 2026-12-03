@@ -34,6 +34,7 @@ final class DeviceAccessModel {
     /// app's already-refreshed active-owner identity, never a new endpoint
     /// probe, selection read or polling worker.
     private let publishedOwner: @MainActor () -> HostReference?
+    @ObservationIgnored private var sharingEvidenceRevision = UUID()
     let owner: HostReference?
     private(set) var status: RemoteControlStatus?
     private(set) var sharingStatus: LANSharingStatus?
@@ -83,8 +84,10 @@ final class DeviceAccessModel {
             sharingProblem = Strings.lanSharingUnavailableDetail
             return
         }
+        let revision = sharingEvidenceRevision
         do {
             let read = try await sharing.lanSharingStatusOfActiveConnectedOwner()
+            guard revision == sharingEvidenceRevision else { return }
             guard publishedOwner() == read.owner, read.owner == expected else {
                 // A response racing selection or a generation change is
                 // superseded: keep no old evidence and report unavailable.
@@ -95,21 +98,19 @@ final class DeviceAccessModel {
             sharingStatus = read.status
             sharingOwner = read.owner
         } catch let failure {
+            guard revision == sharingEvidenceRevision else { return }
             sharingStatus = nil; sharingOwner = nil
             sharingProblem = (failure as? DeviceAdministrationError) == .unsupported
                 ? Strings.remoteUnsupported : Strings.lanSharingUnavailableDetail
         }
     }
-    /// Drop displayed evidence when the app publishes a different owner. Called
-    /// from the existing runtime-info refresh seam; it neither reads a Host nor
-    /// starts a refresh itself.
-    func publishedOwnerChanged(to owner: HostReference?) {
-        guard let displayed = sharingOwner else { return }
-        guard let owner, owner == displayed else {
-            sharingStatus = nil; sharingOwner = nil
-            sharingProblem = Strings.lanSharingUnavailableDetail
-            return
-        }
+    /// A durable selection or owner-generation change invalidates the display
+    /// and any in-flight read, even if the same owner IDs later reappear.
+    func invalidateSharingEvidence() {
+        sharingEvidenceRevision = UUID()
+        guard sharingBusy || sharingStatus != nil else { return }
+        sharingStatus = nil; sharingOwner = nil
+        sharingProblem = Strings.lanSharingUnavailableDetail
     }
     func receive(_ value: RemoteControlStatus) {
         guard let owner, value.owner == owner else {

@@ -991,11 +991,4 @@ public protocol RemoteControlAdministrationHost: Sendable {
     func denyRemoteControl(_ request: ControlRequest) async throws
     func reclaimRemoteControl(_ terminal: HostedTerminalReference) async throws
 }
-
-/// Optional owner-qualified LAN sharing status boundary. Only the exact
-/// running managed owner can answer; older Hosts without the additive revision
-/// do not implement it and must not be silently substituted.
-public protocol LANSharingAdministrationHost: Sendable {
-    func lanSharingStatus(for owner: HostReference) async throws -> LANSharingStatus
-}
 #endif

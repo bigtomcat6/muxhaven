@@ -14,15 +14,6 @@ final class HostRPCChannel: @unchecked Sendable {
         let control: RepositoryReadControl
     }
     private var repositoryPending: [UUID: RepositoryWaiter] = [:]
-    private struct PassiveWaiter {
-        let continuation: CheckedContinuation<HostResponse, any Error>
-        let timeout: Task<Void, Never>
-        let generation: UUID?
-    }
-    /// At most one owner-qualified passive read per request ID; bounded in count
-    /// so a repeated Settings refresh cannot accumulate waiters.
-    private var passivePending: [UUID: PassiveWaiter] = [:]
-    private static let passivePendingLimit = 4
     private var worktreePayloads: [UUID: (UUID?, WorktreeCreation)] = [:]
     private struct PendingAttempt {
         let generation: UUID?
@@ -225,67 +216,6 @@ final class HostRPCChannel: @unchecked Sendable {
         target?.continuation.resume(throwing: target?.control.problem ?? problem)
     }
 
-    /// One owner-qualified passive read with its own deadline. It reuses the
-    /// repository-read isolation shape: expiry completes only this read, asks
-    /// the Host to cancel this exact request ID and never closes the shared
-    /// socket, stream or another caller's attempt. A later exact response after
-    /// expiry has no registered waiter and is ignored. Ordinary Host commands
-    /// keep their existing deadlines and behaviors.
-    func requestPassive(_ request: HostRequest) async throws -> HostResponse {
-        if Task.isCancelled { throw DeviceAdministrationError.unavailable }
-        let id = request.id, generation = request.generation
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                repositoryGate.withLock {
-                    let refusal = lock.withLock { () -> DeviceAdministrationError? in
-                        guard !socket.isClosed else { return .unavailable }
-                        guard passivePending.count < Self.passivePendingLimit else { return .busy }
-                        guard passivePending[id] == nil, pending[id] == nil,
-                              repositoryPending[id] == nil, streams[id] == nil else { return .busy }
-                        let timeoutWait = self.timeoutWait
-                        let timer = Task { [weak self] in
-                            do { try await timeoutWait(.seconds(10)) } catch { return }
-                            guard let self, !Task.isCancelled else { return }
-                            self.expirePassive(id)
-                        }
-                        passivePending[id] = PassiveWaiter(continuation: continuation,
-                                                           timeout: timer, generation: generation)
-                        return nil
-                    }
-                    if let refusal { continuation.resume(throwing: refusal); return }
-                    do { try socket.send(request) }
-                    catch {
-                        finishPassive(id)
-                        socket.close() // Actual transport failure, not the read deadline.
-                    }
-                    // Cancellation can race registration; release this exact
-                    // waiter and request instead of waiting for the deadline.
-                    if Task.isCancelled { finishPassive(id, cancel: true) }
-                }
-            }
-        } onCancel: {
-            finishPassive(id, cancel: true)
-        }
-    }
-
-    private func expirePassive(_ id: UUID) {
-        finishPassive(id, cancel: true)
-    }
-
-    /// Removes only this passive read's waiter. A caller-side deadline or
-    /// cancellation asks the Host to cancel that exact request and never ends
-    /// the shared connection.
-    private func finishPassive(_ id: UUID, cancel: Bool = false) {
-        let target = lock.withLock { passivePending.removeValue(forKey: id) }
-        guard let target else { return }
-        target.timeout.cancel()
-        if cancel {
-            do { try socket.send(HostRequest(generation: target.generation, operation: .cancel(id))) }
-            catch { socket.close() } // Actual transport failure, not the read deadline.
-        }
-        target.continuation.resume(throwing: DeviceAdministrationError.unavailable)
-    }
-
     func open(
         _ request: HostRequest,
         bufferingPolicy: AsyncStream<HostResponse>.Continuation.BufferingPolicy = .bufferingOldest(128)
@@ -315,12 +245,6 @@ final class HostRPCChannel: @unchecked Sendable {
         guard let response = try? JSONDecoder().decode(HostResponse.self, from: bytes) else {
             HostFailureDiagnostics.record("response.decodeFailed", role: .client, connection: socket.id)
             socket.close(); return
-        }
-        let passive = lock.withLock { passivePending.removeValue(forKey: response.id) }
-        if let passive {
-            passive.timeout.cancel()
-            passive.continuation.resume(returning: response)
-            return
         }
         let targets = lock.withLock {
             worktreePayloads.removeValue(forKey: response.id)
@@ -375,15 +299,6 @@ final class HostRPCChannel: @unchecked Sendable {
             let result = (attempts.flatMap(\.waiters), Array(streams.values), Array(repositoryPending.values))
             pending.removeAll(); streams.removeAll(); repositoryPending.removeAll(); worktreePayloads.removeAll()
             return (result, attempts)
-        }
-        let passive = lock.withLock { () -> [PassiveWaiter] in
-            let waiters = Array(passivePending.values)
-            passivePending.removeAll()
-            return waiters
-        }
-        for waiter in passive {
-            waiter.timeout.cancel()
-            waiter.continuation.resume(throwing: DeviceAdministrationError.unavailable)
         }
         for attempt in attempts { attempt.timeout?.cancel() }
         for waiter in targets.0 { waiter.resume(throwing: TerminalHostError.notRunning) }

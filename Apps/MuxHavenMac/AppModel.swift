@@ -208,17 +208,15 @@ final class AppModel {
     var connectionProblem: String?
     private(set) var hostRuntimeInfo: HostRuntimeInfo? {
         didSet {
-            // The existing runtime-info refresh is the published owner seam: a
-            // selection or generation change drops stale passive evidence
-            // without a second poller or an endpoint probe.
-            guard let info = hostRuntimeInfo,
-                  let hostID = info.hostID, let generation = info.generation else {
-                deviceAccess?.publishedOwnerChanged(to: nil)
-                return
+            // Detect owner loss or a new generation on the existing refresh.
+            if Self.sharingOwner(oldValue) != Self.sharingOwner(hostRuntimeInfo) {
+                deviceAccess?.invalidateSharingEvidence()
             }
-            deviceAccess?.publishedOwnerChanged(
-                to: HostReference(hostID: hostID, generation: generation))
         }
+    }
+    private static func sharingOwner(_ info: HostRuntimeInfo?) -> HostReference? {
+        guard let hostID = info?.hostID, let generation = info?.generation else { return nil }
+        return HostReference(hostID: hostID, generation: generation)
     }
     enum HostStatusCompatibility { case unknown, older, current }
     var hostStatusCompatibility: HostStatusCompatibility {
@@ -241,19 +239,13 @@ final class AppModel {
         }
     }
 
-    /// Installs the passive LAN status surface when the running endpoint can
-    /// answer it. `BackgroundHostSwitch` answers only from an endpoint it has
-    /// already resolved; this check reads no selection and resolves nothing.
-    /// It runs as the authenticated Host is installed so Settings never has to
-    /// mutate the model or be reopened, and it neither refreshes runtime info
-    /// nor reads a host selection itself.
+    /// Install the status surface with the authenticated Host, not from Settings.
+    /// This performs no selection lookup, status read or endpoint resolution.
     func installPassiveLANSharingSurface() {
         guard deviceAccess == nil,
               let reading = host as? any LANSharingStatusReading else { return }
         deviceAccess = DeviceAccessModel(sharing: reading, publishedOwner: { [weak self] in
-            guard let info = self?.hostRuntimeInfo,
-                  let hostID = info.hostID, let generation = info.generation else { return nil }
-            return HostReference(hostID: hostID, generation: generation)
+            Self.sharingOwner(self?.hostRuntimeInfo)
         })
     }
 
@@ -434,7 +426,15 @@ final class AppModel {
         catalogueTask = Task { [weak self, host] in
             guard let appearance = self?.terminalProfile.appearance else { return }
             await host.setAppearance(appearance)
-            for await snapshot in await host.sessionUpdates() {
+            let updates: AsyncStream<[TerminalSession]>
+            if let background = host as? BackgroundHostSwitch {
+                updates = await background.sessionUpdates(onSelectionChange: { [weak self] in
+                    self?.deviceAccess?.invalidateSharingEvidence()
+                })
+            } else {
+                updates = await host.sessionUpdates()
+            }
+            for await snapshot in updates {
                 guard !Task.isCancelled, self != nil else { break }
                 if let provider = host as? any HostRuntimeSummariesProviding {
                     // Managed stream events wake the consumer; their raw rows
