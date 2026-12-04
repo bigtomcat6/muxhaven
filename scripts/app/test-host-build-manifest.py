@@ -249,7 +249,8 @@ let package = Package(
     def write_external_manifest(self, external_unsafe=False,
                                 desktop_flag="-DUNREACHABLE_EXTERNAL_GUI",
                                 public_headers_path="include",
-                                c_language_standard=None):
+                                c_language_standard=None,
+                                c_settings=""):
         settings = (f', swiftSettings: [.unsafeFlags(["{desktop_flag}"])]'
                     if external_unsafe else "")
         headers = ("" if public_headers_path is None
@@ -275,7 +276,7 @@ let package = Package(
         .target(
             name: "CNative",
             path: "Sources/CNative",
-            sources: ["impl.c"]{headers}
+            sources: ["impl.c"]{headers}{c_settings}
         ),
         .executableTarget(
             name: "SwiftTermBuildInfoGenerator",
@@ -579,6 +580,39 @@ class HostBuildManifestTests(unittest.TestCase):
         self.assertEqual(standard_target["cLanguageStandard"], "gnu11")
         self.assertNotEqual(before, self.module.host_build_key(standard))
 
+    def test_production_disable_warning_setting_is_classified(self):
+        fixture = ProductionFixture(
+            self.module, Path(self.temporary.name) / "warning setting")
+        metadata = fixture.metadata()
+        manifest = fixture.collect(metadata)
+        initial = next(entry for entry in manifest["targets"]
+                       if entry["name"] == "CNative")
+        self.assertEqual(initial["settings"], [])
+        before = self.module.host_build_key(manifest)
+
+        fixture.write_external_manifest(
+            c_settings=',\n            cSettings: [.disableWarning("shorten-64-to-32")]')
+        changed = fixture.collect(fixture.metadata(refresh=True))
+        changed_target = next(entry for entry in changed["targets"]
+                              if entry["name"] == "CNative")
+        self.assertEqual(changed_target["settings"], [{
+            "tool": "c", "kind": "disableWarning",
+            "value": {"_0": "shorten-64-to-32"},
+        }])
+        self.assertNotEqual(before, self.module.host_build_key(changed))
+
+        dump, describe = self.module._load_external_metadata(fixture.external)
+        for target in dump["targets"]:
+            if target["name"] == "CNative":
+                target["settings"] = [{
+                    "tool": "c", "kind": {"mysteryWarning": {"_0": "mystery"}},
+                    "condition": None,
+                }]
+        with mock.patch.object(
+                self.module, "_load_external_metadata", return_value=(dump, describe)):
+            with self.assertRaises(self.module.HostBuildManifestError):
+                fixture.collect(metadata)
+
     def test_unknown_reachable_clang_configuration_is_rejected(self):
         fixture = ProductionFixture(
             self.module, Path(self.temporary.name) / "unknown clang")
@@ -724,8 +758,15 @@ class HostBuildManifestTests(unittest.TestCase):
             ("root", "MuxHavenIngress"), ("root", "CSQLite"),
             ("swiftterm", "SwiftTerm"), ("swiftterm", "SwiftTermBuildInfoPlugin"),
             ("swiftterm", "SwiftTermBuildInfoGenerator"),
+            ("swift-asn1", "SwiftASN1"),
+            ("swift-certificates", "X509"), ("swift-certificates", "_CertificateInternals"),
+            ("swift-crypto", "CCryptoBoringSSL"), ("swift-crypto", "Crypto"),
+            ("swift-crypto", "CryptoBoringWrapper"), ("swift-crypto", "CryptoExtras"),
+            ("swift-crypto", "_CryptoExtras"),
         })
-        self.assertEqual([entry["identity"] for entry in manifest["dependencies"]], ["swiftterm"])
+        self.assertEqual([entry["identity"] for entry in manifest["dependencies"]], [
+            "swift-asn1", "swift-certificates", "swift-crypto", "swiftterm",
+        ])
         text = json.dumps(manifest, sort_keys=True, ensure_ascii=False)
         self.assertNotIn(str(REPOSITORY), text)
         self.assertNotIn("/Users/", text)
