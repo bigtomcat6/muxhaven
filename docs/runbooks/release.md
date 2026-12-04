@@ -32,8 +32,10 @@ AGENTS.md.
 ## One-time external setup
 
 1. No self-hosted runner setup is required. The public repository uses
-   GitHub-hosted runners only. Public CI uses GitHub-hosted Linux and
-   `macos-26`; the release build uses `macos-26` with Xcode 26.3. Do not register
+   GitHub-hosted runners only. Public CI uses GitHub-hosted Linux and the
+   standard arm64 `xcode-27` image; the release build uses the same `xcode-27`
+   image with its preinstalled Xcode 27.2 build 27B52. Selecting that Xcode
+   needs no download, credential or extra provisioning step. Do not register
    a self-hosted runner for this repository.
 2. Create the protected GitHub Actions Environment named `release` declared by
    `release.yml` for the release build, and restrict its deployment branches to
@@ -90,9 +92,11 @@ creates its immutable create-only tag and verifies the source again before
 archiving. It checks out the dispatch SHA, not a later `main` tip. A complete
 committed source is required; uncommitted work is never silently published.
 
-A `macos-26` runner with Xcode 26.3 archives `MuxHavenRelease.xcworkspace` using
-the shared `MuxHavenRelease` scheme. Distribution scripts reject an archive from
-any other source SHA, tag, architecture or minimum OS.
+The GitHub-hosted `xcode-27` image with its exact Xcode 27.2 build 27B52
+archives `MuxHavenRelease.xcworkspace` using the shared `MuxHavenRelease`
+scheme. Distribution scripts reject an archive from any other source SHA, tag,
+architecture or minimum OS, and `scripts/release/artifact.py validate-toolchain`
+rejects any other Xcode version/build or macOS major.
 
 The release build does not rerun the repository test suites, including Rust
 tests. The protected `scripts/release/prepare-build.sh` setup step verifies the
@@ -121,9 +125,9 @@ Do not create a release tag manually. A single dispatch completes these stages:
    run identity; publication re-verifies the draft, immutable tag/source
    association and exact same-run build artifact before switching the draft to
    published.
-3. Archive `MuxHavenRelease.xcworkspace` on `macos-26` with Xcode 26.3. The
-   archive is built from the reserved source SHA; it does not follow a newer
-   `main`.
+3. Archive `MuxHavenRelease.xcworkspace` on `xcode-27` with Xcode 27.2 build
+   27B52. The archive is built from the reserved source SHA; it does not follow
+   a newer `main`.
 4. Run `scripts/release/package-dmg.sh`. It signs nested Hook, observation
    helper, Host and support app inside-out, then the desktop app, using the
    personal Developer ID identity from a temporary keychain. It notarizes and

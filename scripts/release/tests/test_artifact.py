@@ -362,12 +362,14 @@ class ArchivedHostPolicyTests(unittest.TestCase):
 
 
 class HostedInputTests(unittest.TestCase):
-    def test_only_xcode_26_3_build_17c529_and_macos_26_are_allowed(self):
+    def test_only_xcode_27_2_build_27b52_and_macos_27_are_allowed(self):
         module = load_module()
-        module.validate_toolchain("Xcode 26.3\nBuild version 17C529\n", "26.0")
-        for xcode, macos in [("Xcode 26.2\nBuild version 17C52\n", "26.0"),
-                             ("Xcode 26.3\nBuild version 17C530\n", "26.0"),
-                             ("Xcode 26.3\nBuild version 17C529\n", "15.7")]:
+        module.validate_toolchain("Xcode 27.2\nBuild version 27B52\n", "27.0.1")
+        for xcode, macos in [("Xcode 26.3\nBuild version 17C529\n", "27.0.1"),
+                             ("Xcode 27.1\nBuild version 27A9275\n", "27.0.1"),
+                             ("Xcode 27.2\nBuild version 27B53\n", "27.0.1"),
+                             ("Xcode 27.2\nBuild version 27B52\n", "26.7.2"),
+                             ("Xcode 27.2\nBuild version 27B52\n", "15.7")]:
             with self.assertRaises(module.ReleaseError):
                 module.validate_toolchain(xcode, macos)
 

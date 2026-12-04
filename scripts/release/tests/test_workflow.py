@@ -7,6 +7,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / '.github' / 'workflows' / 'release.yml'
 SOURCE = WORKFLOW.read_text()
+CI_WORKFLOW = ROOT / '.github' / 'workflows' / 'ci.yml'
+CI_SOURCE = CI_WORKFLOW.read_text()
 
 
 def input_block(name):
@@ -16,13 +18,13 @@ def input_block(name):
     return match.group(1)
 
 
-def job_block(name):
-    match = re.search(rf'(?m)^  {re.escape(name)}:\n', SOURCE)
+def job_block(name, source=SOURCE):
+    match = re.search(rf'(?m)^  {re.escape(name)}:\n', source)
     if match is None:
         raise AssertionError(f'missing workflow job {name}')
-    following = re.search(r'(?m)^  \S', SOURCE[match.end():])
-    end = match.end() + following.start() if following else len(SOURCE)
-    return SOURCE[match.start():end]
+    following = re.search(r'(?m)^  \S', source[match.end():])
+    end = match.end() + following.start() if following else len(source)
+    return source[match.start():end]
 
 
 def step_names(block):
@@ -61,7 +63,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(step_names(job_block('publish'))[-1], 'Publish the exact hosted build artifact')
         self.assertIn('environment: release', job_block('build'))
         self.assertEqual(SOURCE.count('environment: release'), 1)
-        self.assertIn('runs-on: macos-26', job_block('build'))
+        self.assertIn('runs-on: xcode-27', job_block('build'))
         self.assertIn('runs-on: ubuntu-latest', job_block('reserve'))
         self.assertIn('runs-on: ubuntu-latest', job_block('publish'))
         self.assertIn('needs: reserve', job_block('build'))
@@ -81,7 +83,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_build_uses_exact_xcode_archive_and_signed_package(self):
         build = job_block('build')
-        self.assertIn('/Applications/Xcode_26.3.app', build)
+        self.assertIn('/Applications/Xcode_27.2.app', build)
         self.assertIn('xcode-select -s "$xcode_path"', build)
         for token in ('-workspace MuxHavenRelease.xcworkspace',
                       '-scheme MuxHavenRelease',
@@ -158,6 +160,57 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertRegex(revision, r'^[0-9a-f]{40}$')
         self.assertNotIn('pull_request_target', SOURCE)
+
+
+class CiWorkflowTests(unittest.TestCase):
+    """Static regression for the macOS CI job: exact Xcode 27.2 pin on the
+    verified GitHub-hosted runner, full serial Swift suite, untouched Linux job."""
+
+    def test_macos_job_runs_on_verified_hosted_xcode_27_image(self):
+        macos = job_block('macos', CI_SOURCE)
+        self.assertIn('runs-on: xcode-27', macos)
+        self.assertNotIn('macos-26', CI_SOURCE)
+        self.assertNotIn('macos-15', CI_SOURCE)
+        self.assertNotRegex(CI_SOURCE, r'(?m)^\s+runs-on:.*self-hosted')
+        self.assertNotIn('runs-on: windows', CI_SOURCE)
+        self.assertNotIn('secrets.', CI_SOURCE)
+
+    def test_ci_and_release_share_the_exact_xcode_27_2_pin(self):
+        for source, name in ((CI_SOURCE, 'ci'), (SOURCE, 'release')):
+            with self.subTest(workflow=name):
+                self.assertIn('xcode_path=/Applications/Xcode_27.2.app', source)
+                self.assertIn('xcode-select -s "$xcode_path"', source)
+                self.assertIn("expected=$'Xcode 27.2\\nBuild version 27B52'", source)
+                self.assertIn('swift --version', source)
+                self.assertEqual(source.count('/Applications/Xcode_27.2.app'), 1)
+        self.assertEqual(
+            CI_SOURCE.count('/Applications/Xcode_27.2.app'),
+            SOURCE.count('/Applications/Xcode_27.2.app'),
+        )
+
+    def test_ci_keeps_full_serial_swift_and_linux_suites(self):
+        macos = job_block('macos', CI_SOURCE)
+        self.assertIn('run: swift build', macos)
+        self.assertIn(
+            'python3 -B scripts/ci/swift_test_stall_diagnostics.py -- swift test --no-parallel',
+            macos,
+        )
+        linux = job_block('linux', CI_SOURCE)
+        self.assertIn('runs-on: ubuntu-latest', linux)
+        for token in (
+            'python3 -B -m unittest discover -s scripts/release/tests -v',
+            "python3 -B -m unittest discover -s release -p 'test_*.py' -v",
+            'python3 -B -m unittest discover -s scripts/opencode-bridge/tests -v',
+            'python3 -B -m unittest discover -s scripts/harness-capture/tests -v',
+            'node --test scripts/opencode-bridge/bridge.test.mjs',
+        ):
+            self.assertIn(token, linux)
+
+    def test_ci_keeps_read_only_untrusted_pull_request_policy(self):
+        self.assertIn('  pull_request:', CI_SOURCE)
+        self.assertNotRegex(CI_SOURCE, r'(?m)^  pull_request_target:')
+        self.assertIn('permissions:\n  contents: read', CI_SOURCE)
+        self.assertNotIn('secrets.', CI_SOURCE)
 
 
 if __name__ == '__main__':

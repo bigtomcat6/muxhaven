@@ -25,24 +25,33 @@ jobs:
   macos:
     name: macOS Swift
     if: ${{ !github.event.repository.private && !(github.event_name == 'push' && github.event.created == true) }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - name: Check out the source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Select Xcode 26.3
+      # The official xcode-27 image is a GitHub-hosted arm64 runner (not
+      # self-hosted) that preinstalls Xcode 27.2 build 27B52; selecting it
+      # needs no download, credential or manual provisioning step.
+      - name: Select Xcode 27.2
         shell: bash
         run: |
           set -euo pipefail
-          xcode_path=/Applications/Xcode_26.3.app
+          xcode_path=/Applications/Xcode_27.2.app
           if [[ ! -d "$xcode_path" ]]; then
-            echo "::error::macos-26 does not provide $xcode_path; do not fall back to another macOS image."
+            echo "::error::xcode-27 does not provide $xcode_path; do not fall back to another macOS image."
             exit 1
           fi
           sudo xcode-select -s "$xcode_path"
-          xcodebuild -version
+          expected=$'Xcode 27.2\nBuild version 27B52'
+          actual=$(xcodebuild -version)
+          printf '%s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::xcode-27 does not provide Xcode 27.2 build 27B52."
+            exit 1
+          fi
           swift --version
       - name: Build Swift package
         run: swift build
