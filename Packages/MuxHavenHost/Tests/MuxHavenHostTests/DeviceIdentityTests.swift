@@ -60,39 +60,82 @@ struct DeviceIdentityTests {
     /// principal instead of relying on hard-link or copy matching.
     @Test func isolatedSigningACLNamesTheActualRunnerAndHost() throws {
         let fixture = try Fixture()
-        _ = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let runner = fixture.runnerExecutable
+        let host = fixture.hostExecutable
+        Self.reportRunnerValidity(runner)
+        let boundary = RecordingKeychain(underlying: fixture.boundary) { key in
+            // Inspect the real key before enrollment can fail at its first signature.
+            let matches = Self.signingACLMatches(key, runner: runner, host: host)
+            Self.reportSigningDiagnostic("phase=pre-sign aclReadable=\(matches != nil) " +
+                "runnerMatch=\(matches?.runner ?? false) hostMatch=\(matches?.host ?? false) " +
+                "exactMatch=\(matches?.exact ?? false)")
+        }
+        _ = try fixture.store(boundary: boundary).enroll(fixture.enrollmentEvidence)
         let name = SHA256.hash(data: Data(fixture.namespace.utf8)).map { String(format: "%02x", $0) }.joined()
         let tag = Data(("com.muxhaven.device-identity." + name).utf8)
         let key = try #require(try fixture.boundary.key(tag: tag))
+        let matches = try #require(Self.signingACLMatches(key, runner: runner, host: host),
+                                   "Could not inspect the persisted signing ACL")
+        #expect(matches.exact)
+    }
+
+    private static func reportRunnerValidity(_ runner: URL) {
+        var disk: SecStaticCode?
+        let staticLookup = SecStaticCodeCreateWithPath(runner as CFURL, [], &disk)
+        let staticValidity = disk.map { SecStaticCodeCheckValidity($0, [], nil) }
+        var live: SecCode?
+        let liveLookup = SecCodeCopySelf([], &live)
+        let liveValidity = live.map { SecCodeCheckValidity($0, [], nil) }
+        reportSigningDiagnostic("phase=runner staticLookup=\(staticLookup) " +
+            "staticValidity=\(staticValidity.map(String.init) ?? "not-run") liveLookup=\(liveLookup) " +
+            "liveValidity=\(liveValidity.map(String.init) ?? "not-run")")
+    }
+
+    private static func reportSigningDiagnostic(_ line: String) {
+        // Best-effort stderr avoids buffering this evidence behind the signing call.
+        try? FileHandle.standardError.write(contentsOf: Data("[identity-signing] \(line)\n".utf8))
+    }
+
+    private static func signingACLMatches(_ key: SecKey, runner: URL, host: URL)
+        -> (runner: Bool, host: Bool, exact: Bool)? {
         var access: SecAccess?
-        try #require(SecKeychainItemCopyAccess(key as! SecKeychainItem, &access) == errSecSuccess)
-        let keyAccess = try #require(access)
-        let acls = try #require(SecAccessCopyMatchingACLList(keyAccess,
-                                                             kSecACLAuthorizationSign) as? [SecACL])
-        try #require(!acls.isEmpty)
-        let expected = try [fixture.runnerExecutable.path, fixture.hostExecutable.path]
-            .map(Self.trustedApplicationData(path:))
+        guard SecKeychainItemCopyAccess(key as! SecKeychainItem, &access) == errSecSuccess,
+              let access,
+              let acls = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationSign) as? [SecACL],
+              let runnerData = trustedApplicationData(path: runner.path),
+              let hostData = trustedApplicationData(path: host.path) else { return nil }
+        let expected: Set = [runnerData, hostData]
+        var matches = (runner: !acls.isEmpty, host: !acls.isEmpty, exact: !acls.isEmpty)
         for acl in acls {
             var applications: CFArray?
             var description: CFString?
             var prompt = SecKeychainPromptSelector()
-            try #require(SecACLCopyContents(acl, &applications, &description, &prompt) == errSecSuccess)
-            let listed = try #require(applications as? [SecTrustedApplication])
-            let listedData = try listed.map(Self.trustedApplicationData(application:))
-            #expect(Set(listedData) == Set(expected))
+            guard SecACLCopyContents(acl, &applications, &description, &prompt) == errSecSuccess else { return nil }
+            // A nil list admits every application, not an explicit principal match.
+            guard let applications else { return (false, false, false) }
+            guard let listed = applications as? [SecTrustedApplication] else { return nil }
+            let listedData = listed.compactMap(Self.trustedApplicationData(application:))
+            guard listedData.count == listed.count else { return nil }
+            let actual = Set(listedData)
+            matches.runner = matches.runner && actual.contains(runnerData)
+            matches.host = matches.host && actual.contains(hostData)
+            matches.exact = matches.exact && actual == expected
         }
+        return matches
     }
 
-    private static func trustedApplicationData(path: String) throws -> Data {
+    private static func trustedApplicationData(path: String) -> Data? {
         var application: SecTrustedApplication?
-        try #require(SecTrustedApplicationCreateFromPath(path, &application) == errSecSuccess)
-        return try trustedApplicationData(application: try #require(application))
+        guard SecTrustedApplicationCreateFromPath(path, &application) == errSecSuccess,
+              let application else { return nil }
+        return trustedApplicationData(application: application)
     }
 
-    private static func trustedApplicationData(application: SecTrustedApplication) throws -> Data {
+    private static func trustedApplicationData(application: SecTrustedApplication) -> Data? {
         var data: CFData?
-        try #require(SecTrustedApplicationCopyData(application, &data) == errSecSuccess)
-        return try #require(data) as Data
+        guard SecTrustedApplicationCopyData(application, &data) == errSecSuccess,
+              let data else { return nil }
+        return data as Data
     }
 
     @Test func identitySurvivesProcessRestart() throws {
@@ -586,16 +629,22 @@ struct DeviceIdentityTests {
     }
     private final class RecordingKeychain: DeviceKeychain {
         let underlying: any DeviceKeychain
+        private let onCreate: ((SecKey) -> Void)?
         var lookups = 0
         var creations = 0
         var certificateWrites = 0
         var trustedApplications: [String] = []
-        init(underlying: any DeviceKeychain) { self.underlying = underlying }
+        init(underlying: any DeviceKeychain, onCreate: ((SecKey) -> Void)? = nil) {
+            self.underlying = underlying
+            self.onCreate = onCreate
+        }
         func key(tag: Data) throws -> SecKey? { lookups += 1; return try underlying.key(tag: tag) }
         func createKey(tag: Data, trustedApplications: [String]) throws -> SecKey {
             creations += 1
             self.trustedApplications = trustedApplications
-            return try underlying.createKey(tag: tag, trustedApplications: trustedApplications)
+            let key = try underlying.createKey(tag: tag, trustedApplications: trustedApplications)
+            onCreate?(key)
+            return key
         }
         func certificate(label: String, matching der: Data) throws -> SecCertificate? {
             try underlying.certificate(label: label, matching: der)
