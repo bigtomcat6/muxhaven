@@ -61,6 +61,56 @@ class SwiftTestStallDiagnosticsTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(output, "YES")
 
+    def test_diagnostic_points_at_last_unfinished_test_on_every_repeat(self):
+        with mock.patch.object(self.module, "_sample", return_value=[]):
+            code, output = self.run_wrapper(
+                ["/bin/sh", "-c",
+                 "printf '◇ Test first() started.\\n"
+                 "✔ Test first() passed after 0.001 seconds.\\n"
+                 "◇ Test stalled() started.\\n'; sleep 2.0"],
+                stall_seconds=0.3)
+        self.assertEqual(code, 0)
+        self.assertIn("◇ Test first() started.\n", output)
+        self.assertIn("✔ Test first() passed after 0.001 seconds.\n", output)
+        pointer = "last unfinished Test started event: ◇ Test stalled() started."
+        self.assertGreaterEqual(output.count(pointer), 2, output)
+        self.assertIn("lead, not proof", output)
+        self.assertNotIn("last line above", output)
+        self.assertNotIn("last unfinished Test started event: ◇ Test first()",
+                         output)
+
+    def test_completed_test_and_run_event_are_not_reported_as_unfinished(self):
+        with mock.patch.object(self.module, "_sample", return_value=[]):
+            code, output = self.run_wrapper(
+                ["/bin/sh", "-c",
+                 "printf '◇ Test run started.\\n"
+                 "◇ Test finished() started.\\n"
+                 "✔ Test finished() passed after 0.001 seconds.\\n'; "
+                 "sleep 1.0"],
+                stall_seconds=0.3)
+        self.assertEqual(code, 0)
+        self.assertIn("✔ Test finished() passed after 0.001 seconds.\n", output)
+        self.assertIn("no child output for", output)
+        self.assertNotIn("last unfinished Test started event:", output)
+
+    def test_tracks_test_events_split_across_output_chunks(self):
+        progress = self.module._TestProgress()
+        progress.feed("◇ Test run started.\n◇ Test fir".encode())
+        progress.feed("st() started.\n✔ Test fir".encode())
+        progress.feed("st() passed after 0.001 seconds.\n".encode())
+        self.assertIsNone(progress.last_unfinished())
+        progress.feed("◇ Test stalled() star".encode())
+        progress.feed("ted.\n".encode())
+        self.assertEqual(progress.last_unfinished(),
+                         "◇ Test stalled() started.")
+        progress.feed("✘ Test stalled() recorded an issue at Foo.swift:1:1: "
+                     "boom\n".encode())
+        self.assertEqual(progress.last_unfinished(),
+                         "◇ Test stalled() started.")
+        progress.feed("✘ Test stalled() failed after 0.001 seconds with 1 "
+                     "issue.\n".encode())
+        self.assertIsNone(progress.last_unfinished())
+
     def test_exited_command_returns_while_descendant_keeps_writing(self):
         # A live descendant inherits stdout, so continuous output keeps
         # select() ready. Exit detection must not wait for the pipe to go idle.
