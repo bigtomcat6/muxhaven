@@ -2183,9 +2183,19 @@ private final class UpgradeFixture: @unchecked Sendable {
         let created = try await sourceHost.create(TerminalLaunchSpec(
             executable: "/bin/sleep", arguments: ["20"], workingDirectory: directory,
             title: "Source", harness: harness))
-        if let metadata {
-            try await sourceHost.updateMetadata(created.id, metadata: metadata)
+        // The App assigns the first-display group and persists it asynchronously
+        // once it observes the catalogue. A test that reviews and confirms right
+        // after `apply` would otherwise race that write: the group lands after
+        // the review, advances the source context revision, and the confirm
+        // correctly rejects the now-stale plan before any source end. Seed the
+        // settled owner value through the Host before the AppModel sees the row.
+        var metadata = metadata ?? SessionMetadata()
+        if metadata.group == nil {
+            metadata.group = GroupAssigner.assign(
+                launchDirectory: URL(fileURLWithPath: directory),
+                repository: nil, chosenWorkspace: nil, workspaces: [])
         }
+        try await sourceHost.updateMetadata(created.id, metadata: metadata)
         guard let stored = try sourceStore.record(terminalID: created.id) else {
             throw TerminalHostError.unknownTerminal
         }
