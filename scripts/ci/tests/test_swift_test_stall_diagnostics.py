@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -45,6 +47,19 @@ class SwiftTestStallDiagnosticsTests(unittest.TestCase):
             ["/bin/sh", "-c", "printf 'partial\\n'; exit 23"])
         self.assertEqual(code, 23)
         self.assertEqual(output, "partial\n")
+
+    def test_child_forces_unbuffered_foundation_output(self):
+        code, output = self.run_wrapper(
+            ["/bin/sh", "-c", 'printf "%s" "$NSUnbufferedIO"'])
+        self.assertEqual(code, 0)
+        self.assertEqual(output, "YES")
+
+    def test_child_overrides_inherited_buffered_output_setting(self):
+        with mock.patch.dict(os.environ, {"NSUnbufferedIO": "NO"}):
+            code, output = self.run_wrapper(
+                ["/bin/sh", "-c", 'printf "%s" "$NSUnbufferedIO"'])
+        self.assertEqual(code, 0)
+        self.assertEqual(output, "YES")
 
     def test_exited_command_returns_while_descendant_keeps_writing(self):
         # A live descendant inherits stdout, so continuous output keeps

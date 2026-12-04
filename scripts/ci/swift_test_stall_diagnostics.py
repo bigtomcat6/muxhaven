@@ -3,11 +3,17 @@
 
 The macOS job can sit in one test longer than its 60-minute limit, and the
 runner then discards the useful state. This wrapper leaves the command's
-stdout, exit status and tests unchanged. When the child has produced no output
-for STALL_SECONDS, it prints the owned process tree and a bounded one-second
-`sample` of the command and any live swiftpm-testing helper. The diagnostic is
-best-effort: it never passes, aborts or retries the tests, and may be a false
-positive when the child is only block-buffering its stdout.
+arguments, exit status and tests unchanged. When the child has produced no
+output for STALL_SECONDS, it prints the owned process tree and a bounded
+one-second `sample` of the command and any live swiftpm-testing helper. The
+diagnostic is best-effort: it never passes, aborts or retries the tests.
+
+The child also runs with NSUnbufferedIO=YES. Foundation block-buffers stdout
+when it is a pipe, so a stalled Swift Testing run previously exposed only a
+partial `✔ Test ...` line and hid the test it was executing. Making Foundation
+write each line immediately keeps the last line in the log as the running
+test's name; it does not change test code, filters, parallelism or the job
+limit. Other runtimes ignore the variable.
 """
 import datetime
 import os
@@ -22,6 +28,16 @@ STALL_SECONDS = 150.0
 FINAL_DRAIN_SECONDS = 2.0
 MAX_SAMPLE_LINES = 240
 MAX_TREE_ROWS = 40
+# Foundation buffers stdout in 4 KiB blocks when it is not a terminal. Force
+# line-sized writes so a quiet test is named by its `◇ Test ... started.` line;
+# the wrapper owns this diagnostic environment and overrides an inherited value.
+UNBUFFERED_ENVIRONMENT = {"NSUnbufferedIO": "YES"}
+
+
+def _child_environment():
+    environment = os.environ.copy()
+    environment.update(UNBUFFERED_ENVIRONMENT)
+    return environment
 
 
 def _write(data):
@@ -116,7 +132,8 @@ def _diagnose(root, started, last_output):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     _write(f"\n[swift-test-diagnostics] {stamp} no child output for "
            f"{now - last_output:.0f}s (elapsed {now - started:.0f}s); "
-           "child stdout may be block-buffered.\n")
+           "child stdout is forced unbuffered, so the last line above should "
+           "name the running test.\n")
     rows, pids, error = _process_tree(root)
     if error:
         _write(f"[swift-test-diagnostics] {error}\n")
@@ -155,7 +172,8 @@ def main(argv=None, stall_seconds=STALL_SECONDS):
     next_diagnostic = started + stall_seconds
     try:
         child = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+            env=_child_environment())
     except OSError as error:
         print(f"[swift-test-diagnostics] cannot start command: {error}",
               file=sys.stderr)
