@@ -111,6 +111,54 @@ class SwiftTestStallDiagnosticsTests(unittest.TestCase):
                      "issue.\n".encode())
         self.assertIsNone(progress.last_unfinished())
 
+    def test_parameterized_test_case_events_end_with_summary_pass(self):
+        progress = self.module._TestProgress()
+        progress.feed(
+            "◇ Test referenceOnlyLaunchesWithOpenCode(kind:) started.\n"
+            "◇ Test case passing 1 argument kind → .shell to "
+            "referenceOnlyLaunchesWithOpenCode(kind:) started.\n"
+            "◇ Test case passing 1 argument kind → .opencode to "
+            "referenceOnlyLaunchesWithOpenCode(kind:) started.\n"
+            "◇ Test case passing 1 argument kind → .claudeCode to "
+            "referenceOnlyLaunchesWithOpenCode(kind:) started.\n"
+            "◇ Test case passing 1 argument kind → .codexCLI to "
+            "referenceOnlyLaunchesWithOpenCode(kind:) started.\n".encode())
+        self.assertEqual(
+            progress.last_unfinished(),
+            "◇ Test referenceOnlyLaunchesWithOpenCode(kind:) started.")
+        progress.feed(
+            "✔ Test referenceOnlyLaunchesWithOpenCode(kind:) with 4 test cases "
+            "passed after 0.001 se".encode())
+        progress.feed("conds.\n".encode())
+        self.assertIsNone(progress.last_unfinished())
+
+    def test_parameterized_test_failure_stays_open_until_terminal_summary(self):
+        progress = self.module._TestProgress()
+        progress.feed(
+            "◇ Test referenceOnlyLaunchesWithOpenCode(kind:) started.\n"
+            "◇ Test case passing 1 argument kind → .shell to "
+            "referenceOnlyLaunchesWithOpenCode(kind:) started.\n".encode())
+        progress.feed(
+            "✘ Test referenceOnlyLaunchesWithOpenCode(kind:) recorded an issue "
+            "with 1 argument kind → .shell at "
+            "OpenCodeConfigurationReferenceTests.swift:37:9: Expectation "
+            "failed: ...\n".encode())
+        self.assertEqual(
+            progress.last_unfinished(),
+            "◇ Test referenceOnlyLaunchesWithOpenCode(kind:) started.")
+        progress.feed(
+            "✘ Test referenceOnlyLaunchesWithOpenCode(kind:) with 4 test cases "
+            "failed after 0.001 seconds with 1 issue.\n".encode())
+        self.assertIsNone(progress.last_unfinished())
+
+    def test_single_case_parameterized_summary_is_terminal(self):
+        progress = self.module._TestProgress()
+        progress.feed("◇ Test singleCase(value:) started.\n".encode())
+        progress.feed(
+            "✔ Test singleCase(value:) with 1 test case passed after 0.001 "
+            "seconds.\n".encode())
+        self.assertIsNone(progress.last_unfinished())
+
     def test_exited_command_returns_while_descendant_keeps_writing(self):
         # A live descendant inherits stdout, so continuous output keeps
         # select() ready. Exit detection must not wait for the pipe to go idle.

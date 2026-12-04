@@ -19,6 +19,7 @@ variable.
 """
 import datetime
 import os
+import re
 import select
 import subprocess
 import sys
@@ -35,7 +36,11 @@ MAX_TREE_ROWS = 40
 # the wrapper owns this diagnostic environment and overrides an inherited value.
 UNBUFFERED_ENVIRONMENT = {"NSUnbufferedIO": "YES"}
 TEST_STARTED_PREFIX = "◇ Test "
+TEST_CASE_STARTED_PREFIX = "◇ Test case "
 TEST_COMPLETED_PREFIXES = ("✔ Test ", "✘ Test ")
+# Parameterized tests finish with a case count before the outcome, e.g.
+# `✔ Test foo(_:) with 4 test cases passed after 0.001 seconds.`
+PARAMETERIZED_TEST_CASES_PREFIX = re.compile(r"with \d+ test cases? ")
 
 
 def _child_environment():
@@ -45,6 +50,12 @@ def _child_environment():
 
 
 def _started_test_name(line):
+    # A parameterized test emits one `◇ Test case passing ... started.` line per
+    # argument set. At default verbosity the only completion is the test-level
+    # summary, so tracking those case lines would leave them unfinished forever;
+    # the test-level `◇ Test ... started.` event already names the running test.
+    if line.startswith(TEST_CASE_STARTED_PREFIX):
+        return None
     if not line.startswith(TEST_STARTED_PREFIX) or not line.endswith(" started."):
         return None
     name = line[len(TEST_STARTED_PREFIX):-len(" started.")]
@@ -86,6 +97,9 @@ class _TestProgress:
             if not completion.startswith(name + " "):
                 continue
             state = completion[len(name) + 1:]
+            parameterized = PARAMETERIZED_TEST_CASES_PREFIX.match(state)
+            if parameterized is not None:
+                state = state[parameterized.end():]
             # A failed test can record an issue before it finishes, so only a
             # terminal state ends the started event.
             if state.startswith(("passed after", "failed after", "skipped")):
