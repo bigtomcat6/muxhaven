@@ -11,9 +11,11 @@ diagnostic is best-effort: it never passes, aborts or retries the tests.
 The child also runs with NSUnbufferedIO=YES. Foundation block-buffers stdout
 when it is a pipe, so a stalled Swift Testing run previously exposed only a
 partial `✔ Test ...` line and hid the test it was executing. Making Foundation
-write each line immediately keeps the last line in the log as the running
-test's name; it does not change test code, filters, parallelism or the job
-limit. Other runtimes ignore the variable.
+write each line immediately leaves `◇ Test ... started.` events in the log as
+they happen, so each diagnostic can name the latest started test that has not
+completed. That name is a lead, not proof. The wrapper does not change test
+code, filters, parallelism or the job limit. Other runtimes ignore the
+variable.
 """
 import datetime
 import os
@@ -32,12 +34,65 @@ MAX_TREE_ROWS = 40
 # line-sized writes so a quiet test is named by its `◇ Test ... started.` line;
 # the wrapper owns this diagnostic environment and overrides an inherited value.
 UNBUFFERED_ENVIRONMENT = {"NSUnbufferedIO": "YES"}
+TEST_STARTED_PREFIX = "◇ Test "
+TEST_COMPLETED_PREFIXES = ("✔ Test ", "✘ Test ")
 
 
 def _child_environment():
     environment = os.environ.copy()
     environment.update(UNBUFFERED_ENVIRONMENT)
     return environment
+
+
+def _started_test_name(line):
+    if not line.startswith(TEST_STARTED_PREFIX) or not line.endswith(" started."):
+        return None
+    name = line[len(TEST_STARTED_PREFIX):-len(" started.")]
+    return None if name == "run" else name
+
+
+def _completed_test_line(line):
+    for prefix in TEST_COMPLETED_PREFIXES:
+        if line.startswith(prefix):
+            return line[len(prefix):]
+    return None
+
+
+class _TestProgress:
+    """Track visible Test started events that have no completion line yet."""
+
+    def __init__(self):
+        self._pending_output = b""
+        self._unfinished = {}
+
+    def feed(self, chunk):
+        lines = (self._pending_output + chunk).split(b"\n")
+        # A test event is a whole line, so an unterminated tail only needs to
+        # hold enough to finish that line; do not grow without bound.
+        self._pending_output = lines.pop()[-65536:]
+        for raw_line in lines:
+            self._observe(raw_line.decode("utf-8", "replace").rstrip("\r"))
+
+    def _observe(self, line):
+        name = _started_test_name(line)
+        if name is not None:
+            self._unfinished.pop(name, None)
+            self._unfinished[name] = line
+            return
+        completion = _completed_test_line(line)
+        if completion is None:
+            return
+        for name in tuple(self._unfinished):
+            if not completion.startswith(name + " "):
+                continue
+            state = completion[len(name) + 1:]
+            # A failed test can record an issue before it finishes, so only a
+            # terminal state ends the started event.
+            if state.startswith(("passed after", "failed after", "skipped")):
+                del self._unfinished[name]
+
+    def last_unfinished(self):
+        return next(reversed(self._unfinished.values()), None)
 
 
 def _write(data):
@@ -127,13 +182,14 @@ def _sample(pid):
             pass
 
 
-def _diagnose(root, started, last_output):
+def _diagnose(root, started, last_output, unfinished_test):
     now = time.monotonic()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     _write(f"\n[swift-test-diagnostics] {stamp} no child output for "
-           f"{now - last_output:.0f}s (elapsed {now - started:.0f}s); "
-           "child stdout is forced unbuffered, so the last line above should "
-           "name the running test.\n")
+           f"{now - last_output:.0f}s (elapsed {now - started:.0f}s).\n")
+    if unfinished_test is not None:
+        _write("[swift-test-diagnostics] last unfinished Test started event: "
+               f"{unfinished_test} (lead, not proof).\n")
     rows, pids, error = _process_tree(root)
     if error:
         _write(f"[swift-test-diagnostics] {error}\n")
@@ -170,6 +226,7 @@ def main(argv=None, stall_seconds=STALL_SECONDS):
     started = time.monotonic()
     last_output = started
     next_diagnostic = started + stall_seconds
+    progress = _TestProgress()
     try:
         child = subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
@@ -198,6 +255,7 @@ def main(argv=None, stall_seconds=STALL_SECONDS):
                     if not chunk:
                         break
                     last_output = time.monotonic()
+                    progress.feed(chunk)
                     _write(chunk)
                 break
             ready, _, _ = select.select([fd], [], [], 0.5)
@@ -209,12 +267,14 @@ def main(argv=None, stall_seconds=STALL_SECONDS):
                 if not chunk:
                     break
                 last_output = time.monotonic()
+                progress.feed(chunk)
                 _write(chunk)
             else:
                 now = time.monotonic()
                 if now - last_output >= stall_seconds and now >= next_diagnostic:
                     try:
-                        _diagnose(child.pid, started, last_output)
+                        _diagnose(child.pid, started, last_output,
+                                  progress.last_unfinished())
                     except Exception as error:
                         _write(f"[swift-test-diagnostics] diagnostic failed: {error}\n")
                     next_diagnostic = time.monotonic() + stall_seconds
