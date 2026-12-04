@@ -7,8 +7,11 @@ import MuxHavenCore
 @testable import MuxHavenHost
 
 /// Synthetic, verified principal evidence used by identity-store tests. The
-/// desktop and managed Host executables are hard links to the test runner so a
-/// disposable private Keychain ACL can be exercised without touching the
+/// authenticated desktop principal is the actual test process, so the isolated
+/// Keychain ACL names the exact executable that signs. The synthetic desktop
+/// bundle and managed-Host publication remain on disk for layout checks, and
+/// the Host executable is a hard link (or copy) of the same runner so the ACL
+/// still exercises two explicit verified principals without touching the
 /// personal Keychain or any installed app.
 final class DeviceIdentityFixture {
     enum Lane {
@@ -27,6 +30,7 @@ final class DeviceIdentityFixture {
     let namespace: String
     let keychain: SecKeychain
     let boundary: SecurityDeviceKeychain
+    let runnerExecutable: URL
     let desktopBundle: URL
     let desktopExecutable: URL
     let hostBundle: URL
@@ -40,6 +44,7 @@ final class DeviceIdentityFixture {
     init(lane: Lane = .development) throws {
         self.lane = lane
         namespace = lane.namespace
+        runnerExecutable = try Self.currentExecutable()
         root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("muxhaven-identity-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
@@ -61,8 +66,12 @@ final class DeviceIdentityFixture {
         hostBundle = root.appendingPathComponent("Runtimes/\(buildKey)/MuxHavenHostRuntime.app",
                                                  isDirectory: true)
         hostExecutable = hostBundle.appendingPathComponent("Contents/MacOS/muxhaven-host")
-        try Self.makeTestExecutable(at: desktopExecutable)
-        try Self.makeTestExecutable(at: hostExecutable)
+        try Self.makeTestExecutable(from: runnerExecutable, at: desktopExecutable)
+        try Self.makeTestExecutable(from: runnerExecutable, at: hostExecutable)
+        // A headless runner cannot answer a Keychain approval prompt. An ACL
+        // mismatch must be refused deterministically instead of freezing the
+        // whole test job until its timeout.
+        try #require(SecKeychainSetUserInteractionAllowed(false) == errSecSuccess)
         let info: [String: Any] = [
             "CFBundleExecutable": "MuxHaven",
             "CFBundleIdentifier": namespace,
@@ -76,7 +85,7 @@ final class DeviceIdentityFixture {
                                               teamIdentifier: lane.teamIdentifier)
         hostTrust = Self.hostTrust(buildKey: buildKey, lane: lane, namespace: namespace)
         let desktop = HostPeerCodeIdentity(trust: desktopTrust, codeDirectoryHash: String(repeating: "d", count: 40),
-                                           executable: desktopExecutable)
+                                           executable: runnerExecutable)
         verifier = StubDeviceIdentityCodeVerifier(running: desktop, desktop: desktop,
                                                   host: [hostBundle.standardizedFileURL: hostTrust])
     }
@@ -113,7 +122,8 @@ final class DeviceIdentityFixture {
         throws -> (bundle: URL, trust: HostSupportBundleTrust) {
         let bundle = root.appendingPathComponent("Runtimes/\(buildKey)/MuxHavenHostRuntime.app",
                                                  isDirectory: true)
-        try Self.makeTestExecutable(at: bundle.appendingPathComponent("Contents/MacOS/muxhaven-host"))
+        try Self.makeTestExecutable(from: runnerExecutable,
+                                    at: bundle.appendingPathComponent("Contents/MacOS/muxhaven-host"))
         let trust = Self.hostTrust(buildKey: buildKey, lane: lane, namespace: namespace)
         verifier.host[bundle.standardizedFileURL] = trust
         return (bundle, trust)
@@ -126,13 +136,25 @@ final class DeviceIdentityFixture {
                             hasPairedRecords: { _ in paired })
     }
 
-    private static func makeTestExecutable(at url: URL) throws {
+    private static func makeTestExecutable(from source: URL, at url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        let source = try #require(Bundle.main.executableURL)
         if link(source.path, url.path) != 0 {
             try FileManager.default.copyItem(at: source, to: url)
         }
+    }
+
+    /// The process that actually runs this test. SwiftPM may load the test
+    /// bundle through `swiftpm-testing-helper`; the isolated ACL must name the
+    /// signing process rather than depend on a hard link matching it.
+    static func currentExecutable() throws -> URL {
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        try #require(size > 1)
+        var path = [CChar](repeating: 0, count: Int(size))
+        try #require(_NSGetExecutablePath(&path, &size) == 0)
+        let value = String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return URL(fileURLWithPath: value).resolvingSymlinksInPath()
     }
 
     private static func hostTrust(buildKey: String, lane: Lane, namespace: String) -> HostSupportBundleTrust {

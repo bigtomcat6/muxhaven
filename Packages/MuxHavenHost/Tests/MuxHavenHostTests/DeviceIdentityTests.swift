@@ -54,17 +54,59 @@ struct DeviceIdentityTests {
                                      bytes as CFData, signature, &error))
     }
 
+    /// The isolated file Keychain must name the exact process that signs, not
+    /// only hard links of it. Headless CI has no way to answer an approval
+    /// prompt, so the fixture states the running executable as an explicit ACL
+    /// principal instead of relying on hard-link or copy matching.
+    @Test func isolatedSigningACLNamesTheActualRunnerAndHost() throws {
+        let fixture = try Fixture()
+        _ = try fixture.store().enroll(fixture.enrollmentEvidence)
+        let name = SHA256.hash(data: Data(fixture.namespace.utf8)).map { String(format: "%02x", $0) }.joined()
+        let tag = Data(("com.muxhaven.device-identity." + name).utf8)
+        let key = try #require(try fixture.boundary.key(tag: tag))
+        var access: SecAccess?
+        try #require(SecKeychainItemCopyAccess(key as! SecKeychainItem, &access) == errSecSuccess)
+        let keyAccess = try #require(access)
+        let acls = try #require(SecAccessCopyMatchingACLList(keyAccess,
+                                                             kSecACLAuthorizationSign) as? [SecACL])
+        try #require(!acls.isEmpty)
+        let expected = try [fixture.runnerExecutable.path, fixture.hostExecutable.path]
+            .map(Self.trustedApplicationData(path:))
+        for acl in acls {
+            var applications: CFArray?
+            var description: CFString?
+            var prompt = SecKeychainPromptSelector()
+            try #require(SecACLCopyContents(acl, &applications, &description, &prompt) == errSecSuccess)
+            let listed = try #require(applications as? [SecTrustedApplication])
+            let listedData = try listed.map(Self.trustedApplicationData(application:))
+            #expect(Set(listedData) == Set(expected))
+        }
+    }
+
+    private static func trustedApplicationData(path: String) throws -> Data {
+        var application: SecTrustedApplication?
+        try #require(SecTrustedApplicationCreateFromPath(path, &application) == errSecSuccess)
+        return try trustedApplicationData(application: try #require(application))
+    }
+
+    private static func trustedApplicationData(application: SecTrustedApplication) throws -> Data {
+        var data: CFData?
+        try #require(SecTrustedApplicationCopyData(application, &data) == errSecSuccess)
+        return try #require(data) as Data
+    }
+
     @Test func identitySurvivesProcessRestart() throws {
         let environment = ProcessInfo.processInfo.environment
         if let path = environment["MUXHAVEN_IDENTITY_TEST_ROOT"] {
             var keychain: SecKeychain?
             try #require(SecKeychainOpen(URL(fileURLWithPath: path).appendingPathComponent("test.keychain-db").path, &keychain) == errSecSuccess)
+            try #require(SecKeychainSetUserInteractionAllowed(false) == errSecSuccess)
             let reopened = try #require(keychain)
             let namespace = try #require(environment["MUXHAVEN_IDENTITY_TEST_NAMESPACE"])
             let syntheticDesktop = HostPeerCodeIdentity(
                 trust: .init(kind: .adHoc, identifier: namespace, teamIdentifier: nil),
                 codeDirectoryHash: String(repeating: "d", count: 40),
-                executable: URL(fileURLWithPath: path).appendingPathComponent("Desktop/MuxHaven.app/Contents/MacOS/MuxHaven"))
+                executable: try Fixture.currentExecutable())
             let store = DeviceIdentityStore(
                 directory: URL(fileURLWithPath: path).appendingPathComponent("settings"),
                 keychain: SecurityDeviceKeychain(keychain: reopened),
@@ -159,7 +201,7 @@ struct DeviceIdentityTests {
             "certificateDER": Data([2]).base64EncodedString()
         ]
         if hasPrincipals {
-            fields["principals"] = [fixture.desktopExecutable, fixture.hostExecutable].map {
+            fields["principals"] = [fixture.runnerExecutable, fixture.hostExecutable].map {
                 ["kind": "developerID", "executable": $0.path, "identifier": fixture.namespace]
             }
         }
@@ -184,9 +226,9 @@ struct DeviceIdentityTests {
         let fixture = try Fixture()
         let tag = Data(("com.muxhaven.device-identity." + namespaceDigest(fixture.namespace)).utf8)
         // Only a synthetic key in the explicitly scoped fixture Keychain.
-        let oldKey = try fixture.boundary.createKey(tag: tag, trustedApplications: [fixture.desktopExecutable.path])
+        let oldKey = try fixture.boundary.createKey(tag: tag, trustedApplications: [fixture.runnerExecutable.path])
         let marker = interrupted ? try writeMarker(in: fixture, fields: ["version": 1, "principals": [
-            ["kind": "adHoc", "executable": fixture.desktopExecutable.path, "identifier": fixture.namespace,
+            ["kind": "adHoc", "executable": fixture.runnerExecutable.path, "identifier": fixture.namespace,
              "codeDirectoryHash": String(repeating: "d", count: 40)],
             ["kind": "adHoc", "executable": fixture.hostExecutable.path, "identifier": fixture.hostTrust.hostExecutable.identifier,
              "codeDirectoryHash": fixture.hostTrust.hostExecutableIdentity.codeDirectoryHash]
@@ -270,9 +312,9 @@ struct DeviceIdentityTests {
         let identity = try fixture.store(boundary: recording).enroll(fixture.enrollmentEvidence)
         #expect(try fixture.store().loadEnrolled(namespace: fixture.namespace).deviceID == identity.deviceID)
         #expect(recording.creations == 1)
-        #expect(recording.trustedApplications == [fixture.desktopExecutable.path,
+        #expect(recording.trustedApplications == [fixture.runnerExecutable.path,
                                                   fixture.hostExecutable.path])
-        #expect(Set(recording.trustedApplications) == [fixture.desktopExecutable.path,
+        #expect(Set(recording.trustedApplications) == [fixture.runnerExecutable.path,
                                                        fixture.hostExecutable.path])
     }
 
