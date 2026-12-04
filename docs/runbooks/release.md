@@ -170,6 +170,15 @@ static checks, local builds or a Cloud-era release.
 
 ## Resume a release
 
+**Do not fresh-dispatch a resume or `retry_failed_build` for a draft whose
+reserved source predates the Xcode 27.2 cutover.** That source is immutable, and
+its `scripts/release/artifact.py validate-toolchain` requires Xcode 26.3; a fresh
+resume rebinds the reservation to the new run and then fails in
+`prepare-build.sh` before archiving. Preserve the tag and draft for audit; do
+not move, overwrite or delete them. For a new release, dispatch on the exact
+`main` SHA at a new unused version/tag and require the current Xcode 27.2 CI.
+This runbook documents no same-run recovery for such a draft.
+
 Resume an owned draft by its exact immutable tag:
 
 ```sh
