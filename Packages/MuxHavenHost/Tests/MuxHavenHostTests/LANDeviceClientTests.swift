@@ -658,6 +658,9 @@ struct LANDeviceClientTests {
         #expect(fixture.dialer.endpoints == [updated])
         #expect(fixture.dialer.peers == [fixture.deviceID])
         #expect(await fixture.client.currentState.connection == .connected)
+        // The handshake completes at `.connected`; the catalogue reply is a separate
+        // asynchronous publication that can arrive after `connect` returns.
+        try await eventually { await fixture.client.currentCatalogue == [record] }
         #expect(await fixture.client.currentCatalogue == [record])
         #expect(fixture.trust.device?.state == .paired)
         #expect(fixture.trust.device?.hostID == fixture.hostID)
