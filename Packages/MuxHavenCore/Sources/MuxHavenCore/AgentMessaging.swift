@@ -29,6 +29,8 @@ public enum AgentMessagingProtocol {
     public static let maximumAnswerTextBytes = 4_096
     public static let maximumAnswerChoices = 16
     public static let maximumAnswerTotalBytes = 16_384
+    public static let maximumPermissionToolBytes = 64
+    public static let maximumPermissionSummaryBytes = 1_024
     /// The CLI's bound on one question-answer JSON document. The complete
     /// request still has to fit inside `maximumRequestBytes`.
     public static let maximumAnswerJSONBytes = 32_768
@@ -168,13 +170,21 @@ public struct AgentMessagingPending: Codable, Equatable, Sendable {
     /// requests never expose one, so an answer cannot target them.
     public let requestID: String?
     public let humanOnly: Bool
+    /// The #111 tool name and exact summary for an answerable Claude permission.
+    /// They are absent for questions, OpenCode permissions and human-only
+    /// prompts; no other provider field is projected.
+    public let tool: String?
+    public let summary: String?
     public let questions: [AgentMessagingQuestion]
 
     public init(kind: Kind, requestID: String? = nil, humanOnly: Bool = false,
+                tool: String? = nil, summary: String? = nil,
                 questions: [AgentMessagingQuestion] = []) {
         self.kind = kind
         self.requestID = requestID
         self.humanOnly = humanOnly
+        self.tool = tool
+        self.summary = summary
         self.questions = questions
     }
 
@@ -194,6 +204,14 @@ public struct AgentMessagingPending: Codable, Equatable, Sendable {
         .init(kind: .permission, requestID: requestID, humanOnly: false, questions: [])
     }
 
+    /// A Claude permission with exactly the tool name and summary the #111 Mac
+    /// view displays. The summary is the admitted command or absolute path.
+    public static func answerablePermission(requestID: String, tool: String,
+                                            summary: String) -> Self {
+        .init(kind: .permission, requestID: requestID, humanOnly: false,
+              tool: tool, summary: summary, questions: [])
+    }
+
     public var isAnswerable: Bool {
         !humanOnly && requestID != nil
     }
@@ -202,13 +220,25 @@ public struct AgentMessagingPending: Codable, Equatable, Sendable {
         switch kind {
         case .question:
             return !humanOnly
+                && tool == nil && summary == nil
                 && AgentMessagingValidation.isRequestID(requestID)
                 && (1...AgentMessagingProtocol.maximumQuestions).contains(questions.count)
                 && questions.allSatisfy(\.isValid)
         case .permission:
             guard questions.isEmpty else { return false }
-            if humanOnly { return requestID == nil }
-            return AgentMessagingValidation.isRequestID(requestID)
+            if humanOnly { return requestID == nil && tool == nil && summary == nil }
+            guard AgentMessagingValidation.isRequestID(requestID) else { return false }
+            switch (tool, summary) {
+            case (nil, nil):
+                return true
+            case let (tool?, summary?):
+                return AgentMessagingValidation.isPrintable(
+                    tool, maximumBytes: AgentMessagingProtocol.maximumPermissionToolBytes)
+                    && AgentMessagingValidation.isPrintable(
+                        summary, maximumBytes: AgentMessagingProtocol.maximumPermissionSummaryBytes)
+            default:
+                return false
+            }
         }
     }
 }

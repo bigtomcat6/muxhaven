@@ -199,7 +199,8 @@ struct RemoteWorkspaceTests {
         let terminal = RemoteFocusTrackingTerminalView(frame: NSRect(x: 0, y: 0, width: 500, height: 180),
             font: .monospacedSystemFont(ofSize: 12, weight: .regular))
         let container = TerminalContainerView(terminal: terminal)
-        let coordinator = TerminalAttachmentView.Coordinator(host: host, terminalID: terminalID,
+        let coordinator = TerminalAttachmentView.Coordinator(
+            host: host, terminalID: terminalID, attempt: UUID(), process: .running,
             allowsInput: false, requiresInputAuthorization: true, onUnavailable: {}) { _ in }
         coordinator.attach(to: container)
         defer { coordinator.detach() }
@@ -266,7 +267,8 @@ struct RemoteWorkspaceTests {
         var epoch = firstEpoch
         let (ready, signal) = AsyncStream<Void>.makeStream()
         let coordinator = TerminalAttachmentView.Coordinator(
-            host: host, terminalID: terminalID, allowsInput: true,
+            host: host, terminalID: terminalID, attempt: UUID(), process: .running,
+            allowsInput: true,
             allowsLinkActivation: false, openLink: nil,
             inputAuthorization: { TerminalInputAuthorization(
                 attachmentID: attachmentID, epoch: epoch) },
@@ -303,14 +305,16 @@ struct RemoteWorkspaceTests {
 
         var opened: [String] = []
         let refusing = TerminalAttachmentView.Coordinator(
-            host: host, terminalID: terminalID, allowsInput: false,
+            host: host, terminalID: terminalID, attempt: UUID(), process: .running,
+            allowsInput: false,
             allowsLinkActivation: false, openLink: { opened.append($0) },
             inputAuthorization: { nil }, requiresInputAuthorization: true,
             onUnavailable: {}) { _ in }
         refusing.requestOpenLink(source: container.terminal, link: "file:///tmp/remote-secret", params: [:])
         #expect(opened.isEmpty)
         let local = TerminalAttachmentView.Coordinator(
-            host: host, terminalID: terminalID, allowsInput: true,
+            host: host, terminalID: terminalID, attempt: UUID(), process: .running,
+            allowsInput: true,
             allowsLinkActivation: true, openLink: { opened.append($0) },
             inputAuthorization: { nil }, requiresInputAuthorization: false,
             onUnavailable: {}) { _ in }
@@ -331,7 +335,8 @@ struct RemoteWorkspaceTests {
         var epoch = UUID()
         let (ready, signal) = AsyncStream<Void>.makeStream()
         let coordinator = TerminalAttachmentView.Coordinator(
-            host: host, terminalID: terminalID, allowsInput: true,
+            host: host, terminalID: terminalID, attempt: UUID(), process: .running,
+            allowsInput: true,
             allowsLinkActivation: false, openLink: nil,
             inputAuthorization: { TerminalInputAuthorization(
                 attachmentID: attachmentID, epoch: epoch) },

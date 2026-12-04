@@ -83,7 +83,11 @@ struct PTYTerminationTests {
                 try fixture.queue.sync { try fixture.state.terminate() }
             }
             try await fixture.waitForExit(timeout: .seconds(1))
-            #expect(ContinuousClock.now - start < .seconds(4))
+            // The repeated calls start at t=0 and end around t=3 s. A mutation
+            // that restarts the escalation clock on each call would finish after
+            // another 3.5 s; 5 s still distinguishes that from hosted scheduling
+            // delaying the timer tick.
+            #expect(ContinuousClock.now - start < .seconds(5))
             fixture.queue.sync {
                 #expect(fixture.state.terminationMaster == -1)
                 #expect(fixture.state.terminationError == nil)
@@ -626,21 +630,27 @@ struct PTYTerminationTests {
             #expect(Self.isAlive(info.parent.pid))
             #expect(Self.isAlive(info.child.pid))
             let start = ContinuousClock.now
-            try fixture.beginEnding(releaseOwner: releaseOwner)
+            let inFlight = try fixture.beginEnding(releaseOwner: releaseOwner)
+            // The submission and these facts share one terminal-queue turn. Sampling them
+            // after a wall-clock wait can land past the product's 3 s foreground SIGKILL
+            // on a rescheduled runner, when the slave and the process state have both ended.
+            #expect(inFlight.foreground == info.parent.pgid,
+                    "The descendant must own the foreground group when termination starts")
+            #expect(Self.lockIsHeld(fixture.parentLockFD),
+                    "The silent parent must be alive when termination starts")
+            #expect(Self.lockIsHeld(fixture.childLockFD),
+                    "The attached descendant must be alive when termination starts")
+            if releaseOwner { #expect(fixture.queue.sync { fixture.owner != nil }) }
+            else { #expect(inFlight.process == .terminating) }
+            // Keep submitting while HUP/TERM are ignored. Both processes share the
+            // foreground group, so the child's lock, released no earlier than three
+            // seconds, rules out an earlier group SIGKILL. Only the Host's 3 s foreground
+            // KILL can end them; the fixture alarm is 15 s and the bound below is 4 s.
             let observation = start + .milliseconds(2750)
             while ContinuousClock.now < observation {
                 try await Task.sleep(for: .milliseconds(250))
                 if !releaseOwner { try fixture.repeatTerminate() }
             }
-            // HUP/TERM were ignored by both processes; neither PID/group nor a fixture timeout
-            // is signal authority. The Host's foreground SIGKILL starts at 3 s.
-            #expect(Self.isAlive(info.parent.pid),
-                    "The silent parent must survive until the foreground KILL")
-            #expect(Self.isAlive(info.child.pid),
-                    "The attached descendant must survive HUP/TERM until the foreground KILL")
-            #expect(fixture.queue.sync { tcgetpgrp(fixture.cleanupMaster) } == info.parent.pgid)
-            if releaseOwner { #expect(fixture.queue.sync { fixture.owner != nil }) }
-            else { #expect(fixture.queue.sync { fixture.state?.session.process == .terminating }) }
             let deadline = start + .seconds(4)
             var descendantReleased: ContinuousClock.Instant?
             while ContinuousClock.now < deadline {
@@ -817,7 +827,8 @@ struct PTYTerminationTests {
             throw Failure.deadline
         }
 
-        func beginEnding(releaseOwner: Bool) throws {
+        func beginEnding(releaseOwner: Bool) throws
+            -> (foreground: pid_t, process: TerminalProcessState) {
             try queue.sync {
                 guard let state else { throw Failure.setup }
                 if releaseOwner {
@@ -826,6 +837,7 @@ struct PTYTerminationTests {
                 } else {
                     try state.terminate()
                 }
+                return (tcgetpgrp(cleanupMaster), state.session.process)
             }
         }
 

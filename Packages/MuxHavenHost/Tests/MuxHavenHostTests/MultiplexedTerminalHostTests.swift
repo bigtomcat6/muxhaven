@@ -119,7 +119,13 @@ private final class FacadeFixture: @unchecked Sendable {
         let build = try directoryRoot.key()
         let runtime = directoryRoot.runtime(key: build)
         try await directory.register(runtime)
+        let paths = try HostServicePaths.managed(namespace: namespace, build: build, base: runtimeRoot)
+        lock.withLock { pathsByKey[build] = paths }
         return runtime
+    }
+
+    func redirect(_ record: HostRuntimeRecord, to paths: HostServicePaths) {
+        lock.withLock { pathsByKey[record.key] = paths }
     }
 
     /// Register a second runtime whose socket actually reaches another Host, so
@@ -163,17 +169,23 @@ private final class FacadeFixture: @unchecked Sendable {
 
     /// The production socket boundary the facade is allowed to be given.
     func connect(_ record: HostRuntimeRecord) async throws -> any HostLifecyclePeer {
-        let paths = lock.withLock { () -> HostServicePaths? in
+        lock.withLock {
             if let owner = owners.first(where: { $0.build == record.key }) {
                 owner.connectCount += 1
             }
-            return pathsByKey[record.key]
         }
-        guard let paths else { throw TerminalHostError.notRunning }
-        // This fixture does not register launchd services: a missing server is
-        // final instead of launching one, so unreachability stays observable.
-        return RemoteTerminalHost(paths: paths,
-                                  ensureService: { throw TerminalHostError.notRunning })
+        let resolvePaths: @Sendable () throws -> HostServicePaths = { [self] in
+            guard let paths = lock.withLock({ pathsByKey[record.key] }) else {
+                throw TerminalHostError.notRunning
+            }
+            return paths
+        }
+        // No launchd in this fixture: take one real socket reading instead of
+        // starting a service or looping on an intentionally absent listener.
+        return RemoteTerminalHost(resolvePaths: resolvePaths, ensureService: {
+            let probe = try HostRPCChannel(paths: try resolvePaths())
+            probe.close()
+        })
     }
 
     func connectCount(_ owner: Owner) -> Int {
@@ -2463,6 +2475,300 @@ struct MultiplexedTerminalHostTests {
     }
 
     // MARK: - Owner health (review round 1)
+
+    /// A retiring build that cannot be reached is an older-Host warning, not the
+    /// selected Host's connection problem. The selected Host is separately
+    /// verified healthy, and Settings keeps the per-runtime detail.
+    @Test(arguments: [false, true])
+    func unreachableRetiringOwnerIsScopedWhenSelectedOwnerIsHealthy(reconnect: Bool) async throws {
+        let fixture = try await FacadeFixture.make()
+        let facade = fixture.facade()
+        do {
+            let selected = fixture.owners[0], retiring = fixture.owners[1]
+            try fixture.start(selected)
+            try await fixture.activate(selected)
+            let before = try await fixture.directory.snapshot()
+            try await fixture.directory.beginRetirement(retiring.reference, expectedRevision: before.revision)
+            if reconnect { try await connectThenStopRetiringOwner(retiring, fixture: fixture, facade: facade) }
+
+            _ = await facade.sessions()
+            #expect(await facade.availabilityProblem() == nil)
+            #expect(await facade.newWorkProblem() == nil)
+
+            let summaries = await facade.runtimeSummaries()
+            let current = try #require(summaries.first { $0.runtime.key == selected.build })
+            #expect(current.problem == nil)
+            #expect(current.info?.hostID == selected.store.hostID)
+            let old = try #require(summaries.first { $0.runtime.key == retiring.build })
+            #expect(old.runtime.phase == .retiring)
+            #expect(old.problem == HostLifecycleIssue.unavailable.rawValue)
+            #expect(old.info == nil)
+
+            await facade.disconnect()
+        } catch {
+            await facade.disconnect()
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func unreachableRetiringOwnerStaysGlobalWithoutASelectedOwner() async throws {
+        let fixture = try await FacadeFixture.make(ownerCount: 0)
+        do {
+            let retiring = try await fixture.addUnreachableOwner()
+            let before = try await fixture.directory.snapshot()
+            try await fixture.directory.beginRetirement(
+                HostReference(hostID: retiring.hostID, generation: UUID()),
+                expectedRevision: before.revision)
+            let facade = fixture.facade()
+
+            #expect(await facade.availabilityProblem() != nil)
+
+            await facade.disconnect()
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func nonRetiringUnreachableOwnerRemainsGlobal() async throws {
+        let fixture = try await FacadeFixture.make(ownerCount: 1)
+        do {
+            let selected = fixture.owners[0]
+            try fixture.start(selected)
+            try await fixture.activate(selected)
+            _ = try await fixture.addUnreachableOwner()
+            let facade = fixture.facade()
+
+            #expect(await facade.availabilityProblem() != nil)
+
+            await facade.disconnect()
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func selectedOwnerFailureRemainsGlobalBesideRetiringOwner() async throws {
+        let fixture = try await FacadeFixture.make(ownerCount: 1)
+        do {
+            let selected = fixture.owners[0]
+            try fixture.start(selected)
+            try await fixture.activate(selected)
+            let retiring = try await fixture.addUnreachableOwner()
+            let before = try await fixture.directory.snapshot()
+            try await fixture.directory.beginRetirement(
+                HostReference(hostID: retiring.hostID, generation: UUID()),
+                expectedRevision: before.revision)
+            fixture.stop(selected)
+            let facade = fixture.facade()
+
+            #expect(await facade.availabilityProblem() != nil)
+
+            await facade.disconnect()
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    @Test func wrongOwnerOnRetiringOwnerRemainsGlobal() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (selected, _) = try await hosts.addPeer("a")
+        let wrongBuild = try fakeBuildKey("c")
+        let (retiring, _) = try await hosts.addPeer("b", identityKey: wrongBuild)
+        try await hosts.activate(selected)
+        let before = try await hosts.directory.snapshot()
+        try await hosts.directory.beginRetirement(
+            HostReference(hostID: retiring.hostID, generation: UUID()),
+            expectedRevision: before.revision)
+        let facade = hosts.facade()
+
+        // A reused endpoint or wrong negotiated build is a Host-wide identity
+        // refusal even when the record is retiring; only lost transport is local.
+        #expect(await facade.availabilityProblem() == HostLifecycleIssue.wrongOwner.rawValue)
+        let summaries = await facade.runtimeSummaries()
+        let current = try #require(summaries.first { $0.runtime.key == selected.key })
+        #expect(current.problem == nil)
+        #expect(current.info?.hostID == selected.hostID)
+        #expect(summaries.first { $0.runtime.key == retiring.key }?.problem
+                == HostLifecycleIssue.wrongOwner.rawValue)
+    }
+
+    @Test(arguments: [HostLifecycleIssue.wrongOwner.rawValue,
+                      HostLifecycleIssue.unavailable.rawValue, "unknown availability detail"])
+    func retiringOwnerAvailabilityTextAloneRemainsGlobal(detail: String) async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (selected, _) = try await hosts.addPeer("a")
+        let (retiring, _) = try await hosts.addPeer("b", problem: detail)
+        try await hosts.activate(selected)
+        let before = try await hosts.directory.snapshot()
+        try await hosts.directory.beginRetirement(
+            HostReference(hostID: retiring.hostID, generation: UUID()),
+            expectedRevision: before.revision)
+        let facade = hosts.facade()
+
+        // A presentation string is not evidence of lost transport.
+        #expect(await facade.availabilityProblem() == detail)
+        let summaries = await facade.runtimeSummaries()
+        let current = try #require(summaries.first { $0.runtime.key == selected.key })
+        #expect(current.info?.hostID == selected.hostID)
+        #expect(current.problem == nil)
+        #expect(summaries.first { $0.runtime.key == retiring.key }?.problem == detail)
+    }
+
+    @Test(arguments: [false, true])
+    func retiringOwnerWireProtocolRefusalRemainsGlobal(reconnect: Bool) async throws {
+        let fixture = try await FacadeFixture.make()
+        let facade = fixture.facade()
+        do {
+            let selected = fixture.owners[0], retiring = fixture.owners[1]
+            try fixture.start(selected)
+            try await fixture.activate(selected)
+            let before = try await fixture.directory.snapshot()
+            try await fixture.directory.beginRetirement(retiring.reference, expectedRevision: before.revision)
+            if reconnect { try await connectThenStopRetiringOwner(retiring, fixture: fixture, facade: facade) }
+            let incompatible = try ObservationHostFixture(mode: .helloRefused)
+            defer { incompatible.stop() }
+            fixture.redirect(retiring.runtime, to: incompatible.paths)
+
+            #expect(await facade.availabilityProblem() == "The app and background Host use incompatible protocols")
+            #expect(incompatible.operations == ["hello"])
+        } catch {
+            await facade.disconnect()
+            await fixture.shutdown()
+            throw error
+        }
+        await facade.disconnect()
+        await fixture.shutdown()
+    }
+
+    private func connectThenStopRetiringOwner(_ owner: FacadeFixture.Owner,
+                                              fixture: FacadeFixture,
+                                              facade: MultiplexedTerminalHost) async throws {
+        try fixture.start(owner)
+        let peer = try await facade.peer(for: owner.build)
+        try #require(await peer.runtimeInfo()?.hostID == owner.store.hostID)
+        let server = try #require(owner.server)
+        try #require(await server.stopAndJoinForTesting())
+        owner.server = nil
+        try #require(await waitUntil { await peer.runtimeInfo() == nil })
+    }
+
+    @Test func unsafeRetiringCatalogueDirectoryRemainsGlobal() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (selected, peer) = try await hosts.addPeer("a")
+        let (retiring, _) = try await hosts.addPeer("b")
+        try await hosts.activate(selected)
+        let before = try await hosts.directory.snapshot()
+        try await hosts.directory.beginRetirement(
+            HostReference(hostID: retiring.hostID, generation: UUID()), expectedRevision: before.revision)
+        let catalogue = try HostServicePaths.managedCatalogueDirectory(
+            namespace: retiring.namespace, build: retiring.key, base: hosts.base)
+        try FileManager.default.removeItem(at: catalogue)
+        try Data().write(to: URL(fileURLWithPath: catalogue.path, isDirectory: false))
+        let base = hosts.base
+        let facade = MultiplexedTerminalHost(directory: hosts.directory, catalogueBase: base) { runtime in
+            if runtime.key == selected.key { return peer }
+            _ = try HostServicePaths.managedCatalogueDirectory(
+                namespace: runtime.namespace, build: runtime.key, base: base)
+            throw TerminalHostError.notRunning
+        }
+
+        #expect(await facade.availabilityProblem() == HostLifecycleIssue.storageUnavailable.rawValue)
+        await facade.disconnect()
+    }
+
+    @Test func availabilityUsesTheSelectedOwnerFromTheMergedSnapshot() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (a, peerA) = try await hosts.addPeer("a", problem: "A owner unavailable")
+        let (b, _) = try await hosts.addPeer("b", problem: "B owner unavailable")
+        try await hosts.activate(a)
+        let facade = hosts.facade()
+        _ = await facade.sessions()
+        let baseline = await peerA.sessionCallCount()
+        let gate = AsyncGate()
+        defer { gate.open() }
+        await peerA.setSessionGate(gate)
+
+        let pending = Task { await facade.availabilityProblem() }
+        #expect(await waitUntil { await peerA.sessionCallCount() == baseline + 1 })
+        try await hosts.activate(b)
+        _ = await facade.sessions()
+        gate.open()
+
+        // The newer committed merge selected B. Its exact problem wins over the
+        // original snapshot's selected A, without mixing either with stale cache.
+        #expect(await pending.value == "B owner unavailable")
+        let summaries = await facade.runtimeSummaries()
+        #expect(summaries.first { $0.runtime.key == a.key }?.problem == "A owner unavailable")
+        #expect(summaries.first { $0.runtime.key == b.key }?.problem == "B owner unavailable")
+    }
+
+    @Test func availabilityScopesRetirementReportedByTheMergedSnapshot() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (a, peerA) = try await hosts.addPeer("a")
+        let (retiring, _) = try await hosts.addPeer("b")
+        try await hosts.activate(a)
+        let facade = MultiplexedTerminalHost(directory: hosts.directory, catalogueBase: hosts.base) { record in
+            if record.key == a.key { return peerA }
+            throw HostEndpointUnavailable.missingSocket
+        }
+        _ = await facade.sessions()
+        let baseline = await peerA.sessionCallCount()
+        let gate = AsyncGate()
+        defer { gate.open() }
+        await peerA.setSessionGate(gate)
+
+        let pending = Task { await facade.availabilityProblem() }
+        #expect(await waitUntil { await peerA.sessionCallCount() == baseline + 1 })
+        let before = try await hosts.directory.snapshot()
+        try await hosts.directory.beginRetirement(
+            HostReference(hostID: retiring.hostID, generation: UUID()),
+            expectedRevision: before.revision)
+        _ = await facade.sessions()
+        gate.open()
+
+        // The newer merged snapshot proves the selected owner healthy and the
+        // failing owner retiring; the original snapshot's ready phase is stale.
+        #expect(await pending.value == nil)
+        let summaries = await facade.runtimeSummaries()
+        let current = try #require(summaries.first { $0.runtime.key == a.key })
+        #expect(current.problem == nil)
+        #expect(current.info?.hostID == a.hostID)
+        #expect(summaries.first { $0.runtime.key == retiring.key }?.problem
+                == HostLifecycleIssue.unavailable.rawValue)
+    }
+
+    @Test func availabilityRechecksNewWorkBlockAfterMerging() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (record, peer) = try await hosts.addPeer("a")
+        try await hosts.activate(record)
+        let facade = hosts.facade()
+        _ = await facade.sessions()
+        let baseline = await peer.sessionCallCount()
+        let gate = AsyncGate()
+        defer { gate.open() }
+        await peer.setSessionGate(gate)
+
+        let pending = Task { await facade.availabilityProblem() }
+        #expect(await waitUntil { await peer.sessionCallCount() == baseline + 1 })
+        await facade.blockNewWorkForHostCandidate("exact new-work block")
+        gate.open()
+
+        #expect(await pending.value == "exact new-work block")
+        #expect(await facade.newWorkProblem() == "exact new-work block")
+    }
 
     @Test func previouslyConnectedOwnerLossIsLocalAndHealthyOwnerStaysUsable() async throws {
         let fixture = try await FacadeFixture.make()

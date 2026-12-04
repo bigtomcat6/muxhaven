@@ -158,7 +158,11 @@ public struct HostServicePaths: Sendable {
         cacheRoot: URL? = nil) throws -> HostServicePaths {
         if let endpoints = try existingEndpoints(
             namespace: namespace, temporaryBase: temporaryBase, cacheRoot: cacheRoot) {
-            return try active(endpoints)
+            let selected = try active(endpoints)
+            if selected.directory != endpoints.primary.directory { return selected }
+            if try existingDirectory(selected.directory) != nil { return selected }
+            // The idle legacy endpoint can select a not-yet-created durable
+            // directory. Prepare it before a connect checks for a missing socket.
         }
         return try HostServicePaths(
             namespace: namespace, base: runtimeBase(cacheRoot: cacheRoot))
@@ -270,9 +274,16 @@ public struct HostServicePaths: Sendable {
     }
 
     public static func managedCatalogueDirectory(namespace: String, build: HostBuildKey, base: URL) throws -> URL {
-        let namespaced = try managedHostDirectory(namespace: namespace, base: base)
-        let keyed = try PrivateRuntimeDirectory.prepare(at: namespaced.appendingPathComponent(build.rawValue))
-        return try PrivateRuntimeDirectory.prepare(at: keyed.appendingPathComponent("Catalogue"))
+        // An invalid namespace is caller error, not storage failure. Keep its
+        // unsafeDirectory classification before mapping preparation failures.
+        try validate(namespace: namespace)
+        do {
+            let namespaced = try managedHostDirectory(namespace: namespace, base: base)
+            let keyed = try PrivateRuntimeDirectory.prepare(at: namespaced.appendingPathComponent(build.rawValue))
+            return try PrivateRuntimeDirectory.prepare(at: keyed.appendingPathComponent("Catalogue"))
+        } catch {
+            throw HostLifecycleIssue.storageUnavailable
+        }
     }
 
     /// Private per-namespace directory shared by managed builds for discovery,
@@ -296,20 +307,20 @@ public struct HostServicePaths: Sendable {
     }
 
     public static func catalogueDirectory(namespace: String, base: URL) throws -> URL {
+        try validate(namespace: namespace)
         let root = try PrivateRuntimeDirectory.prepare(at: base.appendingPathComponent("MuxHaven"))
         if namespace == "org.muxhaven.local.app" {
             return try PrivateRuntimeDirectory.prepare(at: root.appendingPathComponent("Sessions"))
         }
         let instances = try PrivateRuntimeDirectory.prepare(at: root.appendingPathComponent("Instances"))
-        guard !namespace.isEmpty, namespace.utf8.count <= 150,
-              namespace.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0) }) else {
-            throw StatusIngressError.unsafeDirectory
-        }
         return try PrivateRuntimeDirectory.prepare(at: instances.appendingPathComponent(namespace))
     }
 
     private static func validate(namespace: String) throws {
-        guard !namespace.isEmpty, namespace.utf8.count <= 150,
+        // "." and ".." are path syntax rather than names; accepting them would
+        // resolve a namespace to its parent or the shared root.
+        guard !namespace.isEmpty, namespace != ".", namespace != "..",
+              namespace.utf8.count <= 150,
               namespace.unicodeScalars.allSatisfy({
                   CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0)
               }) else {
@@ -338,6 +349,11 @@ func hostSocketAddress(_ url: URL) throws -> sockaddr_un {
 func hostPeerIsOwner(_ fd: Int32) -> Bool {
     var uid: uid_t = 0, gid: gid_t = 0
     return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid()
+}
+
+/// Positive evidence from a validated Unix endpoint, not an RPC or start refusal.
+enum HostEndpointUnavailable: Error, Equatable {
+    case missingSocket, connectionRefused
 }
 
 /// Owns its descriptor until both read and write work have released the connection.
@@ -453,15 +469,34 @@ final class HostSocketConnection: @unchecked Sendable {
 
     static func connect(paths: HostServicePaths) throws -> HostSocketConnection {
         let directory = try IngressDirectory(paths.directory, create: false)
-        guard let info = directory.socketInfo("c"), info.st_mode & S_IFMT == S_IFSOCK,
+        var info = stat()
+        guard fstatat(directory.fd, "c", &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { throw HostEndpointUnavailable.missingSocket }
+            throw StatusIngressError.unsafeDirectory
+        }
+        guard info.st_mode & S_IFMT == S_IFSOCK,
               info.st_uid == geteuid(), info.st_mode & 0o777 == 0o600 else { throw StatusIngressError.unsafeDirectory }
+        var address = try hostSocketAddress(paths.socket)
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw StatusIngressError.socketFailure(errno) }
-        var address = try hostSocketAddress(paths.socket)
         let result = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard result == 0, hostPeerIsOwner(descriptor) else { Darwin.close(descriptor); throw StatusIngressError.socketFailure(errno) }
+        guard result == 0 else {
+            let code = errno
+            Darwin.close(descriptor)
+            if code == ECONNREFUSED,
+               let current = directory.socketInfo("c"),
+               current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+               current.st_uid == info.st_uid, current.st_mode == info.st_mode {
+                throw HostEndpointUnavailable.connectionRefused
+            }
+            throw StatusIngressError.socketFailure(code)
+        }
+        guard hostPeerIsOwner(descriptor) else {
+            Darwin.close(descriptor)
+            throw HostLifecycleIssue.wrongOwner
+        }
         return HostSocketConnection(descriptor: descriptor, maxReceived: 67_108_864, failureRole: .client)
     }
 }

@@ -171,9 +171,10 @@ struct HostRuntimeSettings: View {
                 if !report.retirements.isEmpty {
                     Text(Strings.hostMaintenanceDeferred)
                         .font(.caption).foregroundStyle(.secondary)
-                    ForEach(model.hostRuntimeSettings.deferredRetirements.indices,
+                    let deferredRetirements = model.hostRuntimeSettings.deferredRetirements
+                    ForEach(deferredRetirements.indices,
                             id: \.self) { index in
-                        let deferred = model.hostRuntimeSettings.deferredRetirements[index]
+                        let deferred = deferredRetirements[index]
                         Text(deferred.0.rawValue + " · " + Strings.hostLifecycleIssue(deferred.1))
                             .font(.caption2).textSelection(.enabled)
                     }

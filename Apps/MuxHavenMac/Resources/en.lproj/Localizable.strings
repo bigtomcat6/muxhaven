@@ -68,6 +68,11 @@
 "The running Host could not verify this conversation in the selected project and storage location. Check the ID and paths; an older saved ID may belong to a child conversation." = "The running Host could not verify this conversation in the selected project and storage location. Check the ID and paths; an older saved ID may belong to a child conversation.";
 "This terminal has ended. Its record is retained; its old screen may no longer be available." = "This terminal has ended. Its record is retained; its old screen may no longer be available.";
 "Connecting or read-only" = "Connecting or read-only";
+"Opening terminal…" = "Opening terminal…";
+"Connecting to the Host…" = "Connecting to the Host…";
+"Waiting for the terminal screen…" = "Waiting for the terminal screen…";
+"The terminal screen could not be connected." = "The terminal screen could not be connected.";
+"Terminal screen disconnected." = "Terminal screen disconnected.";
 "Take control" = "Take control";
 "The other window will become read-only. Continue?" = "The other window will become read-only. Continue?";
 "Load earlier sessions" = "Load earlier sessions";

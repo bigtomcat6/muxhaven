@@ -506,6 +506,11 @@ enum Strings {
     }
     static var retainedScreenHelp: String { String(localized: "This terminal has ended. Its record is retained; its old screen may no longer be available.", bundle: bundle) }
     static var readOnlyTerminal: String { String(localized: "Connecting or read-only", bundle: bundle) }
+    static var openingTerminal: String { String(localized: "Opening terminal…", bundle: bundle) }
+    static var connectingToHost: String { String(localized: "Connecting to the Host…", bundle: bundle) }
+    static var awaitingTerminalScreen: String { String(localized: "Waiting for the terminal screen…", bundle: bundle) }
+    static var terminalConnectionFailed: String { String(localized: "The terminal screen could not be connected.", bundle: bundle) }
+    static var terminalScreenDisconnected: String { String(localized: "Terminal screen disconnected.", bundle: bundle) }
     static var takeControl: String { String(localized: "Take control", bundle: bundle) }
     static var takeControlHelp: String { String(localized: "The other window will become read-only. Continue?", bundle: bundle) }
     static var loadMoreHistory: String { String(localized: "Load earlier sessions", bundle: bundle) }

@@ -1264,9 +1264,10 @@ struct HostConversationWireTests {
         let gate = TimeoutGate()
         let channel = try HostRPCChannel(paths: peer.paths, timeoutWait: { await gate.wait(for: $0) })
         defer { channel.close() }
-        try await eventually { peer.connectionCount == 1 }
-        let generation = try #require(peer.generation)
-        _ = try await channel.request(HostRequest(operation: .hello(HostHello.version)))
+        // The hello reply confirms the control connection and carries the
+        // generation that both deadlines below are fenced to.
+        let hello = try await channel.request(HostRequest(operation: .hello(HostHello.version)))
+        let generation = try helloGeneration(hello)
         let arrivalsBefore = await gate.arrivals
         let deadlinesBefore = (await gate.deadlines).count
 
@@ -2084,9 +2085,12 @@ final class ScriptedHostPeer: @unchecked Sendable {
         while true {
             let accepted = accept(listener, nil, nil)
             guard accepted >= 0 else { return }
+            // Publish the generation with the count: a connection-count wait is also
+            // the readiness gate for the control generation tests read next.
             let index = lock.withLock { () -> Int in
                 guard !stopped else { return 0 }
                 nextConnection += 1
+                generations[nextConnection] = UUID()
                 return nextConnection
             }
             guard index > 0 else { Darwin.close(accepted); continue }
@@ -2094,9 +2098,7 @@ final class ScriptedHostPeer: @unchecked Sendable {
             // Existing scripted conversation peers mean a fully capable current Host unless
             // a test explicitly supplies per-connection launch revisions.
             let launch = launchRevisions.isEmpty ? 5 : launchRevisions[min(index - 1, launchRevisions.count - 1)]
-            let connectionGeneration = UUID()
             lock.withLock {
-                generations[index] = connectionGeneration
                 supportsByConnection[index] = supported
                 launchByConnection[index] = launch
             }

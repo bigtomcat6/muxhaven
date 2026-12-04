@@ -204,6 +204,18 @@ struct HostServicePathsTests {
         withExtendedLifetime(owner) {}
     }
 
+    @Test func idleTemporaryEndpointPreparesDurableLocationForColdConnect() throws {
+        let fixture = try HostServicePathsFixture()
+        let temporary = try fixture.temporaryPaths()
+        let resolved = try HostServicePaths.current(
+            namespace: fixture.namespace, temporaryBase: fixture.temporary,
+            cacheRoot: fixture.cache)
+        #expect(resolved.directory != temporary.directory)
+        #expect(throws: HostEndpointUnavailable.missingSocket) {
+            _ = try HostSocketConnection.connect(paths: resolved)
+        }
+    }
+
     @Test func discoveryRefusesAnUnreadableLocationInsteadOfFallingBack() throws {
         let fixture = try HostServicePathsFixture()
         let temporary = try fixture.temporaryPaths()

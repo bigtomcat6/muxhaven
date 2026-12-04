@@ -29,18 +29,28 @@ struct TerminalAttachmentView: NSViewRepresentable {
     var requiresInputAuthorization = false
     var onDetach: @MainActor () -> Void = {}
     var onUnavailable: @MainActor @Sendable () -> Void = {}
+    /// The catalogue's process state at the last view update. It is diagnostic context
+    /// only; it never replaces attachment evidence.
+    var process: TerminalProcessState = .running
     var onAttachmentEvent: @MainActor @Sendable (OpenCodeTabsAttachmentEvent) -> Void = { _ in }
+    /// Reports connection progress for UI feedback. The attempt identifies this view's
+    /// connection so a late event from an old attachment cannot replace a newer state.
+    var attempt = UUID()
+    var onPresentationStatusChange: @MainActor @Sendable (UUID, TerminalPresentationStatus) -> Void = { _, _ in }
     var permissionModel: ClaudePermissionModel? = nil
     var permissionDisplayVisible = true
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(host: host, terminalID: terminalID, allowsInput: allowsInput,
+        Coordinator(host: host, terminalID: terminalID, attempt: attempt, process: process,
+                    allowsInput: allowsInput,
                     allowsLinkActivation: allowsLinkActivation, openLink: openLink,
                     inputAuthorization: inputAuthorization,
                     requiresInputAuthorization: requiresInputAuthorization,
                     onDetach: onDetach,
                     onUnavailable: onUnavailable,
-                    onAttachmentEvent: onAttachmentEvent, permissionModel: permissionModel,
+                    onAttachmentEvent: onAttachmentEvent,
+                    onPresentationStatusChange: onPresentationStatusChange,
+                    permissionModel: permissionModel,
                     permissionDisplayVisible: permissionDisplayVisible)
     }
 
@@ -67,6 +77,7 @@ struct TerminalAttachmentView: NSViewRepresentable {
 
     func updateNSView(_ view: TerminalContainerView, context: Context) {
         context.coordinator.setAllowsInput(allowsInput)
+        context.coordinator.updateProcess(process)
         context.coordinator.setPermissionModel(permissionModel)
         context.coordinator.setPermissionDisplayVisible(permissionDisplayVisible)
         view.updateSelection(profile)
@@ -100,6 +111,7 @@ struct TerminalAttachmentView: NSViewRepresentable {
     final class Coordinator: NSObject, TerminalViewDelegate {
         private let host: any TerminalHost
         private let terminalID: TerminalSessionID
+        private let attempt: UUID
         private var connection: TerminalConnection?
         private weak var container: TerminalContainerView?
         private struct Grid: Equatable { let columns: Int, rows: Int }
@@ -108,7 +120,7 @@ struct TerminalAttachmentView: NSViewRepresentable {
         private var sentGrid: Grid?
         private var gridUpdateScheduled = false
         private var allowsInput: Bool
-        let allowsLinkActivation: Bool
+let allowsLinkActivation: Bool
         private let openLink: (@MainActor (String) -> Void)?
         private let inputAuthorization: @MainActor () -> TerminalInputAuthorization?
         private let requiresInputAuthorization: Bool
@@ -118,15 +130,19 @@ struct TerminalAttachmentView: NSViewRepresentable {
         /// Feed-only: the process-wide frame hook has no terminal identity.
         private let trace = TerminalPerformanceTrace()
         private let onAttachmentEvent: @MainActor @Sendable (OpenCodeTabsAttachmentEvent) -> Void
+        private let onPresentationStatusChange: @MainActor @Sendable (UUID, TerminalPresentationStatus) -> Void
         private let attachmentOwner = UUID()
         private var synchronizedAttachment: UUID?
         private var active = false
+        private var presentationState: TerminalPresentationState
+        private var publishedPresentationStatus: TerminalPresentationStatus?
         /// Permission watching is enabled only while this exact display is selected, visible,
         /// synchronized and writable. The connection and model are both view-owned.
         private var permissionModel: ClaudePermissionModel?
         private var permissionDisplayVisible: Bool
 
-        init(host: any TerminalHost, terminalID: TerminalSessionID, allowsInput: Bool,
+        init(host: any TerminalHost, terminalID: TerminalSessionID, attempt: UUID,
+             process: TerminalProcessState, allowsInput: Bool,
              allowsLinkActivation: Bool = true,
              openLink: (@MainActor (String) -> Void)? = { TerminalView.openDefaultLink($0) },
              inputAuthorization: @escaping @MainActor () -> TerminalInputAuthorization? = { nil },
@@ -134,6 +150,7 @@ struct TerminalAttachmentView: NSViewRepresentable {
              onDetach: @escaping @MainActor () -> Void = {},
              onUnavailable: @escaping @MainActor @Sendable () -> Void,
              onAttachmentEvent: @escaping @MainActor @Sendable (OpenCodeTabsAttachmentEvent) -> Void = { _ in },
+             onPresentationStatusChange: @escaping @MainActor @Sendable (UUID, TerminalPresentationStatus) -> Void = { _, _ in },
              permissionModel: ClaudePermissionModel? = nil, permissionDisplayVisible: Bool = true) {
             self.allowsInput = allowsInput; self.onUnavailable = onUnavailable
             self.allowsLinkActivation = allowsLinkActivation
@@ -142,10 +159,13 @@ struct TerminalAttachmentView: NSViewRepresentable {
             self.requiresInputAuthorization = requiresInputAuthorization
             self.onDetach = onDetach
             self.onAttachmentEvent = onAttachmentEvent
+            self.onPresentationStatusChange = onPresentationStatusChange
             self.permissionModel = permissionModel
             self.permissionDisplayVisible = permissionDisplayVisible
             self.host = host
             self.terminalID = terminalID
+            self.attempt = attempt
+            self.presentationState = TerminalPresentationState(attempt: attempt, process: process)
             super.init()
         }
 
@@ -174,26 +194,71 @@ struct TerminalAttachmentView: NSViewRepresentable {
             container.onWindowPresenceChange = { [weak self] in self?.refreshPermissionEligibility() }
             active = true
             onAttachmentEvent(.began(attachmentOwner))
+            presentationState.attaching()
+            publishPresentationStatus()
+            TerminalAttachmentDiagnostics.record(event: .attachStarted, terminalID: terminalID,
+                                                 attempt: attempt, process: presentationState.process)
+            if TerminalPresentationState.isEnded(presentationState.process) {
+                TerminalAttachmentDiagnostics.record(event: .processAlreadyEnded, terminalID: terminalID,
+                                                     attempt: attempt, process: presentationState.process)
+            }
             let connection = TerminalConnection(host: host, terminalID: terminalID, openCodeNativeTabsRevision: 1,
-                onUnavailable: { [weak self] in guard let self, active else { return }; onUnavailable() },
+                onUnavailable: { [weak self] in
+                    guard let self, active else { return }
+                    presentationState.failed()
+                    publishPresentationStatus()
+                    TerminalAttachmentDiagnostics.record(event: .attachFailed, terminalID: terminalID,
+                                                         attempt: attempt, process: presentationState.process)
+                    // Remote windows surface an attach failure as a selection failure; the local
+                    // default is a no-op.
+                    onUnavailable()
+                },
                 onAttached: { [weak self, weak container] enabled in
                     guard let self, active else { return }
                     controlling = enabled
+                    presentationState.attached()
+                    publishPresentationStatus()
+                    TerminalAttachmentDiagnostics.record(event: .attachSucceeded, terminalID: terminalID,
+                                                         attempt: attempt, process: presentationState.process)
                     refreshPermissionEligibility()
                     if let container, enabled { sendGridIfVisible(container.terminal) }
                 }, onInputSent: inputSink, onAttachment: { [weak self] attachment in
                     guard let self, active else { return }
                     synchronizedAttachment = attachment
                     refreshPermissionEligibility()
-                    if let attachment { onAttachmentEvent(.synchronized(owner: attachmentOwner, attachment: attachment, controlling: controlling)) }
-                    else { onAttachmentEvent(.lost(attachmentOwner)) }
+                    if let attachment {
+                        onAttachmentEvent(.synchronized(owner: attachmentOwner, attachment: attachment, controlling: controlling))
+                    } else {
+                        presentationState.attachmentLost()
+                        publishPresentationStatus()
+                        onAttachmentEvent(.lost(attachmentOwner))
+                    }
+                }, onStreamClosed: { [weak self] in
+                    // A closed stream is not a quiet connection: the retained screen
+                    // stays visible, but the status must stop implying a live attach.
+                    guard let self, active else { return }
+                    presentationState.connectionClosed()
+                    publishPresentationStatus()
+                    TerminalAttachmentDiagnostics.record(event: .streamClosed, terminalID: terminalID,
+                                                         attempt: attempt, process: presentationState.process)
                 }) { [weak self, weak container] update in
                     guard let self, let container, active else { return }
                     switch update {
                     case .bytes(let bytes):
+                        let wasSynchronized = presentationState.status == .synchronized
+                        if presentationState.receivedFirstBytes(count: bytes.count) {
+                            TerminalAttachmentDiagnostics.record(event: .firstBytes, terminalID: terminalID,
+                                                                 attempt: attempt, process: presentationState.process,
+                                                                 byteCount: bytes.count)
+                        }
+                        if !wasSynchronized { publishPresentationStatus() }
                         container.terminal.feed(byteArray: bytes[...])
                         trace.presentationApplied(byteCount: bytes.count, rowCount: displayGrid?.rows ?? 0)
                         container.backgroundMayHaveChanged()
+                    case .process(let process):
+                        presentationState.updateProcess(process)
+                        TerminalAttachmentDiagnostics.record(event: .processChanged, terminalID: terminalID,
+                                                             attempt: attempt, process: process)
                     case .control(let enabled):
                         controlling = enabled; sentGrid = nil
                         refreshPermissionEligibility()
@@ -205,6 +270,29 @@ struct TerminalAttachmentView: NSViewRepresentable {
             self.connection = connection
             permissionModel?.attach(connection, owner: attachmentOwner)
             refreshPermissionEligibility()
+        }
+
+        /// Updates diagnostic process context. Process state alone never changes the
+        /// presentation status; only attach, stream and byte evidence do.
+        func updateProcess(_ process: TerminalProcessState) {
+            guard active, process != presentationState.process else { return }
+            presentationState.updateProcess(process)
+            TerminalAttachmentDiagnostics.record(event: .processChanged, terminalID: terminalID,
+                                                 attempt: attempt, process: process)
+        }
+
+        private func publishPresentationStatus() {
+            let status = presentationState.status
+            guard status != publishedPresentationStatus else { return }
+            publishedPresentationStatus = status
+            // makeNSView/updateNSView run inside a SwiftUI update; changing @State from
+            // their callbacks there is not allowed. Deliver after the update and drop
+            // the event if this attachment has since detached.
+            let attempt = attempt
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active, self.attempt == attempt else { return }
+                self.onPresentationStatusChange(attempt, status)
+            }
         }
 
         func detach() {
