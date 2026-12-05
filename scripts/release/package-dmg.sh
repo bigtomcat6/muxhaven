@@ -106,11 +106,13 @@ sign_code() {
     grep -q '^Timestamp=' "$stage/private/signature" || fail 'secure signing timestamp is missing'
 }
 sign_code "$app/Contents/Helpers/muxhaven-hook"
+sign_code "$app/Contents/Helpers/muxhaven-agent"
 sign_code "$app/Contents/Helpers/muxhaven-observe"
 sign_code "$app/Contents/MacOS/muxhaven-host"
 support="$app/Contents/Helpers/MuxHavenHostRuntime.app"
 test -d "$support" && test ! -L "$support" || fail 'archive is missing its independent Host support app'
 sign_code "$support/Contents/Helpers/muxhaven-hook"
+sign_code "$support/Contents/Helpers/muxhaven-agent"
 sign_code "$support/Contents/MacOS/muxhaven-host"
 sign_code "$support"
 # Verify the support app as a standalone signed artifact: after the desktop

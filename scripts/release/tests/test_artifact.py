@@ -282,12 +282,18 @@ class ArchivedHostPolicyTests(unittest.TestCase):
     def make_app(self, root):
         app = root / "MuxHaven.app"
         executables = ("Contents/MacOS/MuxHavenMac", "Contents/MacOS/muxhaven-host",
-                       "Contents/Helpers/muxhaven-hook", "Contents/Helpers/muxhaven-observe")
+                       "Contents/Helpers/muxhaven-hook",
+                       "Contents/Helpers/muxhaven-agent",
+                       "Contents/Helpers/muxhaven-observe")
         for relative in (*executables, "Contents/Resources/AppIcon.icns"):
             path = app / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fixture")
         (app / "Contents/Resources/MuxHaven_MuxHavenMac.bundle").mkdir()
+        prompt = (app / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle" /
+                  "Contents/Resources/ClaudeAgentOrchestrationPrompt.md")
+        prompt.parent.mkdir(parents=True)
+        prompt.write_text("fixture prompt\n")
         receipt = {"schema": 2, "repository": "bigtomcat6/muxhaven", "commit": "a" * 40,
                    "tag": "v0.1.21", "version": "0.1.21", "build": "60",
                    "run_id": 12345, "run_attempt": 1, "ref": "refs/heads/main"}
@@ -304,17 +310,22 @@ class ArchivedHostPolicyTests(unittest.TestCase):
         agent.write_bytes(plistlib.dumps(configuration))
         runtime = app / "Contents/Helpers/MuxHavenHostRuntime.app"
         runtime_executables = ("Contents/Helpers/MuxHavenHostRuntime.app/Contents/MacOS/muxhaven-host",
-                               "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook")
+                               "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook",
+                               "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-agent")
         for relative in runtime_executables:
             path = app / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fixture")
+        runtime_prompt = (runtime / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle" /
+                          "Contents/Resources/ClaudeAgentOrchestrationPrompt.md")
+        runtime_prompt.parent.mkdir(parents=True)
+        runtime_prompt.write_text("fixture prompt\n")
         runtime_info = {"CFBundleIdentifier": "org.muxhaven.local.app.hostruntime." + "a" * 64,
                         "CFBundleExecutable": "muxhaven-host", "CFBundlePackageType": "APPL",
                         "LSMinimumSystemVersion": "26.0",
                         "MuxHavenDeploymentNamespace": "org.muxhaven.local.app"}
         (runtime / "Contents/Info.plist").write_bytes(plistlib.dumps(runtime_info))
-        (runtime / "Contents/Resources").mkdir(parents=True)
+        (runtime / "Contents/Resources").mkdir(parents=True, exist_ok=True)
         (runtime / "Contents/Resources/host-build.json").write_text(json.dumps(
             {"schema": 1, "inputsSchema": 1, "key": "a" * 64}))
         runtime_agent_dir = runtime / "Contents/Library/LaunchAgents"
@@ -327,38 +338,151 @@ class ArchivedHostPolicyTests(unittest.TestCase):
         }))
         return app, executables + runtime_executables
 
+    def inspect(self, module, app, executables):
+        expected = {str(app / relative) for relative in executables}
+
+        def apple_tool(*arguments):
+            if arguments[:2] == ("/usr/bin/file", "-b"):
+                return ("Mach-O executable" if arguments[2] in expected else "data")
+            if arguments[:2] == ("/usr/bin/lipo", "-archs"):
+                return "arm64"
+            if arguments[:2] == ("/usr/bin/otool", "-l"):
+                return "platform MACOS\nminos 26.0\n"
+            if arguments[:2] == ("/usr/bin/otool", "-L"):
+                return "fixture:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+            raise AssertionError("Unexpected Apple inspection request")
+
+        with mock.patch.object(module, "run_tool", side_effect=apple_tool):
+            module.inspect_app(app, build_env(), "a" * 40, distribution=True)
+
+    def test_archive_refuses_linked_app_ancestors_before_probing_the_ingress_prompt(self):
+        module = load_module()
+        support = "Contents/Helpers/MuxHavenHostRuntime.app"
+        for owner, prefix, relative in (
+            ("MuxHaven.app", "", "Contents"),
+            ("MuxHaven.app", "", "Contents/Resources"),
+            ("Host support app", support, "Contents/Helpers"),
+            ("Host support app", support, support),
+            ("Host support app", support, support + "/Contents"),
+            ("Host support app", support, support + "/Contents/Resources"),
+        ):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                app, executables = self.make_app(Path(temporary))
+                subject = app / relative
+                target = subject.with_name(subject.name + ".symlink-target")
+                subject.rename(target)
+                subject.symlink_to(target.name)
+                prompt = (app / prefix / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle" /
+                          "Contents/Resources/ClaudeAgentOrchestrationPrompt.md")
+                original_stat = Path.stat
+                probes = []
+
+                def record_stat(path, *args, **kwargs):
+                    if path == prompt:
+                        probes.append(kwargs.get("follow_symlinks", True))
+                    return original_stat(path, *args, **kwargs)
+
+                diagnostic = rf"{re.escape(owner)} Ingress.*{re.escape(relative)}"
+                with mock.patch.object(Path, "stat", record_stat), \
+                        self.assertRaisesRegex(module.ReleaseError, diagnostic):
+                    self.inspect(module, app, executables)
+                self.assertEqual(probes, [], "Ingress prompt was probed through a linked directory")
+
+    def test_archive_reports_the_missing_prompt_in_each_ingress_bundle(self):
+        module = load_module()
+        for owner, prefix in (("MuxHaven.app", ""),
+                              ("Host support app", "Contents/Helpers/MuxHavenHostRuntime.app")):
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as temporary:
+                app, executables = self.make_app(Path(temporary))
+                (app / prefix / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle" /
+                 "Contents/Resources/ClaudeAgentOrchestrationPrompt.md").unlink()
+                with self.assertRaisesRegex(module.ReleaseError, "Ingress requires a regular orchestration prompt"):
+                    self.inspect(module, app, executables)
+
+    def test_archive_refuses_symlinks_inside_both_ingress_bundles(self):
+        module = load_module()
+        bundles = {
+            "desktop": "Contents/Resources/MuxHaven_MuxHavenIngress.bundle",
+            "support": ("Contents/Helpers/MuxHavenHostRuntime.app/Contents/Resources/"
+                        "MuxHaven_MuxHavenIngress.bundle"),
+        }
+        entries = {
+            "bundle": "",
+            "Contents": "Contents",
+            "Resources": "Contents/Resources",
+            "prompt": "Contents/Resources/ClaudeAgentOrchestrationPrompt.md",
+        }
+        for owner, relative in bundles.items():
+            for entry, suffix in entries.items():
+                with self.subTest(owner=owner, entry=entry), \
+                        tempfile.TemporaryDirectory() as temporary:
+                    app, executables = self.make_app(Path(temporary))
+                    bundle = app / relative
+                    subject = bundle / suffix if suffix else bundle
+                    target = subject.with_name(subject.name + ".symlink-target")
+                    subject.rename(target)
+                    subject.symlink_to(target)
+                    with self.assertRaisesRegex(module.ReleaseError, "Ingress"):
+                        self.inspect(module, app, executables)
+
+    def test_archive_refuses_other_symlinks_inside_both_ingress_bundles(self):
+        module = load_module()
+        for relative in ("Contents/Resources/MuxHaven_MuxHavenIngress.bundle",
+                         "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Resources/"
+                         "MuxHaven_MuxHavenIngress.bundle"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                app, executables = self.make_app(Path(temporary))
+                alias = app / relative / "Contents/Resources/prompt-alias.md"
+                alias.symlink_to("ClaudeAgentOrchestrationPrompt.md")
+                with self.assertRaisesRegex(module.ReleaseError, "Ingress"):
+                    self.inspect(module, app, executables)
+
+    def test_archive_refuses_an_ambiguous_flat_prompt_in_both_ingress_bundles(self):
+        module = load_module()
+        for relative in ("Contents/Resources/MuxHaven_MuxHavenIngress.bundle",
+                         "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Resources/"
+                         "MuxHaven_MuxHavenIngress.bundle"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                app, executables = self.make_app(Path(temporary))
+                (app / relative / "ClaudeAgentOrchestrationPrompt.md").write_text("flat prompt\n")
+                with self.assertRaisesRegex(module.ReleaseError, "Ingress"):
+                    self.inspect(module, app, executables)
+
+    def test_archive_still_allows_an_unrelated_internal_app_symlink(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            app, executables = self.make_app(Path(temporary))
+            (app / "Contents/Resources/AppIcon-alias.icns").symlink_to("AppIcon.icns")
+            self.inspect(module, app, executables)
+
+    def test_archive_refuses_an_unsupported_ingress_entry(self):
+        module = load_module()
+        for relative in ("Contents/Resources/MuxHaven_MuxHavenIngress.bundle",
+                         "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Resources/"
+                         "MuxHaven_MuxHavenIngress.bundle"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                app, executables = self.make_app(Path(temporary))
+                os.mkfifo(app / relative / "Contents/Resources/unexpected-entry")
+                with self.assertRaisesRegex(module.ReleaseError, "unsupported"):
+                    self.inspect(module, app, executables)
+
     def test_archive_refuses_a_background_or_unspecified_terminal_host_policy(self):
         module = load_module()
-        env = build_env()
         with tempfile.TemporaryDirectory() as temporary:
             app, executables = self.make_app(Path(temporary))
             agent = app / "Contents/Library/LaunchAgents/MuxHavenHost.plist"
             configuration = plistlib.loads(agent.read_bytes())
 
-            def apple_tool(*arguments):
-                if arguments[:2] == ("/usr/bin/file", "-b"):
-                    return ("Mach-O executable"
-                            if arguments[2] in {str(app / p) for p in executables}
-                            else "data")
-                if arguments[:2] == ("/usr/bin/lipo", "-archs"):
-                    return "arm64"
-                if arguments[:2] == ("/usr/bin/otool", "-l"):
-                    return "platform MACOS\nminos 26.0\n"
-                if arguments[:2] == ("/usr/bin/otool", "-L"):
-                    return "fixture:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
-                raise AssertionError("Unexpected Apple inspection request")
-
-            with mock.patch.object(module, "run_tool", side_effect=apple_tool):
-                module.inspect_app(app, env, "a" * 40, distribution=True)
-                for policy in ("Background", "Standard", None):
-                    invalid = dict(configuration)
-                    if policy is None:
-                        invalid.pop("ProcessType")
-                    else:
-                        invalid["ProcessType"] = policy
-                    agent.write_bytes(plistlib.dumps(invalid))
-                    with self.subTest(policy=policy), self.assertRaisesRegex(module.ReleaseError, "interactive"):
-                        module.inspect_app(app, env, "a" * 40, distribution=True)
+            self.inspect(module, app, executables)
+            for policy in ("Background", "Standard", None):
+                invalid = dict(configuration)
+                if policy is None:
+                    invalid.pop("ProcessType")
+                else:
+                    invalid["ProcessType"] = policy
+                agent.write_bytes(plistlib.dumps(invalid))
+                with self.subTest(policy=policy), self.assertRaisesRegex(module.ReleaseError, "interactive"):
+                    self.inspect(module, app, executables)
 
 
 class HostedInputTests(unittest.TestCase):

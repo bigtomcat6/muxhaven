@@ -88,6 +88,21 @@ struct StatusIndicatorSpec: Equatable {
         }
     }
 
+    /// A Host-reported agent-family child status. Elapsed time and outcomes are
+    /// never inferred here; the Host supplies the status verbatim.
+    static func agent(_ status: AgentStatus?) -> StatusIndicatorSpec {
+        switch status ?? .idle {
+        case .idle: return StatusIndicatorSpec(.idle, "moon.zzz", .secondary)
+        case .working: return StatusIndicatorSpec(.working, "lucide-loader-circle", .secondary, .rotate)
+        case .retrying: return StatusIndicatorSpec(.retrying, "arrow.clockwise", .blue, .rotate)
+        case .waitingForInput: return StatusIndicatorSpec(.waiting, "hand.raised.fill", .orange, .breathe)
+        case .completed: return StatusIndicatorSpec(.completed, "checkmark.circle.fill", .green, .bounceOnEntry)
+        case .failed: return StatusIndicatorSpec(.failed, "xmark.circle.fill", .red, .bounceOnEntry)
+        case .cancelled: return StatusIndicatorSpec(.cancelled, "stop.circle", .secondary)
+        case .disconnected: return StatusIndicatorSpec(.monitoringLost, "eye.slash", .secondary)
+        }
+    }
+
     /// A sidebar row's indicator. Completion history remains in the session; the row only keeps
     /// a completed badge while that outcome is unread.
     static func sidebar(_ session: TerminalSession, read: ReadState) -> StatusIndicatorSpec? {

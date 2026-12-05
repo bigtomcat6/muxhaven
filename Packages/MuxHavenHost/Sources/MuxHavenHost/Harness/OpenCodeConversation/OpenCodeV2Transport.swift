@@ -22,6 +22,9 @@ enum OpenCodeV2TransportError: Error, Equatable, Sendable {
     case overlappingNext
 }
 
+/// Scoped sends bring each prepared mutation back to the surface actor for admission.
+typealias OpenCodeSendSubmission = @Sendable (_ submit: @Sendable () -> Void) async throws -> Void
+
 protocol OpenCodeV2Transport: Sendable {
     func events() -> AsyncThrowingStream<OpenCodeV2Inbound, any Error>
     func info() async throws -> String
@@ -41,8 +44,15 @@ protocol OpenCodeV2Transport: Sendable {
     func commands(location: OpenCodeLocationContext) async throws -> [OpenCodeCommandOption]
     func create(location: OpenCodeLocationContext) async throws -> HarnessSessionID
     func setEnvironment(_ session: HarnessSessionID, _ variables: [String: String]) async throws
-    func perform(_ action: OpenCodeConversationAction, session: HarnessSessionID) async throws -> HarnessSessionID?
+    func perform(_ action: OpenCodeConversationAction, session: HarnessSessionID,
+                 submitSend: OpenCodeSendSubmission?) async throws -> HarnessSessionID?
     func toolDetail(_ session: HarnessSessionID, messageID: String, toolID: String) async throws -> OpenCodeToolDetail
+}
+
+extension OpenCodeV2Transport {
+    func perform(_ action: OpenCodeConversationAction, session: HarnessSessionID) async throws -> HarnessSessionID? {
+        try await perform(action, session: session, submitSend: nil)
+    }
 }
 
 /// Captured durable watermark from a one-shot exact-root session log read.
@@ -512,7 +522,8 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
 
     // MARK: Actions
 
-    func perform(_ action: OpenCodeConversationAction, session: HarnessSessionID) async throws -> HarnessSessionID? {
+    func perform(_ action: OpenCodeConversationAction, session: HarnessSessionID,
+                 submitSend: OpenCodeSendSubmission?) async throws -> HarnessSessionID? {
         switch action {
         case .send(let text, let files, _):
             // The legacy string mention has no 2.2.5 representation. Reject before
@@ -521,9 +532,9 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
                 throw OpenCodeV2TransportError.unsupportedLegacyMention
             }
             if try await sessionInfo(session).revert != nil {
-                _ = try await call(
+                try await sendMutation(
                     path: path(["api", "session", session.rawValue, "revert", "commit"]),
-                    method: "POST"
+                    submit: submitSend
                 )
             }
             let promptFiles = files.map(PromptFilePayload.init)
@@ -535,10 +546,9 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
                 // at its next idle boundary.
                 delivery: "queue"
             ))
-            _ = try await call(
+            try await sendMutation(
                 path: path(["api", "session", session.rawValue, "prompt"]),
-                method: "POST",
-                body: body
+                body: body, submit: submitSend
             )
 
         case .interrupt:
@@ -699,6 +709,21 @@ struct OpenCodeV2HTTPTransport: OpenCodeV2Transport {
     }
 
     // MARK: Transport
+
+    private func sendMutation(path: String, body: Data? = nil, submit: OpenCodeSendSubmission?) async throws {
+        guard let submit else {
+            _ = try await call(path: path, method: "POST", body: body)
+            return
+        }
+        let request = try makeRequest(path: path, method: "POST", body: body)
+        guard let url = request.url else { throw OpenCodeV2TransportError.invalidResponse }
+        // No response body is used for either send mutation.
+        let prepared = OpenCodeServicePreparedRequest(request: request, expectedURL: url,
+            configuration: session.configuration, headersOnly: true)
+        defer { prepared.cancel() }
+        try await submit { prepared.submit() }
+        _ = try await prepared.response()
+    }
 
     private func sessionRecord(_ session: HarnessSessionID,
                                until deadline: ContinuousClock.Instant) async throws -> OpenCodeSessionRecord {

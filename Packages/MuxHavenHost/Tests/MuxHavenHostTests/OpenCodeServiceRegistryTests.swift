@@ -29,6 +29,91 @@ struct OpenCodeServiceRegistryTests {
         }
     }
 
+    @Test func childOnlyGenerationsAreNeitherAutomationTargetsNorOrdinaryPins() async throws {
+        let f = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5", sseHold: true)
+        let host = UUID(), registry = OpenCodeServiceRegistry(hostGeneration: host)
+        await registry.setRegistrationWindowForTesting(.seconds(5))
+        do {
+            let snapshot = try f.snapshot()
+            let ordinaryTerminal = TerminalSessionID()
+            let ordinary = try await conversation(registry, snapshot, terminalID: ordinaryTerminal)
+            _ = try await registry.awaitReady(ordinary)
+            _ = try await registry.bindConversation(ordinary)
+            let ordinaryRoot = HarnessSessionID("ses_ordinary")
+            try await registry.bindExecutionRoot(ordinaryRoot, ticket: ordinary,
+                                                 directory: snapshot.workingDirectory)
+
+            let childTerminal = TerminalSessionID()
+            let child = try await registry.reserveConversation(
+                terminalID: childTerminal, surfaceID: UUID(), snapshot: snapshot,
+                pinned: nil, agentChild: true, at: .now)
+            _ = try await registry.awaitReady(child)
+            _ = try await registry.bindConversation(child)
+            let childRoot = HarnessSessionID("ses_child")
+            try await registry.bindExecutionRoot(childRoot, ticket: child,
+                                                 directory: snapshot.workingDirectory)
+            #expect(child.serviceGeneration != ordinary.serviceGeneration)
+
+            // Child-only generations never become ordinary automation targets.
+            #expect(await registry.automationServiceRuntimes().map(\.generation)
+                == [ordinary.serviceGeneration])
+            #expect(await registry.automationServiceRuntime(child.serviceGeneration) == nil)
+            #expect(!(await registry.isAutomationServiceCurrent(child.serviceGeneration)))
+            #expect(await registry.automationRoot(serviceGeneration: child.serviceGeneration,
+                                                  session: childRoot) == nil)
+            #expect(await registry.automationJump(
+                serviceGeneration: child.serviceGeneration, session: childRoot,
+                directory: snapshot.workingDirectory) == nil)
+            #expect(await registry.automationCreatorCandidates(
+                serviceGeneration: child.serviceGeneration).isEmpty)
+
+            // Ordinary peers keep their whole automation surface.
+            #expect(await registry.automationRoot(serviceGeneration: ordinary.serviceGeneration,
+                                                  session: ordinaryRoot)?.terminalID == ordinaryTerminal)
+            #expect(await registry.automationJump(
+                serviceGeneration: ordinary.serviceGeneration, session: ordinaryRoot,
+                directory: snapshot.workingDirectory)?.terminalID == ordinaryTerminal)
+            #expect(await registry.automationCreatorCandidates(
+                serviceGeneration: ordinary.serviceGeneration).map(\.terminalID) == [ordinaryTerminal])
+
+            // Ordinary pins cannot join a child-only generation...
+            await #expect(throws: OpenCodeServiceError.invalidRequest) {
+                try await registry.pin(TerminalSessionID(), to: child.serviceGeneration)
+            }
+            await #expect(throws: OpenCodeServiceError.invalidRequest) {
+                try await registry.pin(TerminalSessionID(), to: child.serviceGeneration,
+                                       executable: snapshot.runtime.executable.path,
+                                       version: snapshot.key.version)
+            }
+            await #expect(throws: OpenCodeServiceError.invalidRequest) {
+                _ = try await registry.reserveConversation(
+                    terminalID: TerminalSessionID(), surfaceID: UUID(), snapshot: snapshot,
+                    pinned: child.serviceGeneration, at: .now)
+            }
+            // ...and a child cannot pin an ordinary generation.
+            await #expect(throws: OpenCodeServiceError.invalidRequest) {
+                _ = try await registry.reserveConversation(
+                    terminalID: TerminalSessionID(), surfaceID: UUID(), snapshot: snapshot,
+                    pinned: ordinary.serviceGeneration, agentChild: true, at: .now)
+            }
+            // The ordinary pin direction still works.
+            let pinnedOrdinaryTerminal = TerminalSessionID()
+            try await registry.pin(pinnedOrdinaryTerminal, to: ordinary.serviceGeneration)
+            let pinnedOrdinary = try await registry.reserveConversation(
+                terminalID: pinnedOrdinaryTerminal, surfaceID: UUID(), snapshot: snapshot,
+                pinned: ordinary.serviceGeneration, at: .now)
+            #expect(pinnedOrdinary.serviceGeneration == ordinary.serviceGeneration)
+
+            try await registry.release(child)
+            try await registry.release(pinnedOrdinary)
+            try await registry.release(ordinary)
+        } catch {
+            await registry.shutdown()
+            throw error
+        }
+        await registry.shutdown()
+    }
+
     @Test func automationJumpRequiresTheExactRootSessionAndDirectory() async throws {
         let f = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5", sseHold: true)
         let host = UUID(), registry = OpenCodeServiceRegistry(hostGeneration: host)

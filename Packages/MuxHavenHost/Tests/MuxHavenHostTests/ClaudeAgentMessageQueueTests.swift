@@ -17,9 +17,11 @@ struct ClaudeAgentMessageQueueTests {
 
     private func dequeue(_ queue: inout ClaudeAgentMessageQueue, _ event: ClaudeManagedEvent,
                          target: TerminalSessionID? = nil,
-                         live: Bool = true, permission: Bool = false) -> String? {
+                         live: Bool = true, permission: Bool = false,
+                         orchestrationMain: Bool = false) -> String? {
         queue.dequeue(for: event, terminal: target ?? terminal,
-                      isLiveLaunch: live, hasPendingRequest: permission)
+                      isLiveLaunch: live, hasPendingRequest: permission,
+                      isOrchestrationMain: orchestrationMain)
     }
 
     @Test func queuedMessagesDeliverInOrderAndAreRemovedBeforeReturning() {
@@ -145,5 +147,43 @@ struct ClaudeAgentMessageQueueTests {
         #expect(dequeue(&queue, stop(session, promptID: nil)) == "first")
         #expect(dequeue(&queue, stop(session, promptID: nil)) == nil)
         #expect(queue.count == 1)
+    }
+
+    @Test func orchestrationMainRejectsAnyDeliveredStopUntilTheSessionChanges() {
+        var queue = ClaudeAgentMessageQueue(terminal: terminal)
+        let first = queue.append("first", session: session)
+        let second = queue.append("second", session: session)
+        let third = queue.append("third", session: session)
+        #expect(first && second && third)
+
+        #expect(dequeue(&queue, stop(session, promptID: "prompt-a"),
+                       orchestrationMain: true) == "first")
+        #expect(dequeue(&queue, stop(session, promptID: "prompt-b"),
+                       orchestrationMain: true) == "second")
+        #expect(dequeue(&queue, stop(session, promptID: "prompt-a"),
+                       orchestrationMain: true) == nil,
+                "A delayed replay must not consume a message queued after a newer Stop")
+        #expect(queue.count == 1)
+        #expect(dequeue(&queue, stop(session, promptID: "prompt-c"),
+                       orchestrationMain: true) == "third")
+        #expect(dequeue(&queue, stop(session, promptID: "prompt-b"),
+                       orchestrationMain: true) == nil)
+
+        let successorMessage = queue.append("successor", session: successor)
+        #expect(successorMessage)
+        #expect(dequeue(&queue, stop(successor, promptID: "prompt-a"),
+                       orchestrationMain: true) == "successor",
+                "A delivered prompt identity belongs to one harness session")
+
+        // Ordinary #114 sessions keep the existing last-Stop-only guard.
+        var ordinary = ClaudeAgentMessageQueue(terminal: terminal)
+        let ordinaryFirst = ordinary.append("first", session: session)
+        let ordinarySecond = ordinary.append("second", session: session)
+        let ordinaryThird = ordinary.append("third", session: session)
+        #expect(ordinaryFirst && ordinarySecond && ordinaryThird)
+        #expect(dequeue(&ordinary, stop(session, promptID: "prompt-a")) == "first")
+        #expect(dequeue(&ordinary, stop(session, promptID: "prompt-b")) == "second")
+        #expect(dequeue(&ordinary, stop(session, promptID: "prompt-a")) == "third",
+                "Without the orchestration flag only the latest Stop prompt is guarded")
     }
 }

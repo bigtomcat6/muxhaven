@@ -29,6 +29,9 @@ struct HostHello: Codable, Sendable {
     /// Present only when this runtime can show and redeem one managed Claude
     /// GUI permission prompt. Absence keeps old App clients fully working.
     var claudePermissionRevision: Int?
+    /// Present only when this runtime can run local agent orchestration.
+    /// Absence keeps old App clients and old Hosts fully working.
+    var agentOrchestrationRevision: Int?
     /// Present only after the Host bound its dedicated peer-messaging listener.
     /// Absence means an older Host or a failed listener, never a fallback.
     var agentMessagingRevision: Int?
@@ -52,6 +55,18 @@ struct HostHello: Codable, Sendable {
     /// supported value and remains compatible with deviceAccessRevision 1.
     var deviceAccessAdministrationRevision: Int? = nil
     var buildIdentity: RuntimeBuildIdentity?
+    /// Exact revision 1 only. A missing value is an older Host and receives no
+    /// agent orchestration frames at all.
+    var supportsAgentOrchestration: Bool {
+        agentOrchestrationRevision == HostRuntimeInfo.currentAgentOrchestrationRevision
+    }
+
+    func validateAgentOrchestration(_ operation: HostRequest.Operation) throws {
+        if operation.requiresAgentOrchestration, !supportsAgentOrchestration {
+            throw AgentOrchestrationError.unsupported
+        }
+    }
+
     var supportsConversation: Bool {
         (openCodeLaunchRevision ?? 0) >= HostRuntimeInfo.minimumOpenCodeConversationLaunchRevision
             && openCodeConversationRevision == HostRuntimeInfo.currentOpenCodeConversationRevision
@@ -208,6 +223,11 @@ struct HostRequest: Codable, Sendable {
             switch self { case .repositorySnapshot, .repositoryDiff, .worktrees: true; default: false }
         }
         case create(TerminalLaunchSpec)
+        /// Local agent orchestration; the integer is the exact wire revision 1.
+        /// The request ID is the operation identity, including wait retries.
+        case createAgentMain(AgentMainLaunchRequest, Int)
+        case agentCommand(AgentCommand, String, Int)
+        case agentUI(AgentUIRequest, Int)
         case recover(TerminalSessionID, OpenCodeConfigurationReference?, OpenCodeResumeContext?, Bool)
         case mutation(TerminalSessionID, SessionMetadataMutation)
         case metadata(TerminalSessionID, SessionMetadata)
@@ -277,6 +297,12 @@ struct HostRequest: Codable, Sendable {
             default: false
             }
         }
+        var requiresAgentOrchestration: Bool {
+            switch self {
+            case .createAgentMain, .agentCommand, .agentUI: true
+            default: false
+            }
+        }
     }
 }
 
@@ -312,6 +338,11 @@ struct HostResponse: Codable, Sendable {
         case maintenanceEffectStatus(HostMaintenanceEffectStatus)
         /// Only sent to a client that negotiated revision 1 and opened a watch.
         case claudePermission(HostClaudePermissionUpdate)
+        /// Local agent orchestration replies. A failure keeps its typed cause so
+        /// the agent main never mistakes it for a completed turn or a timeout.
+        case agentCommand(AgentCommandReply)
+        case agentFamily(AgentFamilySnapshot)
+        case agentFailure(AgentOrchestrationError)
     }
 }
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generate the independent Host build input manifest and schema-1 key.
 
-Only the Host service/hook target closure participates. Root files are recorded
-relative to the repository and external files relative to their package, so a
-checkout relocation does not change the key. The key is SHA-256 over canonical
-sorted UTF-8 JSON with any ``key`` member omitted.
+Only the executable Host target closure participates: the Host service, the hook
+and the staged agent helper. Root files are recorded relative to the repository
+and external files relative to their package, so a checkout relocation does not
+change the key. The key is SHA-256 over canonical sorted UTF-8 JSON with any
+``key`` member omitted.
 
 The CLI writes the manifest plus its computed ``key``. The same manifest is
 suitable for the support app's own ``Contents/Resources/host-build.json``.
@@ -48,7 +49,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 
-ROOT_TARGETS = ("MuxHavenHostService", "MuxHavenHook")
+ROOT_TARGETS = ("MuxHavenHostService", "MuxHavenHook", "MuxHavenAgent")
 REQUIRED_SETTINGS = (
     "platform", "configuration", "architecture", "minimumOS",
     "swiftLanguageVersion", "toolchain",

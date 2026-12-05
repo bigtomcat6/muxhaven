@@ -34,6 +34,10 @@ struct MuxHavenMacApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
+                if appDelegate.model.agentOrchestrationSupport {
+                    Button(Strings.newMainSession) { Task { await appDelegate.model.newAgentMain() } }
+                    Divider()
+                }
                 Button(Strings.newSessionMenu) {
                     appDelegate.model.performLocalWorkspaceCommand { appDelegate.model.showLaunchPanel() }
                 }

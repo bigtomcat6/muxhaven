@@ -467,6 +467,11 @@ public actor ManagedHostPolicy {
         } catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 
+    func cancelUnstartedRecovery(id: UUID) async throws {
+        do { _ = try await directory.cancelRecovery(id) }
+        catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
+    }
+
     func beginOrResumeRetirement(_ host: HostReference) async throws -> UInt64 {
         do {
             let revision = try await directory.snapshot().revision

@@ -1,0 +1,49 @@
+#!/bin/bash
+# SYNTHETIC OpenCode fixture. No real provider, account or service is used.
+set -u
+umask 077
+
+state=${MUXHAVEN_GUI_STATE:-$(cd "$(dirname "$0")/.." && pwd -P)/state}
+test -d "$state" || { printf 'synthetic OpenCode state directory is missing: %s\n' "$state" >&2; exit 1; }
+children="$state/children"
+mkdir -p "$children"
+
+if [ "${1:-}" = "--version" ]; then
+    printf '2.2.7\n'
+    exit 0
+fi
+if [ "${1:-}" = "debug" ] && [ "${2:-}" = "paths" ] && [ "${3:-}" = "db" ]; then
+    mkdir -p "$state"
+    printf '%s\n' "${OPENCODE_DB:-$state/opencode.db}"
+    exit 0
+fi
+if [ "${1:-}" = "serve" ]; then
+    test -f "$state/opencode-service.py" \
+        || { printf 'synthetic OpenCode service is missing\n' >&2; exit 1; }
+    service_marker="$children/opencode-service-$$.json"
+    /usr/bin/python3 - "$service_marker" "$$" "$PWD" <<'PY'
+import json
+import sys
+
+path, pid, directory = sys.argv[1:4]
+with open(path, "w", encoding="utf-8") as destination:
+    json.dump({"pid": int(pid), "directory": directory, "harness": "opencode", "role": "service"},
+              destination, sort_keys=True)
+    destination.write("\n")
+PY
+    exec /usr/bin/python3 "$state/opencode-service.py" "$@"
+fi
+
+marker="$children/child-$$.json"
+/usr/bin/python3 - "$marker" "$$" "$PWD" "opencode" <<'PY'
+import json
+import sys
+
+path, pid, directory, harness = sys.argv[1:5]
+with open(path, "w", encoding="utf-8") as destination:
+    json.dump({"pid": int(pid), "directory": directory, "harness": harness}, destination, sort_keys=True)
+    destination.write("\n")
+PY
+trap 'rm -f "$marker"' EXIT INT TERM
+printf 'SYNTHETIC OPENCODE CHILD READY %s\n' "$PWD"
+while :; do sleep 1; done

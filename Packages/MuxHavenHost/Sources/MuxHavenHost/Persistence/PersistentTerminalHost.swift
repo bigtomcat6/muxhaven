@@ -44,15 +44,21 @@ final class OwnerProcessEndObservations: @unchecked Sendable {
 }
 
 /// Durable workbench catalogue around the actual PTY owner. A GUI is only an attachment.
-public actor PersistentTerminalHost: TerminalHost {
+public actor PersistentTerminalHost: AgentOrchestratingHost {
     private nonisolated let allowsUnmanagedSurfaces: Bool
     nonisolated var allowsSurfaceOperations: Bool {
-        policy.map { $0.supportsSurfaceLifecycle && store.schemaVersion == 3 } ?? allowsUnmanagedSurfaces
+        policy.map { $0.supportsSurfaceLifecycle && store.schemaVersion >= 3 } ?? allowsUnmanagedSurfaces
+    }
+
+    public nonisolated var agentOrchestrationRevision: Int? {
+        guard store.supportsAgentOrchestration, agentLaunchAdapter != nil,
+              agentControlPerformer != nil, agentSocketURL != nil else { return nil }
+        return HostRuntimeInfo.currentAgentOrchestrationRevision
     }
 
     public func runtimeInfo() async -> HostRuntimeInfo? {
         let info = await local.runtimeInfo()
-        return HostRuntimeInfo(buildIdentity: info?.buildIdentity, hostID: hostID, generation: generation, openCodeLaunchRevision: info?.openCodeLaunchRevision, openCodeTabAttentionRevision: info?.openCodeTabAttentionRevision, openCodeNativeTabsRevision: info?.openCodeNativeTabsRevision, openCodeSharedServiceRevision: info?.openCodeSharedServiceRevision, repositoryRevision: info?.repositoryRevision, worktreeRevision: info?.worktreeRevision, openCodeConversationRevision: allowsSurfaceOperations ? info?.openCodeConversationRevision : nil, hostLifecycleRevision: hostLifecycleRevision, recordTransferRevision: recordTransferRevision, maintenanceRevision: maintenanceRevision, surfaceLifecycleRevision: policy != nil && allowsSurfaceOperations ? HostRuntimeInfo.currentSurfaceLifecycleRevision : nil, endAndForgetRevision: policy != nil ? HostRuntimeInfo.currentEndAndForgetRevision : nil, claudeRecoveryRevision: policy != nil ? HostRuntimeInfo.currentClaudeRecoveryRevision : nil, claudePermissionRevision: info?.claudePermissionRevision, agentMessagingRevision: info?.agentMessagingRevision, openCodeAutomationsRevision: info?.openCodeAutomationsRevision,
+        return HostRuntimeInfo(buildIdentity: info?.buildIdentity, hostID: hostID, generation: generation, openCodeLaunchRevision: info?.openCodeLaunchRevision, openCodeTabAttentionRevision: info?.openCodeTabAttentionRevision, openCodeNativeTabsRevision: info?.openCodeNativeTabsRevision, openCodeSharedServiceRevision: info?.openCodeSharedServiceRevision, repositoryRevision: info?.repositoryRevision, worktreeRevision: info?.worktreeRevision, openCodeConversationRevision: allowsSurfaceOperations ? info?.openCodeConversationRevision : nil, hostLifecycleRevision: hostLifecycleRevision, recordTransferRevision: recordTransferRevision, maintenanceRevision: maintenanceRevision, surfaceLifecycleRevision: policy != nil && allowsSurfaceOperations ? HostRuntimeInfo.currentSurfaceLifecycleRevision : nil, endAndForgetRevision: policy != nil ? HostRuntimeInfo.currentEndAndForgetRevision : nil, claudeRecoveryRevision: policy != nil ? HostRuntimeInfo.currentClaudeRecoveryRevision : nil, claudePermissionRevision: info?.claudePermissionRevision, agentOrchestrationRevision: agentOrchestrationRevision, agentMessagingRevision: info?.agentMessagingRevision, openCodeAutomationsRevision: info?.openCodeAutomationsRevision,
             pinnedAutomationDraftRevision: allowsSurfaceOperations && info?.supportsOpenCodeAutomations == true
                 ? HostRuntimeInfo.currentPinnedAutomationDraftRevision : nil)
     }
@@ -82,6 +88,20 @@ public actor PersistentTerminalHost: TerminalHost {
     let launchPreferences: PreferencesStore?
     let store: SessionStore
     let recoveryValidator: @Sendable (OpenCodeResumeContext, OpenCodeConfigurationReference?) async throws -> Void
+    /// Ephemeral production launch/action seams for local agent orchestration.
+    /// Both are opt-in; a Host without them never advertises revision 1.
+    nonisolated let agentLaunchAdapter: AgentClaudeLaunchAdapter?
+    nonisolated let agentControlPerformer: AgentControlPerformer?
+    nonisolated let agentSocketURL: URL?
+    nonisolated let agentHelperExecutable: URL?
+    nonisolated let agentCredentialGenerator: @Sendable () -> String
+    nonisolated let agentNow: @Sendable () -> Date
+    var agentCreateOperations: [UUID: Task<TerminalSession, any Error>] = [:]
+    var agentCreateOperationDates: [UUID: Date] = [:]
+    /// Controlled seam after a managed child's catalogue record is durably
+    /// published and before its spawn operation settles the child role. It is
+    /// inert unless a test installs it.
+    var agentChildPublicationBarrier: (@Sendable (SessionRecordID) async throws -> Void)?
     public nonisolated let generation: UUID
     public nonisolated let hostID: UUID
     /// The one control authority for this exact owner generation. Sharing stays
@@ -229,7 +249,8 @@ public actor PersistentTerminalHost: TerminalHost {
     /// different lifetime's result.
     var operationRequests: [UUID: HostOperationRequest] = [:]
     var createOperations: [UUID: (spec: TerminalLaunchSpec, task: Task<TerminalSession, any Error>, date: Date)] = [:]
-    var conversationCreateOperations: [UUID: (request: OpenCodeConversationRequest, task: Task<TerminalSession, any Error>)] = [:]
+    var conversationCreateOperations: [UUID: (request: OpenCodeConversationRequest,
+        agentChildMain: SessionRecordID?, task: Task<TerminalSession, any Error>)] = [:]
     struct UpgradeEndFlight {
         let token: UUID
         let plan: HostUpgradePlan
@@ -347,9 +368,21 @@ public actor PersistentTerminalHost: TerminalHost {
 
     public init(local: LocalTerminalHost, store: SessionStore, generation: UUID = UUID(), launchPreferences: PreferencesStore? = nil,
                 policy: ManagedHostPolicy? = nil, allowsUnmanagedSurfaces: Bool = true,
-                recoveryValidator: @escaping @Sendable (OpenCodeResumeContext, OpenCodeConfigurationReference?) async throws -> Void = PersistentTerminalHost.validateNativeRecovery) throws {
+                recoveryValidator: @escaping @Sendable (OpenCodeResumeContext, OpenCodeConfigurationReference?) async throws -> Void = PersistentTerminalHost.validateNativeRecovery,
+                agentLaunchAdapter: AgentClaudeLaunchAdapter? = nil,
+                agentControlPerformer: AgentControlPerformer? = nil,
+                agentSocketURL: URL? = nil,
+                agentHelperExecutable: URL? = nil,
+                agentCredentialGenerator: @escaping @Sendable () -> String = AgentOrchestrationRuntime.generateCredential,
+                agentNow: @escaping @Sendable () -> Date = { Date() }) throws {
         self.launchPreferences = launchPreferences
         self.recoveryValidator = recoveryValidator
+        self.agentLaunchAdapter = agentLaunchAdapter
+        self.agentControlPerformer = agentControlPerformer
+        self.agentSocketURL = agentSocketURL
+        self.agentHelperExecutable = agentHelperExecutable
+        self.agentCredentialGenerator = agentCredentialGenerator
+        self.agentNow = agentNow
         self.local = local; self.store = store; self.generation = generation; hostID = store.hostID
         self.policy = policy
         self.allowsUnmanagedSurfaces = allowsUnmanagedSurfaces
@@ -360,6 +393,16 @@ public actor PersistentTerminalHost: TerminalHost {
         #endif
         try store.reconcile(generation: generation)
         lastCatalogue = try store.page().map(\.terminal)
+        // A new Host generation never accepts a credential minted by the prior
+        // owner. Unresolved rows keep their identity; the restored main receives
+        // a fresh token at its next launch.
+        if store.supportsAgentOrchestration {
+            for family in try store.agentFamilies() where family.hostGeneration != generation {
+                let hash = try AgentOrchestrationRuntime.credentialHash(agentCredentialGenerator())
+                try store.rotateAgentCredential(mainID: family.mainID, hash: hash,
+                                                generation: generation, at: agentNow())
+            }
+        }
     }
 
     deinit { observation?.cancel() }
@@ -378,6 +421,15 @@ public actor PersistentTerminalHost: TerminalHost {
     /// and its final exact-attempt recheck. It is inert unless a test installs it.
     func setManagedRemotePreviewBarrierForTesting(_ barrier: (@Sendable () async throws -> Void)?) {
         managedRemotePreviewBarrier = barrier
+    }
+
+    /// Controlled seam between a managed child's durable record publication and
+    /// the spawn settlement that used to attach its role. It is inert unless a
+    /// test installs it.
+    func setAgentChildPublicationBarrierForTesting(
+        _ barrier: (@Sendable (SessionRecordID) async throws -> Void)?
+    ) {
+        agentChildPublicationBarrier = barrier
     }
 
     /// Controlled interleaving seam between managed ownership validation and the
@@ -609,7 +661,8 @@ public actor PersistentTerminalHost: TerminalHost {
         }
     }
 
-    private func managedCreate(_ requested: TerminalLaunchSpec, operationID: UUID) async throws -> TerminalSession {
+    func managedCreate(_ requested: TerminalLaunchSpec, operationID: UUID,
+                               agentLaunch: HostAgentLaunch? = nil) async throws -> TerminalSession {
         guard let policy else { return try await spawn(requested, replacing: nil, reserved: nil) }
         let intent = try SessionStore.operationIntent(for: requested)
         if let existing = try store.operation(id: operationID) {
@@ -699,7 +752,8 @@ public actor PersistentTerminalHost: TerminalHost {
             throw error
         }
         return try await spawn(requested, replacing: nil,
-                               reserved: (recordID, terminalID, operationID))
+                               reserved: (recordID, terminalID, operationID),
+                               agentLaunch: agentLaunch)
     }
 
     /// The durable catalogue record was written before local process creation.
@@ -738,7 +792,7 @@ public actor PersistentTerminalHost: TerminalHost {
 
     func spawn(_ requested: TerminalLaunchSpec, replacing old: RetainedSession?,
                reserved: (recordID: SessionRecordID, terminalID: TerminalSessionID, operationID: UUID)? = nil,
-               pinned: UUID? = nil) async throws -> TerminalSession {
+               pinned: UUID? = nil, agentLaunch: HostAgentLaunch? = nil) async throws -> TerminalSession {
         guard !stopped else { throw HostFailureDiagnostics.notRunning("create.stopped", generation: generation, stopped: stopped) }
         await local.setProcessEndObserver { [weak self, processEndObservations] final, stamp, observed in
             processEndObservations.schedule { [weak self] in
@@ -764,7 +818,14 @@ public actor PersistentTerminalHost: TerminalHost {
         let creationRevision = record.revision
         let created: TerminalSession
         do {
-            created = try await local.create(spec, id: id, pinned: pinned)
+            if let agentLaunch {
+                guard let agentLaunchAdapter else {
+                    throw AgentOrchestrationError.unsupported
+                }
+                created = try await agentLaunchAdapter(spec, id, agentLaunch.orchestration)
+            } else {
+                created = try await local.create(spec, id: id, pinned: pinned)
+            }
         } catch {
             pendingInitialPublication.remove(id)
             deferredFinalizations.removeValue(forKey: id)
@@ -819,7 +880,8 @@ public actor PersistentTerminalHost: TerminalHost {
     }
 
     func persist(_ record: RetainedSession,
-                 processEndObserved: Bool = false) throws {
+                 processEndObserved: Bool = false,
+                 reconcileAgentPermissions: Bool = false) throws {
         var safe = record
         // OSC titles may contain a shell command. Only explicit custom names are durable.
         safe.terminal.title = safe.terminal.harness.launchCommand ?? "Shell"
@@ -828,7 +890,17 @@ public actor PersistentTerminalHost: TerminalHost {
         safe.terminal.openCodeAttention = nil
         // Attention text may include a tool command or provider error; keep only its sequence/status.
         safe.terminal.activity?.status.attention = nil
-        try store.save(safe, processEndObserved: processEndObserved)
+        if reconcileAgentPermissions, store.supportsAgentOrchestration,
+           let attention = record.terminal.openCodeAttention,
+           let tabs = record.terminal.openCodeNativeTabs,
+           try store.agentChildMain(record.id) != nil {
+            try store.agentTransaction {
+                try store.save(safe, processEndObserved: processEndObserved)
+                try store.recordAgentPermissionProjection(record, attention: attention, tabs: tabs)
+            }
+        } else {
+            try store.save(safe, processEndObserved: processEndObserved)
+        }
     }
 
     /// The managed operation table stores only catalogue identity/metadata; never
@@ -974,6 +1046,15 @@ public actor PersistentTerminalHost: TerminalHost {
         if stale { facts = preservingSourceEndFacts(in: facts, from: record.terminal) }
         var next = projected(facts, previous: record.terminal)
         if stale { next = preservingSourceEndFacts(in: next, from: record.terminal) }
+        let latestReport = known[terminalID]?.terminal.openCodeNativeTabs
+        let currentReport = next.openCodeNativeTabs
+        let olderReport = latestReport.map { latest in
+            currentReport.map { $0.bridgeID != latest.bridgeID || $0.reportSequence < latest.reportSequence } ?? true
+        } ?? false
+        if olderReport, next.process.isLive {
+            next.openCodeNativeTabs = latestReport
+            next.openCodeAttention = known[terminalID]?.terminal.openCodeAttention
+        }
         if pendingSurfacePublications.contains(record.id), pendingInitialPublication.contains(terminalID), next.process.isLive {
             // Local observations are not the replacement's final service authorization.
             next.process = record.terminal.process
@@ -984,7 +1065,8 @@ public actor PersistentTerminalHost: TerminalHost {
         record.terminal = next
         record.revision += 1
         do {
-            try persist(record, processEndObserved: observation.processEndObserved)
+            try persist(record, processEndObserved: observation.processEndObserved,
+                        reconcileAgentPermissions: !stale && !olderReport && record.generation == generation)
         } catch {
             record.terminal.retentionWarning = "Recovery information could not be saved"
             known[terminalID] = record
@@ -1809,7 +1891,9 @@ public actor PersistentTerminalHost: TerminalHost {
         #endif
         // Join every owned create/recover/switch. A cancelled switch removes its
         // provisional lease and PTY before this actor stops the local owner.
-        let pending = Array(operations.values) + createOperations.values.map(\.task) + conversationCreateOperations.values.map(\.task)
+        let pending = Array(operations.values) + createOperations.values.map(\.task)
+            + conversationCreateOperations.values.map(\.task)
+            + Array(agentCreateOperations.values)
         for task in pending { task.cancel() }
         for task in pending { _ = await task.result }
         // A catalogue-read reconciliation may still be finishing the completion
@@ -1828,6 +1912,8 @@ public actor PersistentTerminalHost: TerminalHost {
         operations.removeAll()
         createOperations.removeAll()
         conversationCreateOperations.removeAll()
+        agentCreateOperations.removeAll()
+        agentCreateOperationDates.removeAll()
         operationDates.removeAll()
         operationRecords.removeAll()
         operationRequests.removeAll()
@@ -1915,9 +2001,29 @@ public actor PersistentTerminalHost: TerminalHost {
     func answerClaudePermission(_ requestID: UUID, decision: ClaudePermissionDecision,
                                 watch: ClaudePermissionWatch) async throws {
         try await local.answerClaudePermission(requestID, decision: decision, watch: watch)
+        // Direct GUI approval is exempt from takeover. It still resolves the
+        // exact hard-gate notice for this child request; no optimistic clear.
+        if let record = try store.record(terminalID: watch.terminal),
+           let member = try store.agentMember(recordID: record.id),
+           member.role == .child {
+            try store.resolveAgentPermission(childID: member.recordID,
+                                             requestID: requestID.uuidString,
+                                             resolution: "acknowledged", at: agentNow())
+        }
     }
     #endif
-    public func sendInput(_ bytes: [UInt8], to id: TerminalSessionID) async throws { try await local.sendInput(bytes, to: id) }
+    public func sendInput(_ bytes: [UInt8], to id: TerminalSessionID) async throws {
+        // A direct GUI write to an agent child is a persistent user takeover.
+        // It is committed before the local dispatch and shares this actor's
+        // admission with credential-scoped controls.
+        if let record = try store.record(terminalID: id),
+           let member = try store.agentMember(recordID: record.id),
+           member.role == .child {
+            try store.setAgentTakeover(childID: member.recordID, mainID: member.mainID,
+                                       takeover: true, at: agentNow())
+        }
+        try await local.sendInput(bytes, to: id)
+    }
     public func resize(_ id: TerminalSessionID, columns: Int, rows: Int) async throws { try await local.resize(id, columns: columns, rows: rows) }
     public func preview(_ id: TerminalSessionID, lines: Int) async throws -> [String] { try await local.preview(id, lines: lines) }
     public func setAppearance(_ appearance: TerminalAppearance) async { await local.setAppearance(appearance) }

@@ -759,3 +759,22 @@
 "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting." = "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.";
 "Refresh LAN sharing status" = "Refresh LAN sharing status";
 "Off" = "Off";
+
+/* Host-owned agent orchestration */
+"New Main Session" = "New Main Session";
+"Agent children" = "Agent children";
+"Return to Main" = "Return to Main";
+"Return control to the main agent" = "Return control to the main agent";
+"Latest update" = "Latest update";
+"This Host does not support agent orchestration. Update the background Host before starting a main session." = "This Host does not support agent orchestration. Update the background Host before starting a main session.";
+"Agent orchestration is temporarily unavailable." = "Agent orchestration is temporarily unavailable.";
+"Couldn't start the main agent." = "Couldn't start the main agent.";
+"The child agent terminal is no longer available." = "The child agent terminal is no longer available.";
+"Could not return control to the main agent." = "Could not return control to the main agent.";
+"The main agent session is no longer available." = "The main agent session is no longer available.";
+"Agent needs you" = "Agent needs you";
+"Approval required" = "Approval required";
+"Agent task failed" = "Agent task failed";
+"An agent main asked for your attention." = "An agent main asked for your attention.";
+"An agent child is waiting for approval." = "An agent child is waiting for approval.";
+"An agent child stopped after an unhandled failure." = "An agent child stopped after an unhandled failure.";

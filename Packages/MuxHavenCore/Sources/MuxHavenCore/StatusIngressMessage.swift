@@ -30,4 +30,11 @@ public enum MuxHavenEnvironment {
     public static let terminalRuntime = "MUXHAVEN_RUNTIME"
     /// A harness the integration runs once at startup (launch panel); base64 of a JSON string array.
     public static let startup = "MUXHAVEN_STARTUP"
+    /// The `muxhaven-agent` helper that a Claude Code orchestration main calls.
+    /// Optional: when absent, the prompt resolves `muxhaven-agent` from `PATH`.
+    public static let agent = "MUXHAVEN_AGENT"
+    /// Ephemeral credential for one orchestration main process. Never persisted.
+    public static let agentCredential = "MUXHAVEN_AGENT_CREDENTIAL"
+    /// Absolute filesystem path of the Host listener for one orchestration main.
+    public static let agentSocket = "MUXHAVEN_AGENT_SOCKET"
 }

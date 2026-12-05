@@ -36,6 +36,9 @@ struct ContentView: View {
                 if let notice = model.openCodeSurfaceNotice {
                     NoticeBar(.info, symbol: "info.circle", text: notice)
                 }
+                if let problem = model.agentOrchestrationProblem {
+                    NoticeBar(.warning, symbol: "person.2.slash", text: problem)
+                }
                 switch model.route {
                 case .home:
                     HomeView(model: model)

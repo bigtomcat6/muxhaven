@@ -125,23 +125,17 @@ private struct LegacyAdoptionFixture {
         let key = try HostBuildKey(rawValue: uuid + uuid)
         targetCatalogue = try HostServicePaths.managedCatalogueDirectory(
             namespace: namespace, build: key, base: supportBase)
+        // A compatibility namespace's earlier Host created its target catalogue
+        // with the v2 layout; build that exact shape rather than a surface
+        // catalogue with tables stripped afterwards.
         let store = try SessionStore(directory: targetCatalogue, managed: true,
-                                     namespace: namespace)
+                                     namespace: namespace,
+                                     layout: compatibility ? .compatibility : .surface)
         try store.claimNamespace(namespace)
         target = HostRuntimeRecord(
             key: key, hostID: store.hostID, namespace: namespace,
             bundleRelativePath: "Development/\(namespace)/Runtimes/\(key.rawValue)/MuxHavenHostRuntime.app",
             phase: .ready)
-        if compatibility {
-            // The v2 catalogue has the same base objects and no surface journals.
-            try executeSQLite(targetCatalogue.appendingPathComponent("sessions.sqlite"), """
-                DROP TABLE surface_replacement_attempts;
-                DROP TABLE conversation_stop_intents;
-                DROP TABLE conversation_stop_receipts;
-                DROP TABLE conversation_contexts;
-                PRAGMA user_version=2;
-                """)
-        }
         try await directory.register(target)
         let revision = try await directory.snapshot().revision
         try await directory.activate(

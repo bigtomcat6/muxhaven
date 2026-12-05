@@ -15,7 +15,7 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
 
     private var connectedRuntimeInfo: HostRuntimeInfo? {
         guard let channel, !channel.isClosed, let hello else { return nil }
-        return HostRuntimeInfo(buildIdentity: hello.buildIdentity, hostID: hello.hostID, generation: hello.generation, openCodeLaunchRevision: hello.openCodeLaunchRevision, openCodeTabAttentionRevision: hello.openCodeTabAttentionRevision, openCodeNativeTabsRevision: hello.openCodeNativeTabsRevision, openCodeSharedServiceRevision: hello.openCodeSharedServiceRevision, repositoryRevision: hello.repositoryRevision, worktreeRevision: hello.worktreeRevision, openCodeConversationRevision: hello.openCodeConversationRevision, hostLifecycleRevision: hello.hostLifecycleRevision, recordTransferRevision: hello.recordTransferRevision, maintenanceRevision: hello.maintenanceRevision, surfaceLifecycleRevision: hello.surfaceLifecycleRevision, endAndForgetRevision: hello.endAndForgetRevision, claudeRecoveryRevision: hello.claudeRecoveryRevision, claudePermissionRevision: hello.claudePermissionRevision, agentMessagingRevision: hello.agentMessagingRevision, openCodeAutomationsRevision: hello.openCodeAutomationsRevision,
+        return HostRuntimeInfo(buildIdentity: hello.buildIdentity, hostID: hello.hostID, generation: hello.generation, openCodeLaunchRevision: hello.openCodeLaunchRevision, openCodeTabAttentionRevision: hello.openCodeTabAttentionRevision, openCodeNativeTabsRevision: hello.openCodeNativeTabsRevision, openCodeSharedServiceRevision: hello.openCodeSharedServiceRevision, repositoryRevision: hello.repositoryRevision, worktreeRevision: hello.worktreeRevision, openCodeConversationRevision: hello.openCodeConversationRevision, hostLifecycleRevision: hello.hostLifecycleRevision, recordTransferRevision: hello.recordTransferRevision, maintenanceRevision: hello.maintenanceRevision, surfaceLifecycleRevision: hello.surfaceLifecycleRevision, endAndForgetRevision: hello.endAndForgetRevision, claudeRecoveryRevision: hello.claudeRecoveryRevision, claudePermissionRevision: hello.claudePermissionRevision, agentOrchestrationRevision: hello.agentOrchestrationRevision, agentMessagingRevision: hello.agentMessagingRevision, openCodeAutomationsRevision: hello.openCodeAutomationsRevision,
             pinnedAutomationDraftRevision: hello.pinnedAutomationDraftRevision,
             deviceAccessRevision: hello.deviceAccessRevision,
             deviceAccessAdministrationRevision: hello.deviceAccessAdministrationRevision)
@@ -308,11 +308,12 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
         let channel = try await connected()
         let requestGeneration = generation
         switch operation {
-        case .create, .recover, .createConversation:
+        case .create, .recover, .createConversation, .createAgentMain:
             guard !maintenance else { throw TerminalHostError.launchFailed("The background Host is being updated; retry when the update finishes") }
         default: break
         }
         try hello?.validateDiscovery(operation)
+        try hello?.validateAgentOrchestration(operation)
         let needsOpenCode: Bool
         var needsConversation = false
         var requiresConversationVersion = false
@@ -581,6 +582,45 @@ public actor RemoteTerminalHost: TerminalHost, HostLifecyclePeer, RemoteControlA
         let response = try await request(.create(spec))
         guard case .session(let session) = response.body else { throw HostFailureDiagnostics.notRunning("create.response", role: .client, request: response.id, generation: generation) }
         return session
+    }
+
+    // MARK: - Local agent orchestration
+
+    /// These operations stay on the local same-UID Host RPC. They are never
+    /// forwarded to SSH observation or remote-control surfaces.
+    private func agentRequest(_ operation: HostRequest.Operation, id: UUID) async throws -> HostResponse {
+        let response = try await request(operation, id: id)
+        if case .agentFailure(let error) = response.body { throw error }
+        return response
+    }
+
+    public func createAgentMain(_ request: AgentMainLaunchRequest, operationID: UUID) async throws -> TerminalSession {
+        let response = try await agentRequest(
+            .createAgentMain(request, HostRuntimeInfo.currentAgentOrchestrationRevision), id: operationID)
+        guard case .session(let session) = response.body else {
+            throw AgentOrchestrationError.unavailable
+        }
+        return session
+    }
+
+    public func agentCommand(_ command: AgentCommand, credential: String,
+                             operationID: UUID) async throws -> AgentCommandReply {
+        let response = try await agentRequest(
+            .agentCommand(command, credential, HostRuntimeInfo.currentAgentOrchestrationRevision),
+            id: operationID)
+        guard case .agentCommand(let reply) = response.body else {
+            throw AgentOrchestrationError.unavailable
+        }
+        return reply
+    }
+
+    public func agentUI(_ request: AgentUIRequest) async throws -> AgentFamilySnapshot {
+        let response = try await agentRequest(
+            .agentUI(request, HostRuntimeInfo.currentAgentOrchestrationRevision), id: UUID())
+        guard case .agentFamily(let snapshot) = response.body else {
+            throw AgentOrchestrationError.unavailable
+        }
+        return snapshot
     }
 
     private struct ConversationContext {

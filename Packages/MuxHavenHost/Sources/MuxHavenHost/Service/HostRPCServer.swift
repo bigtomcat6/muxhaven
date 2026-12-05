@@ -209,6 +209,9 @@ private actor HostRPCEngine {
     private let host: PersistentTerminalHost
     private let attachConversation: @Sendable (TerminalSessionID) async throws -> OpenCodeConversationAttachment
     private let buildIdentity: RuntimeBuildIdentity
+    /// Advertised only by a production Host that explicitly adopts the agent
+    /// orchestration capability; the `TerminalHost` defaults never opt in.
+    private let agentOrchestrationRevision: Int?
     private let onIdleStop: @Sendable () -> Void
     private let access: HostAccessCoordinator
     private let deviceAccessEnabled: Bool
@@ -239,6 +242,7 @@ private actor HostRPCEngine {
         self.access = host.accessCoordinator
         self.deviceAccessEnabled = deviceAccessEnabled
         self.buildIdentity = buildIdentity
+        self.agentOrchestrationRevision = host.agentOrchestrationRevision
     }
 
     func add(_ connection: HostSocketConnection, peer: HostPeer,
@@ -405,6 +409,7 @@ private actor HostRPCEngine {
                                       endAndForgetRevision: runtime?.endAndForgetRevision,
                                       claudeRecoveryRevision: runtime?.claudeRecoveryRevision,
                                       claudePermissionRevision: runtime?.claudePermissionRevision,
+                                      agentOrchestrationRevision: agentOrchestrationRevision,
                                       agentMessagingRevision: runtime?.agentMessagingRevision,
                                       openCodeAutomationsRevision: runtime?.openCodeAutomationsRevision,
                                       pinnedAutomationDraftRevision: runtime?.pinnedAutomationDraftRevision,
@@ -419,6 +424,11 @@ private actor HostRPCEngine {
             }
             guard client.hello, request.generation == host.generation else { throw TerminalHostError.launchFailed("The background Host generation changed; reconnect before continuing") }
             guard abs(request.issuedAt.timeIntervalSinceNow) <= 120 else { throw TerminalHostError.launchFailed("The Host request expired; review it again") }
+            if request.operation.requiresAgentOrchestration {
+                guard agentOrchestrationRevision == HostRuntimeInfo.currentAgentOrchestrationRevision else {
+                    throw AgentOrchestrationError.unsupported
+                }
+            }
             if request.operation.requiresSurfaceLifecycle {
                 guard host.allowsSurfaceOperations else {
                     throw TerminalHostError.launchFailed(HostLifecycleIssue.unsupported.rawValue)
@@ -516,6 +526,36 @@ private actor HostRPCEngine {
                     // task. Nonmanaged cache behavior remains unchanged.
                     if host.policy != nil { creates.removeValue(forKey: request.id) }
                     throw error
+                }
+            case .createAgentMain(let launch, let revision):
+                guard revision == HostRuntimeInfo.currentAgentOrchestrationRevision else {
+                    throw AgentOrchestrationError.unsupported
+                }
+                do {
+                    let session = try await host.createAgentMain(launch, operationID: request.id)
+                    reply(.session(session), to: client, request: request.id)
+                } catch let error as AgentOrchestrationError {
+                    reply(.agentFailure(error), to: client, request: request.id)
+                }
+            case .agentCommand(let command, let credential, let revision):
+                guard revision == HostRuntimeInfo.currentAgentOrchestrationRevision else {
+                    throw AgentOrchestrationError.unsupported
+                }
+                do {
+                    let replyValue = try await host.agentCommand(command, credential: credential, operationID: request.id)
+                    reply(.agentCommand(replyValue), to: client, request: request.id, snapshot: true)
+                } catch let error as AgentOrchestrationError {
+                    reply(.agentFailure(error), to: client, request: request.id)
+                }
+            case .agentUI(let uiRequest, let revision):
+                guard revision == HostRuntimeInfo.currentAgentOrchestrationRevision else {
+                    throw AgentOrchestrationError.unsupported
+                }
+                do {
+                    let snapshot = try await host.agentUI(uiRequest)
+                    reply(.agentFamily(snapshot), to: client, request: request.id, snapshot: true)
+                } catch let error as AgentOrchestrationError {
+                    reply(.agentFailure(error), to: client, request: request.id)
                 }
             case .createConversation(let payload):
                 reply(.session(try await host.createConversation(payload, operationID: request.id)), to: client, request: request.id)
@@ -832,6 +872,12 @@ private actor HostRPCEngine {
             }
             if case .watchClaudePermission = request.operation, let permissionWatch {
                 _ = client.permissionWatches.retire { $0 == request.id && $1 === permissionWatch }
+            }
+            // Typed local orchestration failures must stay distinguishable from
+            // notRunning: a timeout is not success and an older Host is not a crash.
+            if let agentError = error as? AgentOrchestrationError {
+                reply(.agentFailure(agentError), to: client, request: request.id)
+                return
             }
             if request.operation.isWorktreeMutation {
                 // The failure reply must not become visible while this request still owns

@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[3]
 ARTIFACT_HELPER = ROOT / "scripts/release/artifact.py"
 RELEASE_PACKAGE = ROOT / "scripts/release/package-dmg.sh"
 ASSEMBLER = ROOT / "scripts/app/assemble-host-runtime.sh"
+STAGER = ROOT / "scripts/app/stage-ingress-bundle.sh"
 RELEASE_PROJECT = ROOT / "release/project.yml"
 DESKTOP_INFO = ROOT / "scripts/app/Info.plist"
 RUNTIME_INFO = ROOT / "scripts/app/HostRuntime-Info.plist"
@@ -72,15 +73,23 @@ def runtime_relative(*parts):
 class PackagingFixture:
     """Assemble a support app through the production assembler."""
 
-    def __init__(self, test, root):
+    def __init__(self, test, root, *, ingress_layout="native"):
         self.test = test
         self.root = Path(root)
         self.products = self.root / "products"
         self.products.mkdir()
-        for name in ("muxhaven-host", "muxhaven-hook"):
+        for name in ("muxhaven-host", "muxhaven-hook", "muxhaven-agent"):
             path = self.products / name
             path.write_bytes(b"synthetic release product; never executed\n")
             path.chmod(0o700)
+        if ingress_layout == "flat":
+            ingress = self.products / "MuxHaven_MuxHavenIngress.bundle"
+            ingress.mkdir()
+            (ingress / "ClaudeAgentOrchestrationPrompt.md").write_text("synthetic prompt\n")
+        else:
+            ingress = self.products / "MuxHaven_MuxHavenIngress.bundle/Contents/Resources"
+            ingress.mkdir(parents=True)
+            (ingress / "ClaudeAgentOrchestrationPrompt.md").write_text("synthetic prompt\n")
         self.manifest = self.root / "host-build.json"
         self.manifest.write_text(json.dumps(
             {"schema": 1, "inputsSchema": 1, "key": KEY}) + "\n")
@@ -98,6 +107,82 @@ class PackagingFixture:
         return output
 
 
+class IngressBundleStagingTests(unittest.TestCase):
+    """The product staging step accepts both SwiftPM resource layouts."""
+
+    PROMPT = "ClaudeAgentOrchestrationPrompt.md"
+
+    def setUp(self):
+        if sys.platform != "darwin":
+            self.skipTest("Ingress bundle staging is macOS-only")
+
+    def stage(self, source, destination=None, check=False):
+        command = ["/bin/bash", str(STAGER), "--source", str(source)]
+        if check:
+            command.append("--check")
+        else:
+            command.extend(["--destination", str(destination)])
+        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+    def test_flat_swiftpm_bundle_is_published_native(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "MuxHaven_MuxHavenIngress.bundle"
+            source.mkdir()
+            (source / self.PROMPT).write_text("flat prompt\n")
+            destination = root / "staged.bundle"
+            result = self.stage(source, destination)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prompt = destination / "Contents/Resources" / self.PROMPT
+            self.assertEqual(prompt.read_text(), "flat prompt\n")
+            self.assertFalse((destination / self.PROMPT).exists())
+            self.assertFalse((destination / "Contents/_CodeSignature").exists())
+            self.assertFalse(any(path.is_symlink() for path in destination.rglob("*")))
+            self.assertEqual(self.stage(source, check=True).returncode, 0)
+
+    def test_native_bundle_remains_native(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "MuxHaven_MuxHavenIngress.bundle"
+            (source / "Contents/Resources").mkdir(parents=True)
+            (source / "Contents/Resources" / self.PROMPT).write_text("native prompt\n")
+            (source / "Contents/Info.plist").write_text("synthetic plist\n")
+            (source / "Contents/_CodeSignature").mkdir()
+            (source / "Contents/_CodeSignature/CodeResources").write_text("stale signature\n")
+            destination = root / "staged.bundle"
+            result = self.stage(source, destination)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (destination / "Contents/Resources" / self.PROMPT).read_text(),
+                "native prompt\n")
+            self.assertEqual((destination / "Contents/Info.plist").read_text(),
+                             "synthetic plist\n")
+            self.assertFalse((destination / "Contents/_CodeSignature").exists())
+
+    def test_symlinked_prompt_is_refused_without_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "MuxHaven_MuxHavenIngress.bundle"
+            source.mkdir()
+            target = root / "prompt-target.md"
+            target.write_text("linked prompt\n")
+            (source / self.PROMPT).symlink_to(target)
+            destination = root / "staged.bundle"
+            result = self.stage(source, destination)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr)
+            self.assertFalse(destination.exists())
+
+    def test_missing_prompt_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "MuxHaven_MuxHavenIngress.bundle"
+            source.mkdir()
+            result = self.stage(source, check=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("orchestration prompt", result.stderr)
+
+
 class ArchiveSupportAppTests(unittest.TestCase):
     def make_archive_app(self, root, *, include_runtime):
         app = Path(root) / "MuxHaven.app"
@@ -106,11 +191,13 @@ class ArchiveSupportAppTests(unittest.TestCase):
             "Contents/MacOS/MuxHavenMac",
             "Contents/MacOS/muxhaven-host",
             "Contents/Helpers/muxhaven-hook",
+            "Contents/Helpers/muxhaven-agent",
             "Contents/Helpers/muxhaven-observe",
         ]
         runtime_executables = [
             runtime_relative("Contents/MacOS/muxhaven-host"),
             runtime_relative("Contents/Helpers/muxhaven-hook"),
+            runtime_relative("Contents/Helpers/muxhaven-agent"),
         ]
         for relative in executables + (runtime_executables if include_runtime else []):
             path = app / relative
@@ -118,6 +205,10 @@ class ArchiveSupportAppTests(unittest.TestCase):
             path.write_bytes(b"Mach-O fixture inspected only through fake Apple tools\n")
         resources = app / "Contents/Resources"
         resources.mkdir(parents=True)
+        prompt = (resources / "MuxHaven_MuxHavenIngress.bundle/Contents/Resources" /
+                  "ClaudeAgentOrchestrationPrompt.md")
+        prompt.parent.mkdir(parents=True)
+        prompt.write_text("fixture prompt\n")
         (resources / "AppIcon.icns").write_bytes(b"icns fixture")
         (resources / "MuxHaven_MuxHavenMac.bundle").mkdir()
         receipt = {"schema": 2, "repository": "bigtomcat6/muxhaven",
@@ -152,6 +243,10 @@ class ArchiveSupportAppTests(unittest.TestCase):
             (runtime / "Contents/Resources").mkdir(parents=True)
             (runtime / "Contents/Resources/host-build.json").write_text(
                 json.dumps({"schema": 1, "inputsSchema": 1, "key": KEY}))
+            runtime_prompt = (runtime / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle" /
+                              "Contents/Resources/ClaudeAgentOrchestrationPrompt.md")
+            runtime_prompt.parent.mkdir(parents=True)
+            runtime_prompt.write_text("fixture prompt\n")
             runtime_agents = runtime / "Contents/Library/LaunchAgents"
             runtime_agents.mkdir(parents=True)
             (runtime_agents / (PRODUCTION_NAMESPACE + ".host." + KEY + ".plist")).write_bytes(
@@ -164,9 +259,12 @@ class ArchiveSupportAppTests(unittest.TestCase):
 
     def inspect(self, module, app):
         mux = ["Contents/MacOS/MuxHavenMac", "Contents/MacOS/muxhaven-host",
-               "Contents/Helpers/muxhaven-hook", "Contents/Helpers/muxhaven-observe"]
+               "Contents/Helpers/muxhaven-hook",
+               "Contents/Helpers/muxhaven-agent",
+               "Contents/Helpers/muxhaven-observe"]
         runtime = [runtime_relative("Contents/MacOS/muxhaven-host"),
-                   runtime_relative("Contents/Helpers/muxhaven-hook")]
+                   runtime_relative("Contents/Helpers/muxhaven-hook"),
+                   runtime_relative("Contents/Helpers/muxhaven-agent")]
         expected = {str(app / relative) for relative in mux + runtime}
 
         def apple_tool(*arguments):
@@ -189,7 +287,7 @@ class ArchiveSupportAppTests(unittest.TestCase):
         module = load_artifact_helper()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            # A desktop-only archive must not be accepted: the desktop's four
+            # A desktop-only archive must not be accepted: the desktop's five
             # Mach-O members are not the complete distribution shape.
             desktop_only = self.make_archive_app(root / "desktop-only",
                                                  include_runtime=False)
@@ -199,7 +297,7 @@ class ArchiveSupportAppTests(unittest.TestCase):
 
             complete = self.make_archive_app(root / "complete", include_runtime=True)
             # The production validator must also accept the real nested support
-            # app: six Mach-O members, its own manifest and build-qualified IDs.
+            # app: eight Mach-O members, its own manifest and build-qualified IDs.
             try:
                 self.inspect(module, complete)
             except module.ReleaseError as error:
@@ -221,6 +319,25 @@ class ArchiveSupportAppTests(unittest.TestCase):
             (app / "Contents/Helpers/muxhaven-observe").unlink()
             with self.assertRaisesRegex(module.ReleaseError, "missing a required app helper"):
                 self.inspect(module, app)
+
+    def test_archive_requires_agent_helper_and_ingress_prompt(self):
+        module = load_artifact_helper()
+        for relative, message in (
+            ("Contents/Helpers/muxhaven-agent",
+             "missing a required app helper"),
+            ("Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/"
+             "ClaudeAgentOrchestrationPrompt.md", "missing a required app helper"),
+            (runtime_relative("Contents/Helpers/muxhaven-agent"),
+             "missing its Host, hook, agent helper, or prompt"),
+            (runtime_relative("Contents/Resources/MuxHaven_MuxHavenIngress.bundle/"
+                              "Contents/Resources/ClaudeAgentOrchestrationPrompt.md"),
+             "missing its Host, hook, agent helper, or prompt"),
+        ):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                app = self.make_archive_app(Path(temporary), include_runtime=True)
+                (app / relative).unlink()
+                with self.assertRaisesRegex(module.ReleaseError, message):
+                    self.inspect(module, app)
 
 
 class HostManifestIndependenceTests(unittest.TestCase):
@@ -280,6 +397,22 @@ class HostManifestIndependenceTests(unittest.TestCase):
                       "release build phase does not pass normalized Host settings")
         self.assertIn("--namespace org.muxhaven.local.app", phase,
                       "release build phase does not bind the distribution namespace")
+
+    def test_assembler_accepts_flat_swiftpm_ingress_bundle(self):
+        if sys.platform != "darwin":
+            self.skipTest("support-app assembly is macOS-only")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = PackagingFixture(self, root, ingress_layout="flat")
+            output = fixture.assemble(
+                root / "Runtimes" / KEY / RUNTIME_BUNDLE, PRODUCTION_NAMESPACE)
+            bundle = output / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle"
+            prompt = bundle / "Contents/Resources/ClaudeAgentOrchestrationPrompt.md"
+            self.assertEqual(prompt.read_text(), "synthetic prompt\n")
+            self.assertFalse((bundle / "ClaudeAgentOrchestrationPrompt.md").exists())
+            self.assertEqual(prompt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(bundle.stat().st_mode & 0o777, 0o700)
 
 
 class SigningAndStagingTests(unittest.TestCase):
@@ -442,15 +575,26 @@ exit 0
             "Contents/MacOS/MuxHavenMac",
             "Contents/MacOS/muxhaven-host",
             "Contents/Helpers/muxhaven-hook",
+            "Contents/Helpers/muxhaven-agent",
             "Contents/Helpers/muxhaven-observe",
             runtime_relative("Contents/MacOS/muxhaven-host"),
             runtime_relative("Contents/Helpers/muxhaven-hook"),
+            runtime_relative("Contents/Helpers/muxhaven-agent"),
         ]:
             path = app / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fixture executable; fake codesign only\n")
         resources = app / "Contents/Resources"
         resources.mkdir(parents=True)
+        desktop_prompt = (resources / "MuxHaven_MuxHavenIngress.bundle/Contents/Resources" /
+                          "ClaudeAgentOrchestrationPrompt.md")
+        desktop_prompt.parent.mkdir(parents=True)
+        desktop_prompt.write_text("fixture prompt\n")
+        runtime_resources = app / runtime_relative("Contents/Resources")
+        runtime_prompt = (runtime_resources / "MuxHaven_MuxHavenIngress.bundle/Contents/Resources" /
+                          "ClaudeAgentOrchestrationPrompt.md")
+        runtime_prompt.parent.mkdir(parents=True)
+        runtime_prompt.write_text("fixture prompt\n")
         (resources / "AppIcon.icns").write_bytes(b"icns fixture")
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": PRODUCTION_NAMESPACE,
@@ -483,21 +627,26 @@ exit 0
         self.assertEqual(len(apps), 1, f"desktop app was not signed exactly once: {signed}")
         app_root = apps[0]
         legacy_hook = app_root / "Contents/Helpers/muxhaven-hook"
+        legacy_agent = app_root / "Contents/Helpers/muxhaven-agent"
         legacy_host = app_root / "Contents/MacOS/muxhaven-host"
         observer = app_root / "Contents/Helpers/muxhaven-observe"
         self.assertEqual(signed.count(observer), 1, "observation helper must be Developer ID signed exactly once")
         support = app_root / "Contents/Helpers" / RUNTIME_BUNDLE
         support_hook = support / "Contents/Helpers/muxhaven-hook"
+        support_agent = support / "Contents/Helpers/muxhaven-agent"
         support_host = support / "Contents/MacOS/muxhaven-host"
 
         for path, label in ((support, "support app"),
                             (support_hook, "support hook"),
+                            (support_agent, "support agent helper"),
                             (support_host, "support Host")):
             self.assertIn(path, signed, f"nested {label} was never signed")
         order = {path: index for index, path in enumerate(signed)}
         self.assertLess(order[observer], order[app_root])
         self.assertLess(order[legacy_hook], order[legacy_host])
+        self.assertLess(order[legacy_agent], order[legacy_host])
         self.assertLess(order[support_hook], order[support_host])
+        self.assertLess(order[support_agent], order[support_host])
         self.assertLess(order[support_host], order[support])
         self.assertLess(order[legacy_host], order[support])
         self.assertLess(order[support], order[app_root])
@@ -518,11 +667,15 @@ exit 0
             staged = fixture.assemble(
                 root / "Runtimes" / KEY / RUNTIME_BUNDLE, PRODUCTION_NAMESPACE)
             hook = staged / "Contents/Helpers/muxhaven-hook"
+            agent = staged / "Contents/Helpers/muxhaven-agent"
             host = staged / "Contents/MacOS/muxhaven-host"
             self.assertTrue(hook.is_file())
+            self.assertTrue(agent.is_file())
             self.assertTrue(host.is_file())
             self.assertEqual(hook.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(agent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(host.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((staged / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md").is_file())
             # The helper layout is the same one HookExecutableLocator derives
             # for an executable under Contents/MacOS; helpers are never flattened.
             self.assertFalse((staged / "Contents/muxhaven-hook").exists())
@@ -552,7 +705,7 @@ exit 0
 
 
 class XcodeSupportPhaseTests(unittest.TestCase):
-    """Execute the production post-build phase with Xcode's distinct roots.
+    """Execute the checked-in post-build phase with Xcode's distinct roots.
 
     The toolchain/SwiftPM metadata readers, observer binary inspection and
     Apple ``codesign`` boundary are doubled. Both assembly scripts and the
@@ -587,8 +740,8 @@ import sys
 assert sys.argv[2:] == ["--minimum-os", "26.0"]
 assert pathlib.Path(sys.argv[1]).read_bytes() == b"synthetic staged observer\\n"
 ''')
-        for name in ("assemble-host-runtime.sh", "HostRuntime-Info.plist",
-                     "MuxHavenHost.plist"):
+        for name in ("assemble-host-runtime.sh", "stage-ingress-bundle.sh",
+                     "HostRuntime-Info.plist", "MuxHavenHost.plist"):
             shutil.copy2(ROOT / "scripts/app" / name, scripts / name)
         # These two readers normally evaluate the real toolchain and SwiftPM
         # graph. Fixture copies keep those external build-system queries out
@@ -627,8 +780,10 @@ output.write_text(json.dumps(
         uninstalled.mkdir(parents=True)
         host_product = b"#!/bin/sh\n# built Host product\nexit 0\n"
         hook_product = b"#!/bin/sh\n# built hook product\nexit 0\n"
+        agent_product = b"#!/bin/sh\n# built agent helper product\nexit 0\n"
         for name, body in (("muxhaven-host", host_product),
-                           ("muxhaven-hook", hook_product)):
+                           ("muxhaven-hook", hook_product),
+                           ("muxhaven-agent", agent_product)):
             path = (uninstalled if archive_symlinks else products) / name
             path.write_bytes(body)
             path.chmod(0o755)
@@ -641,12 +796,19 @@ output.write_text(json.dumps(
         (contents / "Helpers").mkdir()
         embedded_host = contents / "MacOS/muxhaven-host"
         embedded_hook = contents / "Helpers/muxhaven-hook"
+        embedded_agent = contents / "Helpers/muxhaven-agent"
         embedded_host.write_bytes(
             b"#!/bin/sh\n# embedded desktop Host copy\nexit 0\n")
         embedded_hook.write_bytes(
             b"#!/bin/sh\n# embedded desktop hook copy\nexit 0\n")
+        embedded_agent.write_bytes(
+            b"#!/bin/sh\n# embedded desktop agent helper copy\nexit 0\n")
         embedded_host.chmod(0o755)
         embedded_hook.chmod(0o755)
+        embedded_agent.chmod(0o755)
+        ingress_bundle = contents / "Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources"
+        ingress_bundle.mkdir(parents=True)
+        (ingress_bundle / "ClaudeAgentOrchestrationPrompt.md").write_text("fixture prompt\n")
 
         temporary = root / "target-temp"
         temporary.mkdir()
@@ -683,6 +845,7 @@ function /usr/bin/codesign() {
             if [ "$deep" = 1 ]; then
                 test -f "$last/Contents/MacOS/muxhaven-host.sealed" || return 1
                 test -f "$last/Contents/Helpers/muxhaven-hook.sealed" || return 1
+                test -f "$last/Contents/Helpers/muxhaven-agent.sealed" || return 1
             fi
         else
             test -f "$last.sealed" || return 1
@@ -719,6 +882,7 @@ function /usr/bin/codesign() {
             "artifact": artifact,
             "host": embedded_host.read_bytes(),
             "hook": embedded_hook.read_bytes(),
+            "agent": embedded_agent.read_bytes(),
             "products": products,
             "temporary": temporary,
         }
@@ -728,9 +892,16 @@ function /usr/bin/codesign() {
         return fixture, self.run_fixture(fixture)
 
     def run_fixture(self, fixture):
+        project = self.PHASE.parent / "MuxHaven.xcodeproj/project.pbxproj"
+        xml = subprocess.check_output(
+            ["/usr/bin/plutil", "-convert", "xml1", "-o", "-", str(project)], timeout=10)
+        objects = plistlib.loads(xml)["objects"]
+        app, = (target for target in objects.values()
+                if target["isa"] == "PBXNativeTarget" and target["name"] == "MuxHaven")
+        phase, = (objects[identity] for identity in app["buildPhases"]
+                  if objects[identity].get("name") == "Assemble Host support app and pinned observation helper")
         return subprocess.run(
-            ["/bin/bash", str(Path(fixture["env"]["SRCROOT"]) /
-                              "assemble-support-app.sh")],
+            [phase["shellPath"], "-c", phase["shellScript"]],
             capture_output=True, text=True, timeout=120, env=fixture["env"])
 
     def codesign_calls(self, fixture):
@@ -768,15 +939,20 @@ function /usr/bin/codesign() {
             support = fixture["support"]
             host = support / "Contents/MacOS/muxhaven-host"
             hook = support / "Contents/Helpers/muxhaven-hook"
+            agent = support / "Contents/Helpers/muxhaven-agent"
             self.assertEqual(host.read_bytes(), fixture["host"],
                              "support Host did not come from the embedded copy")
             self.assertEqual(hook.read_bytes(), fixture["hook"],
                              "support hook did not come from the embedded copy")
+            self.assertEqual(agent.read_bytes(), fixture["agent"],
+                             "support agent helper did not come from the embedded copy")
             self.assertNotEqual(
                 host.read_bytes(), (fixture["products"] / "muxhaven-host").read_bytes(),
                 "support Host was sourced from the unembedded product")
             self.assertEqual(host.stat().st_mode & 0o777, 0o700)
             self.assertEqual(hook.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(agent.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((support / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md").is_file())
             self.assertEqual(fixture["observer"].read_bytes(), fixture["artifact"].read_bytes())
             self.assertFalse((support / "Contents/Helpers/muxhaven-observe").exists())
             self.assertIn("Assembled %s" % support, result.stdout)
@@ -792,7 +968,7 @@ function /usr/bin/codesign() {
                 Path(temporary), signing_allowed="YES",
                 identity="FAKE-CODE-SIGN-IDENTITY", archive_symlinks=True)
             products = [fixture["products"] / name
-                        for name in ("muxhaven-host", "muxhaven-hook")]
+                        for name in ("muxhaven-host", "muxhaven-hook", "muxhaven-agent")]
             before = [(self.file_state(path), self.file_state(path.resolve()))
                       for path in products]
             result = self.run_fixture(fixture)
@@ -801,19 +977,22 @@ function /usr/bin/codesign() {
             support = fixture["support"]
             host = support / "Contents/MacOS/muxhaven-host"
             hook = support / "Contents/Helpers/muxhaven-hook"
+            agent = support / "Contents/Helpers/muxhaven-agent"
             self.assertEqual(host.read_bytes(), fixture["host"])
             self.assertEqual(hook.read_bytes(), fixture["hook"])
+            self.assertEqual(agent.read_bytes(), fixture["agent"])
             for path, snapshot in zip(products, before):
                 self.assertTrue(path.is_symlink())
                 self.assertEqual(
                     (self.file_state(path), self.file_state(path.resolve())),
                     snapshot, "Archive product link or original target was modified")
                 self.assertNotEqual(path.read_bytes(), fixture[
-                    "host" if path.name == "muxhaven-host" else "hook"])
+                    "host" if path.name == "muxhaven-host" else
+                    "hook" if path.name == "muxhaven-hook" else "agent"])
             calls = self.codesign_calls(fixture)
             signs = [call for call in calls if "--sign" in call]
             self.assertEqual([Path(call[-1]) for call in signs],
-                             [hook, host, support, fixture["observer"]])
+                             [hook, agent, host, support, fixture["observer"]])
             for call in signs:
                 self.assertEqual(call[call.index("--sign") + 1],
                                  "FAKE-CODE-SIGN-IDENTITY")
@@ -833,7 +1012,8 @@ function /usr/bin/codesign() {
             self.skipTest("the production Xcode phase runs on macOS")
         with tempfile.TemporaryDirectory() as temporary:
             for relative in ("Contents/MacOS/muxhaven-host",
-                             "Contents/Helpers/muxhaven-hook"):
+                             "Contents/Helpers/muxhaven-hook",
+                             "Contents/Helpers/muxhaven-agent"):
                 with self.subTest(embedded=relative):
                     fixture = self.make_fixture(
                         Path(temporary) / Path(relative).name,
@@ -860,6 +1040,74 @@ function /usr/bin/codesign() {
                     self.assertEqual(
                         [path.name for path in fixture["temporary"].iterdir()],
                         ["host-support-inputs.foreign"])
+
+    def test_xcode_phase_refuses_symlinked_ingress_contents_before_removing_signature(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self.make_fixture(root, signing_allowed="NO", identity="")
+            bundle = (fixture["desktop"] /
+                      "Contents/Resources/MuxHaven_MuxHavenIngress.bundle")
+            outside = root / "outside-ingress" / "Contents"
+            (outside / "Resources").mkdir(parents=True)
+            (outside / "Resources/ClaudeAgentOrchestrationPrompt.md").write_text(
+                "outside prompt\n")
+            signature = outside / "_CodeSignature/CodeResources"
+            signature.parent.mkdir()
+            signature.write_text("synthetic outside signature\n")
+            before = self.file_state(signature)
+            shutil.rmtree(bundle / "Contents")
+            (bundle / "Contents").symlink_to(outside)
+            result = self.run_fixture(fixture)
+            self.assertNotEqual(result.returncode, 0,
+                                "a symlinked Ingress Contents was accepted")
+            self.assertIn("symlink", result.stderr)
+            self.assertTrue(signature.is_file(),
+                            "refusal removed the outside signature")
+            self.assertEqual(self.file_state(signature), before,
+                             "refusal modified the outside signature")
+            self.assertFalse(fixture["support"].exists())
+            self.assertFalse(fixture["log"].exists() and fixture["log"].read_text())
+            self.assertEqual(
+                [path.name for path in fixture["temporary"].iterdir()],
+                ["host-support-inputs.foreign"])
+
+    def test_xcode_phase_refuses_symlinked_built_ingress_before_desktop_stage(self):
+        if sys.platform != "darwin":
+            self.skipTest("the production Xcode phase runs on macOS")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self.make_fixture(root, signing_allowed="NO", identity="")
+            bundle = (fixture["desktop"] /
+                      "Contents/Resources/MuxHaven_MuxHavenIngress.bundle")
+            shutil.rmtree(bundle)
+            outside = root / "outside-built-ingress" / "Contents"
+            (outside / "Resources").mkdir(parents=True)
+            (outside / "Resources/ClaudeAgentOrchestrationPrompt.md").write_text(
+                "outside prompt\n")
+            signature = outside / "_CodeSignature/CodeResources"
+            signature.parent.mkdir()
+            signature.write_text("synthetic outside signature\n")
+            before = self.file_state(signature)
+            built = (Path(fixture["env"]["BUILT_PRODUCTS_DIR"]) /
+                     "MuxHaven_MuxHavenIngress.bundle")
+            built.mkdir()
+            (built / "Contents").symlink_to(outside)
+            result = self.run_fixture(fixture)
+            self.assertNotEqual(result.returncode, 0,
+                                "a symlinked built Ingress bundle was accepted")
+            self.assertIn("symlink", result.stderr)
+            self.assertTrue(signature.is_file(),
+                            "refusal removed the outside signature")
+            self.assertEqual(self.file_state(signature), before,
+                             "refusal modified the outside signature")
+            self.assertFalse(bundle.exists() or bundle.is_symlink())
+            self.assertFalse(fixture["support"].exists())
+            self.assertFalse(fixture["log"].exists() and fixture["log"].read_text())
+            self.assertEqual(
+                [path.name for path in fixture["temporary"].iterdir()],
+                ["host-support-inputs.foreign"])
 
     def test_xcode_phase_fails_without_staged_observer_even_with_a_stale_copy(self):
         if sys.platform != "darwin":
@@ -889,15 +1137,17 @@ function /usr/bin/codesign() {
                              result.stdout[-4000:] + result.stderr[-4000:])
             support = fixture["support"]
             hook = support / "Contents/Helpers/muxhaven-hook"
+            agent = support / "Contents/Helpers/muxhaven-agent"
             host = support / "Contents/MacOS/muxhaven-host"
             calls = self.codesign_calls(fixture)
             signs = [call for call in calls if "--sign" in call]
             signed = [Path(call[-1]) for call in signs]
             self.assertEqual(
-                [path for path in signed if path in (hook, host, support)],
-                [hook, host, support],
-                f"nested signing order is not hook -> Host -> support: {signed}")
+                [path for path in signed if path in (hook, agent, host, support)],
+                [hook, agent, host, support],
+                f"nested signing order is not hook -> agent helper -> Host -> support: {signed}")
             self.assertTrue((hook.parent / (hook.name + ".sealed")).is_file())
+            self.assertTrue((agent.parent / (agent.name + ".sealed")).is_file())
             self.assertTrue((host.parent / (host.name + ".sealed")).is_file())
             self.assertTrue(
                 (support / "Contents/_CodeSignature/CodeResources").is_file())
@@ -913,7 +1163,7 @@ function /usr/bin/codesign() {
                      if "--sign" in call and call[-1] == str(fixture["desktop"])]
             self.assertEqual(len(outer), 1, f"outer desktop seal count: {outer}")
             outer_index = outer[0]
-            for path in (hook, host, support):
+            for path in (hook, agent, host, support):
                 index = next(index for index, call in enumerate(calls)
                              if "--sign" in call and call[-1] == str(path))
                 self.assertLess(index, outer_index)

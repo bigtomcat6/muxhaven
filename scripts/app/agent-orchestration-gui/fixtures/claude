@@ -1,0 +1,159 @@
+#!/bin/bash
+# SYNTHETIC Claude Code fixture. It is never a real provider and never reads an
+# account. The orchestration main calls MuxHaven's real agent helper; children
+# only expose a deterministic live process for the GUI cards.
+set -u
+umask 077
+
+state=${MUXHAVEN_GUI_STATE:?}
+root=${MUXHAVEN_GUI_ROOT:?}
+children="$state/children"
+mkdir -p "$children"
+tmp="$state/tmp"
+mkdir -p "$tmp"
+export TMPDIR="$tmp"
+
+has_append=0
+for argument in "$@"; do
+    if [ "$argument" = "--append-system-prompt" ]; then
+        has_append=1
+    fi
+done
+
+main_argument_count=$#
+credential_present=0
+socket_present=0
+socket_is_absolute=0
+agent_present=0
+[ -n "${MUXHAVEN_AGENT_CREDENTIAL:-}" ] && credential_present=1
+[ -n "${MUXHAVEN_AGENT_SOCKET:-}" ] && socket_present=1
+[ "${MUXHAVEN_AGENT_SOCKET:-}" != "${MUXHAVEN_AGENT_SOCKET#/}" ] && socket_is_absolute=1
+[ -n "${MUXHAVEN_AGENT:-}" ] && agent_present=1
+
+write_environment() {
+    /usr/bin/python3 - "$state/main.environment.json" "$has_append" \
+        "$credential_present" "$socket_present" "$socket_is_absolute" \
+        "$agent_present" "$main_argument_count" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+append = sys.argv[2] == "1"
+credential = sys.argv[3] == "1"
+socket = sys.argv[4] == "1"
+socket_is_absolute = sys.argv[5] == "1"
+agent = sys.argv[6] == "1"
+argument_count = int(sys.argv[7])
+value = {
+    "hasCredential": credential,
+    "hasSocket": socket,
+    "socketIsAbsolute": socket_is_absolute,
+    "hasAgent": agent,
+    "hasAppendSystemPrompt": append,
+    "argumentCount": argument_count,
+}
+with open(path, "w", encoding="utf-8") as destination:
+    json.dump(value, destination, sort_keys=True)
+    destination.write("\n")
+PY
+}
+
+write_spawn() {
+    local name=$1 start=$2 finish=$3 status=$4 child=$5 error_file=$6
+    /usr/bin/python3 - "$state/spawn-$name.json" "$name" "$start" "$finish" "$status" "$child" "$error_file" <<'PY'
+import json
+import sys
+
+path, name, started, finished, status, child, error_file = sys.argv[1:8]
+error = ""
+try:
+    with open(error_file, "r", encoding="utf-8", errors="replace") as source:
+        error = source.read(500).strip()
+except OSError:
+    pass
+value = {
+    "name": name,
+    "started": float(started),
+    "finished": float(finished),
+    "status": int(status),
+    "child": child.strip(),
+    "error": error,
+}
+with open(path, "w", encoding="utf-8") as destination:
+    json.dump(value, destination, sort_keys=True)
+    destination.write("\n")
+PY
+}
+
+# A Host-owned child has no orchestration credential and no appended main prompt.
+if [ "$has_append" = 0 ] && [ -z "${MUXHAVEN_AGENT_CREDENTIAL:-}" ]; then
+    marker="$children/child-$$.json"
+    /usr/bin/python3 - "$marker" "$$" "$PWD" "${1:-}" <<'PY'
+import json
+import sys
+
+path, pid, directory, argument = sys.argv[1:5]
+with open(path, "w", encoding="utf-8") as destination:
+    json.dump({"pid": int(pid), "directory": directory, "argument": argument, "harness": "claude"},
+              destination, sort_keys=True)
+    destination.write("\n")
+PY
+    trap 'rm -f "$marker"' EXIT INT TERM
+    printf 'SYNTHETIC CHILD READY %s\n' "$PWD"
+    while :; do sleep 1; done
+fi
+
+write_environment
+agent=${MUXHAVEN_AGENT:-}
+if [ -z "$agent" ]; then
+    agent=$(command -v muxhaven-agent || true)
+fi
+if [ -z "$agent" ] || [ ! -x "$agent" ]; then
+    printf 'SYNTHETIC MAIN ERROR: the MuxHaven agent helper is unavailable\n' >&2
+    printf 'agent helper unavailable\n' > "$state/main.spawn-failed.txt"
+    while :; do sleep 1; done
+fi
+
+mkdir -p "$state/child-alpha" "$state/child-beta" "$state/bin"
+chmod 700 "$state/child-alpha" "$state/child-beta"
+
+spawn_one() {
+    local name=$1 directory=$2 task=$3
+    local output="$state/spawn-$name.stdout" error="$state/spawn-$name.stderr"
+    local start finish status child
+    start=$(/usr/bin/python3 -c 'import time; print(time.time())')
+    "$agent" spawn "$directory" "$task" >"$output" 2>"$error"
+    status=$?
+    finish=$(/usr/bin/python3 -c 'import time; print(time.time())')
+    child=$(head -n 1 "$output" 2>/dev/null || true)
+    write_spawn "$name" "$start" "$finish" "$status" "$child" "$error"
+    return "$status"
+}
+
+spawn_one alpha "$state/child-alpha" \
+    'SYNTHETIC CHILD ALPHA — Local GUI acceptance fixture only. Do not contact a real provider. Report that synthetic alpha is running.' &
+alpha_pid=$!
+spawn_one beta "$state/child-beta" \
+    'SYNTHETIC CHILD BETA — Local GUI acceptance fixture only. Do not contact a real provider. Report that synthetic beta is running.' &
+beta_pid=$!
+
+alpha_status=0
+beta_status=0
+wait "$alpha_pid" || alpha_status=$?
+wait "$beta_pid" || beta_status=$?
+if [ "$alpha_status" != 0 ] || [ "$beta_status" != 0 ]; then
+    printf 'synthetic alpha exit %s, beta exit %s\n' "$alpha_status" "$beta_status" > "$state/main.spawn-failed.txt"
+fi
+alpha_id=$(head -n 1 "$state/spawn-alpha.stdout" 2>/dev/null || true)
+beta_id=$(head -n 1 "$state/spawn-beta.stdout" 2>/dev/null || true)
+printf '%s\n%s\n' "$alpha_id" "$beta_id" > "$state/children.ids"
+printf 'SYNTHETIC MAIN READY\n'
+printf 'SYNTHETIC MAIN CHILDREN alpha=%s beta=%s\n' "$alpha_status" "$beta_status"
+while :; do
+    if [ -e "$state/stop" ]; then
+        [ -n "$alpha_id" ] && "$agent" stop "$alpha_id" >/dev/null 2>&1 || true
+        [ -n "$beta_id" ] && "$agent" stop "$beta_id" >/dev/null 2>&1 || true
+        exit 0
+    fi
+    sleep 1
+done

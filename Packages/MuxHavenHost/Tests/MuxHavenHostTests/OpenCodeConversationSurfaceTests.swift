@@ -9,6 +9,7 @@ import Testing
 @Suite(.serialized, .timeLimit(.minutes(2)))
 struct OpenCodeConversationSurfaceTests {
     private enum FixtureFailure: Error { case capture, timeout }
+    private struct SimulatedCrash: Error {}
 
     @Test func homeSubmitBindsTheCreatedRootToTheCurrentReader() async throws {
         let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
@@ -78,6 +79,7 @@ struct OpenCodeConversationSurfaceTests {
         hook: URL? = nil,
         environment overrideEnvironment: [String: String]? = nil,
         recorder: EnvironmentRecorder? = nil,
+        agentMessaging: Bool = false,
         generation: UUID = UUID()
     ) throws -> LocalTerminalHost {
         let systemDirectory = fixture.root.appendingPathComponent("system")
@@ -93,6 +95,7 @@ struct OpenCodeConversationSurfaceTests {
             configuration: HostConfiguration(
                 hookExecutable: hook,
                 shellIntegration: false,
+                agentMessaging: agentMessaging,
                 runtimeBase: runtimeBase
             ),
             monitorSession: .shared,
@@ -327,6 +330,696 @@ struct OpenCodeConversationSurfaceTests {
             #expect(restoration.launch.workingDirectory == request.workingDirectory)
         } catch { await host.shutdown(); throw error }
         await host.shutdown()
+    }
+
+    @Test(arguments: [false, true])
+    func managedAgentSpawnSendsOnceToItsObservedOpenCodeRoot(promptFails: Bool) async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
+        let directoryFixture = try HostDirectoryFixture()
+        defer { directoryFixture.remove() }
+        let build = try directoryFixture.key()
+        let store = try SessionStore(directory: fixture.root.appendingPathComponent("managed"),
+            managed: true, namespace: directoryFixture.namespace)
+        let directory = try directoryFixture.store()
+        try await directory.register(directoryFixture.runtime(key: build, hostID: store.hostID))
+        try await directory.activate(build, order: directoryFixture.order(), expectedRevision: 0, explicit: true)
+        let generation = UUID()
+        var fixtureEnvironment = environment(fixture)
+        fixtureEnvironment["FAKE_AGENT_PROMPT"] = promptFails ? "fail" : "accept"
+        let local = try makeLocal(fixture, environment: fixtureEnvironment, generation: generation)
+        let policy = ManagedHostPolicy(directory: directory, build: build,
+            reference: .init(hostID: store.hostID, generation: generation))
+        try await policy.publishExecutingGeneration()
+        let launches = EnvironmentRecorder()
+        let host = try PersistentTerminalHost(local: local, store: store, generation: generation, policy: policy,
+            agentLaunchAdapter: { spec, id, orchestration in
+                guard let orchestration else { throw AgentOrchestrationError.unsupported }
+                launches.record(["credential": orchestration.credential])
+                return TerminalSession(id: id, title: "Main", workingDirectory: spec.workingDirectory,
+                                       harness: .claudeCode, process: .running)
+            }, agentControlPerformer: local.agentControlPerformer(store: store, policy: policy),
+            agentSocketURL: URL(fileURLWithPath: "/tmp/mh-agent-test.sock"))
+        let operation = UUID()
+        let command = AgentCommand.spawn(directory: fixture.root.path, task: "First fixture task")
+        do {
+            let main = try await host.createAgentMain(.init(workingDirectory: fixture.root.path), operationID: UUID())
+            let credential = try #require(launches.last?["credential"])
+            _ = try await host.createAgentMain(.init(workingDirectory: fixture.root.path), operationID: UUID())
+            let foreignCredential = try #require(launches.last?["credential"])
+            if promptFails {
+                for _ in 0..<2 {
+                    await #expect(throws: AgentOrchestrationError.unavailable) {
+                        try await host.agentCommand(command, credential: credential, operationID: operation)
+                    }
+                }
+            } else {
+                let reply = try await host.agentCommand(command, credential: credential, operationID: operation)
+                #expect(try await host.agentCommand(command, credential: credential, operationID: operation) == reply)
+                guard case .spawned = reply else { throw FixtureFailure.capture }
+            }
+            let children = try await host.agentCommand(.list, credential: credential, operationID: UUID())
+            guard case .children(let members) = children, members.count == 1 else { throw FixtureFailure.capture }
+            let child = members[0].childID
+            #expect(try await host.agentCommand(.list, credential: foreignCredential, operationID: UUID()) == .children([]))
+            await #expect(throws: AgentOrchestrationError.notOwned) {
+                try await host.agentCommand(.status(child: child), credential: foreignCredential, operationID: UUID())
+            }
+            let record = try #require(try store.record(id: child))
+            #expect(record.terminal.surface == .conversation)
+            #expect(record.terminal.harness == .opencode)
+            #expect(try store.agentChildMain(child) == main.recordID)
+            let route = try #require(await directory.route(child))
+            #expect(route.current.terminalID == record.terminal.id)
+            let ticket = try await local.conversationServiceTicket(record.terminal.id)
+            let registry = try #require(await local.openCodeServicesForTesting())
+            let reader = try #require(await registry.generationEvents(ticket))
+            #expect(await reader.boundRoot(ticket)?.session == HarnessSessionID("ses_home"))
+            let events = try fixture.events()
+            let observed = try #require(events.firstIndex(of: "get:/api/event"))
+            let sent = try #require(events.firstIndex(of: "agent-prompt:correct"))
+            #expect(observed < sent)
+            #expect(events.filter { $0 == "interrupt:/api/session/ses_home/prompt" }.count == 1)
+            #expect(events.filter { $0 == "interrupt:/api/session" }.count == 1)
+        } catch { await host.shutdown(); throw error }
+        await host.shutdown()
+    }
+
+    @Test(arguments: [false, true])
+    func managedAgentChildRoleIsPublishedAtomicallyWithItsRecord(failCatalogueCommit: Bool) async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
+        let directoryFixture = try HostDirectoryFixture()
+        defer { directoryFixture.remove() }
+        let build = try directoryFixture.key()
+        let catalogue = fixture.root.appendingPathComponent("agent-child-role")
+        let store = try SessionStore(directory: catalogue, managed: true,
+                                     namespace: directoryFixture.namespace)
+        let directory = try directoryFixture.store()
+        try await directory.register(directoryFixture.runtime(key: build, hostID: store.hostID))
+        try await directory.activate(build, order: directoryFixture.order(),
+                                     expectedRevision: 0, explicit: true)
+        let generation = UUID()
+        let local = try makeLocal(fixture, generation: generation)
+        let policy = ManagedHostPolicy(directory: directory, build: build,
+            reference: .init(hostID: store.hostID, generation: generation))
+        try await policy.publishExecutingGeneration()
+        let launches = EnvironmentRecorder()
+        let host = try PersistentTerminalHost(local: local, store: store, generation: generation,
+            policy: policy,
+            agentLaunchAdapter: { spec, id, orchestration in
+                guard let orchestration else { throw AgentOrchestrationError.unsupported }
+                launches.record(["credential": orchestration.credential])
+                return TerminalSession(id: id, title: "Main",
+                    workingDirectory: spec.workingDirectory, harness: .claudeCode, process: .running)
+            }, agentControlPerformer: local.agentControlPerformer(store: store, policy: policy),
+            agentSocketURL: URL(fileURLWithPath: "/tmp/mh-agent-test.sock"))
+        do {
+            let main = try await host.createAgentMain(
+                .init(workingDirectory: fixture.root.path), operationID: UUID())
+            let mainID = try #require(main.recordID)
+            let credential = try #require(launches.last?["credential"])
+            if failCatalogueCommit {
+                let other = try await host.createAgentMain(
+                    .init(workingDirectory: fixture.root.path), operationID: UUID())
+                let otherID = try #require(other.recordID)
+                let request = OpenCodeConversationRequest(workingDirectory: fixture.root.path,
+                    metadata: .init(customName: "Agent child"))
+                let id = UUID()
+                try store.lock.withLock {
+                    try store.execute("""
+                        CREATE TEMP TRIGGER refuse_child_role BEFORE INSERT ON main.agent_members
+                        WHEN NEW.role = 'child' BEGIN SELECT RAISE(ABORT, 'test rollback'); END
+                        """)
+                }
+                await #expect(throws: SessionStoreError.self) {
+                    _ = try await host.createConversation(request, operationID: id, service: nil, agentChildMain: mainID)
+                }
+                try store.lock.withLock { try store.execute("DROP TRIGGER refuse_child_role") }
+                let started = try #require(try store.operation(id: id))
+                let route = try #require(await directory.route(started.recordID))
+                #expect(route.current.terminalID == started.terminalID)
+                let reopened = try SessionStore(directory: catalogue, readOnly: true, managed: true,
+                                                namespace: directoryFixture.namespace)
+                #expect(try reopened.record(id: started.recordID) == nil)
+                #expect(try reopened.agentMember(recordID: started.recordID) == nil)
+                #expect(await host.conversationCreateOperations[id] == nil)
+                for wrongMain: SessionRecordID? in [nil, otherID] {
+                    #expect(throws: SessionStoreError.invalidRecord) {
+                        try store.publishConversationCreate(id: id, request: request,
+                            currentRoute: route, agentChildMain: wrongMain)
+                    }
+                }
+                await #expect(throws: HostLifecycleIssue.staleReview) {
+                    _ = try await host.createConversation(request, operationID: id)
+                }
+                await #expect(throws: HostLifecycleIssue.staleReview) {
+                    _ = try await host.createConversation(request, operationID: id, service: nil, agentChildMain: otherID)
+                }
+                #expect(try reopened.record(id: started.recordID) == nil)
+                #expect(try reopened.agentMember(recordID: started.recordID) == nil)
+                let repaired = try await host.createConversation(request, operationID: id, service: nil, agentChildMain: mainID)
+                #expect(repaired.id == started.terminalID)
+                #expect(try reopened.recordForRoute(route).terminal.id == repaired.id)
+                #expect(try reopened.agentChildMain(started.recordID) == mainID)
+                #expect(try fixture.events().filter { $0 == "interrupt:/api/session" }.count == 1)
+                await close(host)
+                return
+            }
+            await host.setAgentChildPublicationBarrierForTesting { childID in
+                // The durable record and its exact child role commit together.
+                // Killing the spawn here must never recover this record as an
+                // ordinary peer.
+                #expect(try store.record(id: childID) != nil)
+                #expect(try store.agentChildMain(childID) == mainID)
+                throw SimulatedCrash()
+            }
+            let spawnOperation = UUID()
+            await #expect(throws: SimulatedCrash.self) {
+                _ = try await host.agentCommand(
+                    .spawn(directory: fixture.root.path, task: "First fixture task"),
+                    credential: credential, operationID: spawnOperation)
+            }
+            let children = try store.agentChildren(mainID: mainID)
+            #expect(children.count == 1)
+            let childID = try #require(children.first?.recordID)
+            #expect(try store.agentMember(recordID: childID)?.role == .child)
+            // The same operation repairs its publication and joins the exact
+            // existing child instead of publishing or spawning a second one.
+            await host.setAgentChildPublicationBarrierForTesting(nil)
+            let retried = try await host.agentCommand(
+                .spawn(directory: fixture.root.path, task: "First fixture task"),
+                credential: credential, operationID: spawnOperation)
+            #expect(retried == .spawned(childID))
+            #expect(try store.agentChildren(mainID: mainID).map(\.recordID) == [childID])
+            await close(host)
+            let reopened = try SessionStore(directory: catalogue, readOnly: true, managed: true,
+                                            namespace: directoryFixture.namespace)
+            #expect(try reopened.agentChildMain(childID) == mainID)
+            #expect(try reopened.record(id: childID)?.terminal.surface == .conversation)
+        } catch { await close(host); throw error }
+        await close(host)
+    }
+
+    @Test func directGUIConversationSendTakesControlBeforeDispatchButKeepsOtherActionsDirect() async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5", pendingPermission: """
+            {"id":"per_gui","sessionID":"ses_home","action":"shell","resources":["pwd"],"save":[],
+             "source":{"type":"tool","id":"tool_1","messageID":"msg_a"}}
+            """)
+        let directoryFixture = try HostDirectoryFixture()
+        defer { directoryFixture.remove() }
+        let build = try directoryFixture.key()
+        let store = try SessionStore(directory: fixture.root.appendingPathComponent("gui-send-control"),
+            managed: true, namespace: directoryFixture.namespace)
+        let directory = try directoryFixture.store()
+        try await directory.register(directoryFixture.runtime(key: build, hostID: store.hostID))
+        try await directory.activate(build, order: directoryFixture.order(),
+                                     expectedRevision: 0, explicit: true)
+        let generation = UUID()
+        var fixtureEnvironment = environment(fixture)
+        fixtureEnvironment["FAKE_AGENT_PROMPT"] = "hold-gui-refusal"
+        let local = try makeLocal(fixture, environment: fixtureEnvironment, generation: generation)
+        let policy = ManagedHostPolicy(directory: directory, build: build,
+            reference: .init(hostID: store.hostID, generation: generation))
+        try await policy.publishExecutingGeneration()
+        let launches = EnvironmentRecorder()
+        let host = try PersistentTerminalHost(local: local, store: store, generation: generation,
+            policy: policy,
+            agentLaunchAdapter: { spec, id, orchestration in
+                guard let orchestration else { throw AgentOrchestrationError.unsupported }
+                launches.record(["credential": orchestration.credential])
+                return TerminalSession(id: id, title: "Main",
+                    workingDirectory: spec.workingDirectory, harness: .claudeCode, process: .running)
+            }, agentControlPerformer: local.agentControlPerformer(store: store, policy: policy),
+            agentSocketURL: URL(fileURLWithPath: "/tmp/mh-agent-test.sock"))
+        do {
+            _ = try await host.createAgentMain(
+                .init(workingDirectory: fixture.root.path), operationID: UUID())
+            let credential = try #require(launches.last?["credential"])
+            let reply = try await host.agentCommand(
+                .spawn(directory: fixture.root.path, task: "First fixture task"),
+                credential: credential, operationID: UUID())
+            guard case .spawned(let childID) = reply else { throw FixtureFailure.capture }
+            let child = try #require(try store.record(id: childID))
+            let detached = try await host.attachConversation(child.terminal.id)
+            await host.detach(detached.id)
+            let attachment = try await host.attachConversation(child.terminal.id)
+            let promptsBefore = try fixture.events().filter { $0.hasPrefix("agent-prompt:") }.count
+            let guiAction = OpenCodeConversationAction.send(text: "GUI user message", files: [], requestID: UUID())
+            for invalid in [UUID(), detached.id] {
+                await #expect(throws: OpenCodeConversationClientError.unknownAttachment) {
+                    try await host.performConversationAction(child.terminal.id, attachmentID: invalid,
+                        requestSequence: 1, action: guiAction)
+                }
+                #expect(try store.agentTakeover(childID: childID) == false)
+                _ = try await host.agentUI(.returnControl(child: childID))
+            }
+            #expect(try fixture.events().filter { $0.hasPrefix("agent-prompt:") }.count == promptsBefore)
+
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    for await update in attachment.updates {
+                        switch update {
+                        case .snapshot(_, let state) where state.bottom.permission?.id == "per_gui": return true
+                        case .bottom(_, let state) where state.permission?.id == "per_gui": return true
+                        default: break
+                        }
+                    }
+                    return false
+                }
+                group.addTask { try await Task.sleep(for: .seconds(8)); return false }
+                defer { group.cancelAll() }
+                try #require(try await group.next() == true)
+            }
+            let arm = fixture.root.appendingPathComponent("wire-send-prep-arm")
+            let releasePrep = fixture.root.appendingPathComponent("wire-send-prep-release")
+            let releaseGUI = fixture.root.appendingPathComponent("wire-gui-prompt-release")
+            try Data().write(to: arm)
+            let agent = Task {
+                try await host.agentCommand(.send(child: childID, text: "agent"), credential: credential,
+                                            operationID: UUID())
+            }
+            do {
+                try await eventually { try fixture.events().contains("send-prep-held") }
+                let gui = Task {
+                    try await host.performConversationAction(child.terminal.id, attachmentID: attachment.id,
+                        requestSequence: 1, action: guiAction)
+                }
+                do {
+                    try await eventually { try fixture.events().contains("gui-prompt-held") }
+                    #expect(try store.agentTakeover(childID: childID))
+                    try Data().write(to: releasePrep)
+                    await #expect(throws: AgentOrchestrationError.userInControl) { _ = try await agent.value }
+                    try Data().write(to: releaseGUI)
+                    await #expect(throws: OpenCodeV2TransportError.httpStatus(500)) { try await gui.value }
+                } catch {
+                    try? Data().write(to: releaseGUI)
+                    gui.cancel()
+                    _ = await gui.result
+                    throw error
+                }
+            } catch {
+                try? Data().write(to: releasePrep)
+                agent.cancel()
+                _ = await agent.result
+                throw error
+            }
+            #expect(try store.agentTakeover(childID: childID))
+            #expect(try fixture.events().filter { $0.hasPrefix("agent-prompt:") }.count == promptsBefore + 1)
+
+            // A direct GUI permission reply stays exempt even while the user holds control.
+            let permissionReply = OpenCodeConversationAction.replyPermission(id: "per_gui", decision: .once, message: nil)
+            try await host.performConversationAction(child.terminal.id, attachmentID: attachment.id,
+                requestSequence: 2, action: permissionReply)
+            #expect(try fixture.events().contains("interrupt:/api/session/ses_home/permission/per_gui/reply"))
+            _ = try await host.agentUI(.returnControl(child: childID))
+            try await host.performConversationAction(child.terminal.id, attachmentID: attachment.id,
+                requestSequence: 1, action: guiAction)
+            #expect(try store.agentTakeover(childID: childID) == false)
+            #expect(try fixture.events().filter { $0.hasPrefix("agent-prompt:") }.count == promptsBefore + 1)
+            try await host.performConversationAction(child.terminal.id, attachmentID: attachment.id,
+                requestSequence: 3, action: permissionReply)
+            #expect(try store.agentTakeover(childID: childID) == false)
+        } catch { await close(host); throw error }
+        await close(host)
+    }
+
+    @Test func localAgentChildSurfaceHasNoPeerMessagingSurface() async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
+        let recorder = EnvironmentRecorder()
+        let local = try makeLocal(fixture, hook: try makeHook(fixture), recorder: recorder,
+                                  agentMessaging: true)
+        do {
+            let sender = try await local.create(.init(
+                executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                environment: ["ENV": "", "BASH_ENV": ""],
+                workingDirectory: fixture.root.path, title: "Peer", harness: .shell))
+            let child = try await local.createConversation(
+                OpenCodeConversationRequest(workingDirectory: fixture.root.path),
+                id: TerminalSessionID(), agentChild: true
+            )
+            let senderToken = try #require(await local.agentMessagingToken(for: sender.id))
+            let identity = AgentMessagingIdentity.terminal(
+                id: sender.id.rawValue.uuidString, credential: senderToken)
+            let catalogue = await local.agentMessagingCatalogue(sender: sender.id)
+            #expect(!catalogue.contains { $0.terminalID == child.id })
+            let send = await local.agentMessagingRespond(to: .init(
+                identity: identity,
+                operation: .send(target: child.id.rawValue.uuidString, message: "not a peer")
+            ))
+            #expect(send.receipt?.outcome == .refused)
+            #expect(send.receipt?.explanation
+                == AgentMessagingReceiptText.refusal(.targetNotFound))
+            let skill = try #require(await local.agentMessagingSkillForTesting())
+            #expect(recorder.all.allSatisfy {
+                $0["OPENCODE_CONFIG_CONTENT"]?.contains(skill.path) != true
+            })
+            let ticket = try await local.conversationServiceTicket(child.id)
+            let registry = try #require(await local.openCodeServicesForTesting())
+            #expect(await registry.agentMessageTokenForTesting(
+                generation: ticket.serviceGeneration) == nil)
+        } catch { await close(local); throw error }
+        await close(local)
+    }
+
+    @Test func ordinaryConversationRetainsPeerMessagingLaunch() async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
+        let recorder = EnvironmentRecorder()
+        let local = try makeLocal(fixture, hook: try makeHook(fixture), recorder: recorder,
+                                  agentMessaging: true)
+        do {
+            let ordinary = try await local.createConversation(
+                OpenCodeConversationRequest(workingDirectory: fixture.root.path)
+            )
+            let sender = try await local.create(.init(
+                executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                environment: ["ENV": "", "BASH_ENV": ""],
+                workingDirectory: fixture.root.path, title: "Peer", harness: .shell))
+            let skill = try #require(await local.agentMessagingSkillForTesting())
+            #expect(recorder.all.contains {
+                $0["OPENCODE_CONFIG_CONTENT"]?.contains(skill.path) == true
+            })
+            let ticket = try await local.conversationServiceTicket(ordinary.id)
+            let registry = try #require(await local.openCodeServicesForTesting())
+            #expect(await registry.agentMessageTokenForTesting(
+                generation: ticket.serviceGeneration) != nil)
+            let catalogue = await local.agentMessagingCatalogue(sender: sender.id)
+            #expect(catalogue.contains { $0.terminalID == ordinary.id })
+        } catch { await close(local); throw error }
+        await close(local)
+    }
+
+    @Test func managedAgentChildStaysOutsidePeerMessaging() async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
+        let directoryFixture = try HostDirectoryFixture()
+        defer { directoryFixture.remove() }
+        let build = try directoryFixture.key()
+        let store = try SessionStore(directory: fixture.root.appendingPathComponent("child-messaging"),
+            managed: true, namespace: directoryFixture.namespace)
+        let directory = try directoryFixture.store()
+        try await directory.register(directoryFixture.runtime(key: build, hostID: store.hostID))
+        try await directory.activate(build, order: directoryFixture.order(), expectedRevision: 0, explicit: true)
+        let generation = UUID()
+        var fixtureEnvironment = environment(fixture)
+        fixtureEnvironment["FAKE_AGENT_PROMPT"] = "accept"
+        let recorder = EnvironmentRecorder()
+        let local = try makeLocal(fixture, hook: try makeHook(fixture), environment: fixtureEnvironment,
+                                  recorder: recorder, agentMessaging: true, generation: generation)
+        let policy = ManagedHostPolicy(directory: directory, build: build,
+            reference: .init(hostID: store.hostID, generation: generation))
+        try await policy.publishExecutingGeneration()
+        let launches = EnvironmentRecorder()
+        let host = try PersistentTerminalHost(local: local, store: store, generation: generation, policy: policy,
+            agentLaunchAdapter: { spec, id, orchestration in
+                guard let orchestration else { throw AgentOrchestrationError.unsupported }
+                launches.record(["credential": orchestration.credential])
+                return TerminalSession(id: id, title: "Main", workingDirectory: spec.workingDirectory,
+                                       harness: .claudeCode, process: .running)
+            }, agentControlPerformer: local.agentControlPerformer(store: store, policy: policy),
+            agentSocketURL: URL(fileURLWithPath: "/tmp/mh-agent-test.sock"))
+        do {
+            let sender = try await local.create(.init(
+                executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                environment: ["ENV": "", "BASH_ENV": ""],
+                workingDirectory: fixture.root.path, title: "Peer", harness: .shell))
+            let target = try await local.create(.init(
+                executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                environment: ["ENV": "", "BASH_ENV": ""],
+                workingDirectory: fixture.root.path, title: "Target", harness: .shell))
+            let main = try await host.createAgentMain(
+                .init(workingDirectory: fixture.root.path), operationID: UUID())
+            #expect(try store.agentChildMain(try #require(main.recordID)) == nil)
+            let credential = try #require(launches.last?["credential"])
+            let capturesBeforeChild = recorder.all.count
+            let reply = try await host.agentCommand(
+                .spawn(directory: fixture.root.path, task: "First fixture task"),
+                credential: credential, operationID: UUID()
+            )
+            guard case .spawned(let childID) = reply else { throw FixtureFailure.capture }
+            let childRecord = try #require(try store.record(id: childID))
+            let child = childRecord.terminal
+            let senderToken = try #require(await local.agentMessagingToken(for: sender.id))
+            let identity = AgentMessagingIdentity.terminal(
+                id: sender.id.rawValue.uuidString, credential: senderToken)
+            let catalogue = await local.agentMessagingCatalogue(sender: sender.id)
+            #expect(!catalogue.contains { $0.terminalID == child.id })
+            #expect(catalogue.contains { $0.terminalID == target.id })
+            let send = await local.agentMessagingRespond(to: .init(
+                identity: identity,
+                operation: .send(target: child.id.rawValue.uuidString, message: "not a peer")
+            ))
+            #expect(send.receipt?.outcome == .refused)
+            #expect(send.receipt?.explanation
+                == AgentMessagingReceiptText.refusal(.targetNotFound))
+            let skill = try #require(await local.agentMessagingSkillForTesting())
+            let childCaptures = Array(recorder.all.dropFirst(capturesBeforeChild))
+            #expect(!childCaptures.isEmpty)
+            #expect(childCaptures.allSatisfy {
+                $0["OPENCODE_CONFIG_CONTENT"]?.contains(skill.path) != true
+            })
+            let ticket = try await local.conversationServiceTicket(child.id)
+            let registry = try #require(await local.openCodeServicesForTesting())
+            #expect(await registry.agentMessageTokenForTesting(
+                generation: ticket.serviceGeneration) == nil)
+        } catch { await host.shutdown(); throw error }
+        await host.shutdown()
+    }
+
+    @Test func sameHostRecoveryRefusesShellAndKeepsManagedAgentChildIsolation() async throws {
+        let fixture = try OpenCodeServiceFixture.make(mode: "wire", version: "2.2.5")
+        let directoryFixture = try HostDirectoryFixture()
+        defer { directoryFixture.remove() }
+        let build = try directoryFixture.key()
+        let catalogue = try HostServicePaths.managedCatalogueDirectory(
+            namespace: directoryFixture.namespace, build: build, base: fixture.root)
+        let store = try SessionStore(
+            directory: catalogue, managed: true, namespace: directoryFixture.namespace)
+        let directory = try directoryFixture.store()
+        try await directory.register(directoryFixture.runtime(key: build, hostID: store.hostID))
+        try await directory.activate(build, order: directoryFixture.order(),
+                                     expectedRevision: 0, explicit: true)
+        let paths = try HostServicePaths.managed(
+            namespace: directoryFixture.namespace, build: build,
+            base: URL(fileURLWithPath: "/private/tmp"))
+        let identity = RuntimeBuildIdentity(
+            version: "fixture", build: "1",
+            hostBuild: HostBuildIdentity(key: build, inputsSchema: 1))
+        try makeRecoveryProvider(fixture)
+        let root = HarnessSessionID("ses_home")
+        let database = try recoveryDatabase(fixture, session: root)
+        var launchEnvironment = environment(fixture)
+        launchEnvironment["ZDOTDIR"] = fixture.root.path
+        launchEnvironment["FAKE_AGENT_PROMPT"] = "accept"
+        launchEnvironment["OPENCODE_DB"] = database.path
+
+        let oldGeneration = UUID()
+        let oldLocal = try makeLocal(
+            fixture, hook: try makeHook(fixture), environment: launchEnvironment,
+            agentMessaging: true, generation: oldGeneration)
+        let oldPolicy = ManagedHostPolicy(
+            directory: directory, build: build,
+            reference: .init(hostID: store.hostID, generation: oldGeneration),
+            catalogueBase: fixture.root)
+        try await oldPolicy.publishExecutingGeneration()
+        let launches = EnvironmentRecorder()
+        let oldHost = try PersistentTerminalHost(
+            local: oldLocal, store: store, generation: oldGeneration, policy: oldPolicy,
+            recoveryValidator: { _, _ in },
+            agentLaunchAdapter: { spec, id, orchestration in
+                guard let orchestration else { throw AgentOrchestrationError.unsupported }
+                launches.record(["credential": orchestration.credential])
+                return TerminalSession(
+                    id: id, title: "Main", workingDirectory: spec.workingDirectory,
+                    harness: .claudeCode, process: .running)
+            },
+            agentControlPerformer: oldLocal.agentControlPerformer(store: store, policy: oldPolicy),
+            agentSocketURL: URL(fileURLWithPath: "/tmp/mh-agent-test.sock"),
+            agentCredentialGenerator: { "source-parent-credential" })
+
+        var oldServer: HostRPCServer?
+        var newLocal: LocalTerminalHost?
+        var newHost: PersistentTerminalHost?
+        var newServer: HostRPCServer?
+        var facade: MultiplexedTerminalHost?
+        func cleanup() async {
+            await facade?.disconnect()
+            if let newServer { _ = await newServer.stopAndJoinForTesting() }
+            if let newHost { await newHost.shutdown() }
+            else if let newLocal { await newLocal.shutdown() }
+            if let oldServer { _ = await oldServer.stopAndJoinForTesting() }
+            await oldHost.shutdown()
+        }
+
+        do {
+            let server = HostRPCServer(host: oldHost, paths: paths, buildIdentity: identity)
+            try server.start()
+            oldServer = server
+            let main = try await oldHost.createAgentMain(
+                .init(workingDirectory: fixture.root.path), operationID: UUID())
+            let mainID = try #require(main.recordID)
+            let sourceCredential = try #require(launches.last?["credential"])
+            let reply = try await oldHost.agentCommand(
+                .spawn(directory: fixture.root.path, task: "First fixture task"),
+                credential: sourceCredential, operationID: UUID())
+            guard case .spawned(let childID) = reply else { throw FixtureFailure.capture }
+            let child = try #require(try store.record(id: childID))
+            #expect(try store.agentChildMain(childID) == mainID)
+            #expect(child.terminal.surface == .conversation)
+            #expect(child.terminal.openCodeConversationTabs == [root])
+            #expect(child.terminal.openCodeConversationSelected == root)
+            let oldTerminalID = child.terminal.id
+            let rootCreatesBeforeRecovery = try fixture.events()
+                .filter { $0 == "interrupt:/api/session" }.count
+            #expect(rootCreatesBeforeRecovery == 1)
+
+            // Simulate the source Host generation disappearing. The same
+            // managed store and directory runtime keep the record/membership.
+            _ = await server.stopAndJoinForTesting()
+            oldServer = nil
+            await oldHost.shutdown()
+
+            let newGeneration = UUID()
+            let newRecorder = EnvironmentRecorder()
+            let local = try makeLocal(
+                fixture, hook: try makeHook(fixture), environment: launchEnvironment,
+                recorder: newRecorder, agentMessaging: true, generation: newGeneration)
+            newLocal = local
+            let policy = ManagedHostPolicy(
+                directory: directory, build: build,
+                reference: .init(hostID: store.hostID, generation: newGeneration),
+                catalogueBase: fixture.root)
+            try await policy.publishExecutingGeneration()
+            let host = try PersistentTerminalHost(
+                local: local, store: store, generation: newGeneration, policy: policy,
+                recoveryValidator: { _, _ in },
+                agentLaunchAdapter: { spec, id, _ in
+                    TerminalSession(
+                        id: id, title: "Main", workingDirectory: spec.workingDirectory,
+                        harness: .claudeCode, process: .running)
+                },
+                agentControlPerformer: local.agentControlPerformer(store: store, policy: policy),
+                agentSocketURL: URL(fileURLWithPath: "/tmp/mh-agent-test.sock"),
+                agentCredentialGenerator: { "recovered-parent-credential" })
+            newHost = host
+            // The relaunched parent is represented by its still-bound family
+            // record; only its executing generation changed.
+            var liveMain = try #require(try store.record(id: mainID))
+            liveMain.generation = newGeneration
+            liveMain.terminal.process = .running
+            liveMain.terminal.retentionReason = nil
+            liveMain.revision += 1
+            try store.save(liveMain)
+
+            let newServerInstance = HostRPCServer(host: host, paths: paths, buildIdentity: identity)
+            try newServerInstance.start()
+            newServer = newServerInstance
+            let peer = RemoteTerminalHost(
+                paths: paths, ensureService: { throw TerminalHostError.notRunning },
+                resolveOpenCodeVersion: { _ in "2.2.5" })
+            let multiplexed = MultiplexedTerminalHost(
+                directory: directory, catalogueBase: fixture.root,
+                resolveOpenCodeVersion: { _ in "2.2.5" },
+                connect: { _ in peer })
+            facade = multiplexed
+
+            let retainedChild = try #require(try store.record(id: childID))
+            let retainedRestoration = try #require(try store.conversationRestoration(terminalID: oldTerminalID))
+            let retainedFamily = try #require(try store.agentFamily(mainID: mainID))
+            let shellOperation = UUID()
+            let coordinator = HostRecordUpgradeCoordinator(
+                directory: directory, peers: multiplexed, catalogueBase: fixture.root)
+            // Exercise the public recovery entry point with an already reviewed
+            // choice, not the default conversation picked from the sidebar row.
+            let shellReview = try await coordinator.prepareRecovery(
+                recordID: childID, restoration: .shell(directory: fixture.root.path),
+                operationID: shellOperation)
+            try await directory.reserveRecovery(shellReview)
+            await #expect(throws: TerminalHostError.launchFailed(HostLifecycleIssue.recoveryUnavailable.rawValue)) {
+                _ = try await multiplexed.recover(
+                    oldTerminalID, configuration: nil, operationID: shellOperation,
+                    target: nil, newConversation: false)
+            }
+            #expect(try await directory.targetOperation(shellOperation)?.terminalID == nil)
+            try #require(try await directory.route(childID) == shellReview.route)
+            #expect(try store.record(id: childID) == retainedChild)
+            #expect(try store.conversationRestoration(terminalID: oldTerminalID) == retainedRestoration)
+            #expect(try store.agentChildMain(childID) == mainID)
+            #expect(try store.agentFamily(mainID: mainID) == retainedFamily)
+            #expect(await local.sessions().isEmpty)
+
+            let capturesBeforeRecovery = newRecorder.all.count
+            let recovered = try await multiplexed.recover(
+                oldTerminalID, configuration: nil, operationID: UUID(),
+                target: nil, newConversation: false)
+            #expect(recovered.recordID == childID)
+            #expect(recovered.id != oldTerminalID)
+            #expect(recovered.process.isLive)
+            #expect(recovered.openCodeConversationTabs == [root])
+            #expect(recovered.openCodeConversationSelected == root)
+            #expect(try store.agentChildMain(childID) == mainID)
+            #expect(try fixture.events()
+                .filter { $0 == "interrupt:/api/session" }.count == rootCreatesBeforeRecovery)
+
+            let skill = try #require(await local.agentMessagingSkillForTesting())
+            let recoveryCaptures = Array(newRecorder.all.dropFirst(capturesBeforeRecovery))
+            #expect(!recoveryCaptures.isEmpty)
+            #expect(recoveryCaptures.allSatisfy {
+                $0["OPENCODE_CONFIG_CONTENT"]?.contains(skill.path) != true
+            })
+            let recoveredTicket = try await local.conversationServiceTicket(recovered.id)
+            let registry = try #require(await local.openCodeServicesForTesting())
+            #expect(await registry.agentMessageTokenForTesting(
+                generation: recoveredTicket.serviceGeneration) == nil)
+
+            // The retained parent family still lists and addresses the child.
+            let listed = try await host.agentCommand(
+                .list, credential: "recovered-parent-credential", operationID: UUID())
+            guard case .children(let members) = listed, members.count == 1 else {
+                throw FixtureFailure.capture
+            }
+            #expect(members[0].childID == childID)
+            #expect(members[0].isActive)
+            let sent = try await host.agentCommand(
+                .send(child: childID, text: "First fixture task"),
+                credential: "recovered-parent-credential", operationID: UUID())
+            #expect(sent == .accepted)
+            #expect(try fixture.events().filter { $0 == "agent-prompt:correct" }.count == 2)
+            let reader = try #require(await registry.generationEvents(recoveredTicket))
+            #expect(await reader.boundRoot(recoveredTicket)?.session == root)
+
+            // Peer messaging keeps the same isolation after recovery.
+            let sender = try await local.create(.init(
+                executable: "/bin/sh", arguments: ["-c", "exec /bin/sleep 30"],
+                environment: ["ENV": "", "BASH_ENV": ""],
+                workingDirectory: fixture.root.path, title: "Peer", harness: .shell))
+            let senderToken = try #require(await local.agentMessagingToken(for: sender.id))
+            let senderIdentity = AgentMessagingIdentity.terminal(
+                id: sender.id.rawValue.uuidString, credential: senderToken)
+            let recoveredCatalogue = await local.agentMessagingCatalogue(sender: sender.id)
+            #expect(!recoveredCatalogue.contains { $0.terminalID == recovered.id })
+            let refused = await local.agentMessagingRespond(to: .init(
+                identity: senderIdentity,
+                operation: .send(target: recovered.id.rawValue.uuidString, message: "not a peer")))
+            #expect(refused.receipt?.outcome == .refused)
+
+            // An ordinary conversation created after the restart keeps the
+            // existing peer launch: skill, messaging credential and discovery.
+            let ordinaryCapturesBefore = newRecorder.all.count
+            let ordinary = try await host.createConversation(
+                OpenCodeConversationRequest(workingDirectory: fixture.root.path))
+            let ordinaryCaptures = Array(newRecorder.all.dropFirst(ordinaryCapturesBefore))
+            #expect(ordinaryCaptures.contains {
+                $0["OPENCODE_CONFIG_CONTENT"]?.contains(skill.path) == true
+            })
+            let ordinaryTicket = try await local.conversationServiceTicket(ordinary.id)
+            #expect(await registry.agentMessageTokenForTesting(
+                generation: ordinaryTicket.serviceGeneration) != nil)
+            let ordinaryCatalogue = await local.agentMessagingCatalogue(sender: sender.id)
+            #expect(ordinaryCatalogue.contains { $0.terminalID == ordinary.id })
+            #expect(!ordinaryCatalogue.contains { $0.terminalID == recovered.id })
+        } catch {
+            await cleanup()
+            throw error
+        }
+        await cleanup()
     }
 
     @Test(arguments: [false, true])
@@ -1383,6 +2076,55 @@ struct OpenCodeConversationSurfaceTests {
             openCodeConversationTabs: [root], openCodeConversationSelected: root
         )
         return terminal
+    }
+
+    /// The Host-side recovery probe resolves OpenCode through the account login
+    /// shell, outside the fixture's Local environment. A private wrapper keeps
+    /// that probe on the same fixture version and storage without touching the
+    /// user's PATH. The account shell differs between a local Mac and the
+    /// hosted runner, so the provider startup must cover every shell the fixture
+    /// can select; a zsh-only `.zshenv` hides it from a bash account shell.
+    private func makeRecoveryProvider(_ fixture: OpenCodeServiceFixture) throws {
+        let bin = fixture.root.appendingPathComponent("recovery-bin")
+        try FileManager.default.createDirectory(
+            at: bin, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let executable = bin.appendingPathComponent("opencode")
+        let source = """
+        #!/bin/sh
+        if [ "$#" = 1 ] && [ "$1" = "--version" ]; then printf '2.2.5\\n'; exit 0; fi
+        if [ "$1" = "debug" ] && [ "$2" = "paths" ] && [ "$3" = "db" ]; then
+            printf '%s\\n' "$OPENCODE_DB"
+            exit 0
+        fi
+        exec "\(fixture.executable.path)" "$@"
+        """
+        try Data(source.utf8).write(to: executable)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        try installLoginShellStartup(
+            "export PATH=\"\(bin.path):$PATH\"\n", in: fixture.root)
+    }
+
+    /// A real SQLite session row for the same-Host child recovery preflight.
+    private func recoveryDatabase(_ fixture: OpenCodeServiceFixture,
+                                  session: HarnessSessionID) throws -> URL {
+        let url = fixture.root.appendingPathComponent("same-host-recovery.db")
+        var database: OpaquePointer?
+        #expect(sqlite3_open(url.path, &database) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        let sql = "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,project_id TEXT,directory TEXT);"
+        #expect(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+        var statement: OpaquePointer?
+        #expect(sqlite3_prepare_v2(
+            database, "INSERT INTO session_v2 VALUES(?,NULL,'project',?)", -1, &statement, nil
+        ) == SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        #expect(sqlite3_bind_text(statement, 1, session.rawValue, -1,
+            unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK)
+        #expect(sqlite3_bind_text(statement, 2, fixture.root.path, -1,
+            unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK)
+        #expect(sqlite3_step(statement) == SQLITE_DONE)
+        return url
     }
 
     /// A real SQLite session table for the fixture's fake `opencode debug paths db` probe.

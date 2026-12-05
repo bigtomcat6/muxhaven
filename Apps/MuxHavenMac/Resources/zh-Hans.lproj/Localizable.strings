@@ -910,3 +910,22 @@
 "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting." = "正在运行的 Host 的局域网共享只读状态。刷新不会启动 Host、打开监听或更改设置。";
 "Refresh LAN sharing status" = "刷新局域网共享状态";
 "Off" = "关闭";
+
+/* Host-owned agent orchestration */
+"New Main Session" = "新建主会话";
+"Agent children" = "代理子会话";
+"Return to Main" = "返回主会话";
+"Return control to the main agent" = "将控制权交还主代理";
+"Latest update" = "最新动态";
+"This Host does not support agent orchestration. Update the background Host before starting a main session." = "此 Host 不支持代理编排。请先更新后台 Host，再启动主会话。";
+"Agent orchestration is temporarily unavailable." = "代理编排暂时不可用。";
+"Couldn't start the main agent." = "无法启动主代理。";
+"The child agent terminal is no longer available." = "代理子会话终端已不可用。";
+"Could not return control to the main agent." = "无法将控制权交还主代理。";
+"The main agent session is no longer available." = "主代理会话已不可用。";
+"Agent needs you" = "代理需要你";
+"Approval required" = "需要批准";
+"Agent task failed" = "代理任务失败";
+"An agent main asked for your attention." = "主代理需要你的关注。";
+"An agent child is waiting for approval." = "代理子会话正在等待批准。";
+"An agent child stopped after an unhandled failure." = "代理子会话因未处理的失败而停止。";

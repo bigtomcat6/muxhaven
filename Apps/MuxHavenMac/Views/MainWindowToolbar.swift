@@ -23,6 +23,15 @@ struct MainWindowToolbar: ToolbarContent {
                 }
             }
             ToolbarItemGroup(placement: .primaryAction) {
+                if let child = model.agentChild(for: session) {
+                    Button {
+                        Task { await model.returnAgentChildToMain(child) }
+                    } label: {
+                        Label(Strings.returnToMain, systemImage: "arrow.uturn.backward")
+                    }
+                    .help(Strings.returnToMainHelp)
+                    .accessibilityIdentifier("agent-return-to-main")
+                }
                 if model.readOnlySessions.contains(id), session.process.isLive {
                     Button {
                         model.takeControlTarget = id
@@ -81,6 +90,10 @@ struct MainWindowToolbar: ToolbarContent {
                 .accessibilityLabel("\(Strings.needsYou(model.sessionsNeedingYou.count)) · \(Strings.openNextNeedingYou)")
             }
             Menu {
+                if model.agentOrchestrationSupport {
+                    Button(Strings.newMainSession) { Task { await model.newAgentMain() } }
+                    Divider()
+                }
                 Button(Strings.newShell) { Task { await model.newShell() } }
                 Button(Strings.newShellInFolder) { Task { await model.newShellInFolder() } }
                 Divider()

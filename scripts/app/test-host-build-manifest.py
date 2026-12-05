@@ -114,6 +114,7 @@ class Fixture:
     def _make_roots(self):
         self.write("Apps/MuxHavenHostService/main.swift", "service\n")
         self.write("Apps/MuxHavenHook/main.swift", "hook\n")
+        self.write("Apps/MuxHavenAgent/MuxHavenAgentMain.swift", "agent\n")
         self.write("Packages/MuxHavenCore/Sources/MuxHavenCore/Core.swift", "core\n")
         self.write("Packages/MuxHavenCore/Sources/MuxHavenCore/RuntimeBuildIdentity.swift", "identity\n")
         self.write("Packages/MuxHavenIngress/Sources/MuxHavenIngress/OpenCodeBridgeScript.swift", "bridge\n")
@@ -129,6 +130,9 @@ class Fixture:
         self._target("MuxHavenHook", "executable", "Apps/MuxHavenHook",
                      ("Apps/MuxHavenHook/main.swift",),
                      dependencies=self._deps("target", "MuxHavenIngress", "target", "MuxHavenCore"))
+        self._target("MuxHavenAgent", "executable", "Apps/MuxHavenAgent",
+                     ("Apps/MuxHavenAgent/MuxHavenAgentMain.swift",),
+                     dependencies=self._deps("target", "MuxHavenCore", "target", "MuxHavenHost"))
         self._target("MuxHavenCore", "regular", "Packages/MuxHavenCore/Sources/MuxHavenCore",
                      ("Packages/MuxHavenCore/Sources/MuxHavenCore/Core.swift",
                       "Packages/MuxHavenCore/Sources/MuxHavenCore/RuntimeBuildIdentity.swift"))
@@ -202,6 +206,7 @@ class ProductionFixture:
         for relative, text in {
             "Apps/MuxHavenHostService/main.swift": "print(\"service\")\n",
             "Apps/MuxHavenHook/main.swift": "print(\"hook\")\n",
+            "Apps/MuxHavenAgent/MuxHavenAgentMain.swift": "print(\"agent\")\n",
             "Apps/MuxHavenMac/App.swift": "public let desktop = true\n",
             "Dependencies/SwiftTerm/Sources/SwiftTerm/Terminal.swift": "terminal\n",
             "Dependencies/SwiftTerm/Sources/SwiftTerm/Unused.swift": "unused swift\n",
@@ -241,6 +246,7 @@ let package = Package(
             path: "Apps/MuxHavenHostService"
         ),
         .executableTarget(name: "MuxHavenHook", path: "Apps/MuxHavenHook"),
+        .executableTarget(name: "MuxHavenAgent", path: "Apps/MuxHavenAgent"),
         .target(name: "MuxHavenMac", path: "Apps/MuxHavenMac"{settings}),
     ]
 )
@@ -337,6 +343,8 @@ class HostBuildManifestTests(unittest.TestCase):
         mutations = {
             "host source": lambda f: f.write("Packages/MuxHavenHost/Sources/MuxHavenHost/Host.swift", "changed\n"),
             "hook source": lambda f: f.write("Apps/MuxHavenHook/main.swift", "changed\n"),
+            "agent helper source": lambda f: f.write(
+                "Apps/MuxHavenAgent/MuxHavenAgentMain.swift", "changed\n"),
             "shared core": lambda f: f.write(
                 "Packages/MuxHavenCore/Sources/MuxHavenCore/Core.swift", "changed\n"),
             "bridge source": lambda f: f.write(
@@ -754,6 +762,7 @@ class HostBuildManifestTests(unittest.TestCase):
         targets = {(entry["package"], entry["name"]) for entry in manifest["targets"]}
         self.assertEqual(targets, {
             ("root", "MuxHavenHostService"), ("root", "MuxHavenHook"),
+            ("root", "MuxHavenAgent"),
             ("root", "MuxHavenCore"), ("root", "MuxHavenHost"),
             ("root", "MuxHavenIngress"), ("root", "CSQLite"),
             ("swiftterm", "SwiftTerm"), ("swiftterm", "SwiftTermBuildInfoPlugin"),

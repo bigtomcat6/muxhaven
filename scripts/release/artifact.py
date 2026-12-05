@@ -33,6 +33,10 @@ PINNED_PLUGIN = {"packageIdentity": "swiftterm", "targetName": "SwiftTermBuildIn
 PLUGIN_PIN_FILES = ("Package.resolved", "MuxHavenRelease.xcworkspace/xcshareddata/swiftpm/Package.resolved",
                     "release/MuxHaven.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
 MAX_DMG = 2 * 1024 ** 3
+INGRESS_BUNDLE = "MuxHaven_MuxHavenIngress.bundle"
+INGRESS_PROMPT = "ClaudeAgentOrchestrationPrompt.md"
+DESKTOP_PAYLOAD_MISSING = "Archive is missing a required app helper or resource"
+SUPPORT_PAYLOAD_MISSING = "Host support app is missing its Host, hook, agent helper, or prompt"
 
 
 class ReleaseError(Exception):
@@ -316,14 +320,51 @@ def validate_bundle_info(info, identity, *, distribution=False):
                 "Distribution version or build number does not match the hosted build")
 
 
+def require_lstat(path, type_check, message):
+    try:
+        mode = path.lstat().st_mode
+    except OSError as error:
+        raise ReleaseError(message) from error
+    require(type_check(mode), message)
+
+
+def validate_ingress_bundle(app, resources, owner, missing_payload):
+    """Check each ancestor from the app root before probing the native prompt."""
+    directory = app
+    for part in resources.relative_to(app).parts:
+        directory /= part
+        require_lstat(directory, stat.S_ISDIR,
+                      f"{owner} Ingress path requires a directory without symlinks: "
+                      f"{directory.relative_to(app)}")
+    bundle = resources / INGRESS_BUNDLE
+    require_lstat(bundle, stat.S_ISDIR, f"{owner} is missing a regular Ingress resource bundle")
+    contents = bundle / "Contents"
+    native = contents / "Resources"
+    for directory in (contents, native):
+        require_lstat(directory, stat.S_ISDIR,
+                      f"{owner} Ingress resource bundle does not use the native layout: "
+                      f"{directory.relative_to(app)}")
+    prompt = native / INGRESS_PROMPT
+    require_lstat(prompt, stat.S_ISREG,
+                  f"{missing_payload}: Ingress requires a regular orchestration prompt at "
+                  f"{prompt.relative_to(app)}")
+    flat = bundle / INGRESS_PROMPT
+    require(not flat.is_symlink() and not flat.exists(),
+            f"{owner} Ingress resource bundle has an ambiguous flat prompt")
+    for root, directories, files in os.walk(bundle, followlinks=False):
+        for name in (*directories, *files):
+            path = Path(root) / name
+            require(not path.is_symlink(),
+                    f"{owner} Ingress resource bundle contains a symlink")
+            require(path.is_dir() or path.is_file(),
+                    f"{owner} Ingress resource bundle contains an unsupported entry")
+
+
 def validate_host_support(app):
     """Validate the nested, independent Host support app and its own identity."""
     runtime = app / "Contents/Helpers/MuxHavenHostRuntime.app"
-    require(runtime.is_dir() and not runtime.is_symlink(),
-            "Archive is missing its independent Host support app")
     resources = runtime / "Contents/Resources"
-    require(resources.is_dir() and not resources.is_symlink(),
-            "Host support app is missing its resources")
+    validate_ingress_bundle(app, resources, "Host support app", SUPPORT_PAYLOAD_MISSING)
     info_path = runtime / "Contents/Info.plist"
     require(info_path.is_file() and not info_path.is_symlink(),
             "Host support app is missing its Info.plist")
@@ -354,8 +395,9 @@ def validate_host_support(app):
     require(info.get("CFBundleIdentifier") == f"{namespace}.hostruntime.{key}",
             "Host support app identity does not match its own build manifest")
     require((runtime / "Contents/MacOS/muxhaven-host").is_file()
-            and (runtime / "Contents/Helpers/muxhaven-hook").is_file(),
-            "Host support app is missing its Host or hook executable")
+            and (runtime / "Contents/Helpers/muxhaven-hook").is_file()
+            and (runtime / "Contents/Helpers/muxhaven-agent").is_file(),
+            f"{SUPPORT_PAYLOAD_MISSING}: missing executable")
     for relative in ("release-source.json", "runtime-build.json"):
         require(not (resources / relative).exists(),
                 "Host support app inherited desktop release provenance")
@@ -376,16 +418,18 @@ def validate_host_support(app):
 
 def inspect_app(app, env, head, *, distribution=False):
     identity = validate_environment(env, head)
-    require(app.is_dir() and not app.is_symlink(), "Archive is missing MuxHaven.app")
+    require_lstat(app, stat.S_ISDIR, "Archive is missing MuxHaven.app")
+    validate_ingress_bundle(app, app / "Contents/Resources", "MuxHaven.app", DESKTOP_PAYLOAD_MISSING)
     validate_source_receipt(app, env, head)
     with (app / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     validate_bundle_info(info, identity, distribution=distribution)
     required = ["Contents/MacOS/MuxHavenMac", "Contents/MacOS/muxhaven-host", "Contents/Helpers/muxhaven-hook",
+                "Contents/Helpers/muxhaven-agent",
                 "Contents/Helpers/muxhaven-observe",
                 "Contents/Library/LaunchAgents/MuxHavenHost.plist", "Contents/Resources/AppIcon.icns",
                 "Contents/Resources/MuxHaven_MuxHavenMac.bundle"]
-    require(all((app / path).exists() for path in required), "Archive is missing a required app helper or resource")
+    require(all((app / path).exists() for path in required), DESKTOP_PAYLOAD_MISSING)
     with (app / "Contents/Library/LaunchAgents/MuxHavenHost.plist").open("rb") as stream:
         agent = plistlib.load(stream)
     require(agent.get("ProcessType") == "Interactive", "Terminal Host requires interactive scheduling")
@@ -402,9 +446,11 @@ def inspect_app(app, env, head, *, distribution=False):
         "Contents/MacOS/MuxHavenMac",
         "Contents/MacOS/muxhaven-host",
         "Contents/Helpers/muxhaven-hook",
+        "Contents/Helpers/muxhaven-agent",
         "Contents/Helpers/muxhaven-observe",
         runtime + "/Contents/MacOS/muxhaven-host",
         runtime + "/Contents/Helpers/muxhaven-hook",
+        runtime + "/Contents/Helpers/muxhaven-agent",
     }
     macho_paths = set()
     for path in app.rglob("*"):
@@ -420,7 +466,7 @@ def inspect_app(app, env, head, *, distribution=False):
                                 run_tool("/usr/bin/otool", "-l", str(path)),
                                 run_tool("/usr/bin/otool", "-L", str(path)))
     require(macho_paths == expected_macho,
-            "Expected exactly the app, Host, Hook, observation helper and nested support Mach-O executables")
+            "Expected exactly the app, Host, Hook, agent helper, observation helper and nested support Mach-O executables")
     return identity
 
 

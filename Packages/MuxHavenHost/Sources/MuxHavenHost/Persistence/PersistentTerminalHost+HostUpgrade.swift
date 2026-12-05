@@ -800,6 +800,24 @@ extension PersistentTerminalHost: HostLifecyclePeer {
             throw lifecycleFailure(.staleReview)
         }
 
+        let isOwnedRecovery = operation.kind == .recovery && operation.build == policy.build
+        let isAgentChild: Bool
+        do {
+            isAgentChild = try importedAgentChildRole(importContext.context, source: route)
+            if isOwnedRecovery, isAgentChild {
+                guard case .openCodeConversation = importContext.context.restoration else {
+                    throw lifecycleFailure(.recoveryUnavailable)
+                }
+            }
+        } catch {
+            if isOwnedRecovery, operation.terminalID == nil {
+                // Release the unused reservation so the retained child can
+                // still be repaired by conversation recovery.
+                try await policy.cancelUnstartedRecovery(id: operationID)
+            }
+            throw error
+        }
+
         if let terminalID = operation.terminalID {
             // The target was pinned before spawn. Only an owner-written catalogue
             // start may resume publication; anything else stays unknown.
@@ -837,6 +855,7 @@ extension PersistentTerminalHost: HostLifecyclePeer {
             _ = try await spawnImported(context: importContext.context,
                                         operationID: operationID,
                                         terminalID: terminalID,
+                                        isAgentChild: isAgentChild,
                                         source: importContext.sourceRoute,
                                         policy: policy)
         } catch {
@@ -1115,7 +1134,7 @@ extension PersistentTerminalHost: HostLifecyclePeer {
     }
 
     private func spawnImported(context: HostRecreateContext, operationID: UUID,
-                               terminalID: TerminalSessionID, source: HostRecordRoute,
+                               terminalID: TerminalSessionID, isAgentChild: Bool, source: HostRecordRoute,
                                policy: ManagedHostPolicy) async throws -> TerminalSession {
         guard !stopped else { throw TerminalHostError.notRunning }
         observeIfNeeded()
@@ -1162,15 +1181,20 @@ extension PersistentTerminalHost: HostLifecyclePeer {
                 operationID: operationID, context: context, source: source)
         }
         let created: TerminalSession
+        var credentialHash: String?
         do {
             if let claudeResume {
-                created = try await createVerifiedClaudeResume(spec, terminalID: terminalID, expected: claudeResume)
+                let proof = try await verifyClaudeRestore(spec, terminalID: terminalID,
+                                                          expected: claudeResume, source: source)
+                created = proof.session
+                credentialHash = proof.credentialHash
             } else if case .openCodeConversation(let restoration) = context.restoration {
                 created = try await local.createConversation(
                     OpenCodeConversationRequest(workingDirectory: restoration.launch.workingDirectory,
                         configuration: restoration.configuration, metadata: context.metadata),
                     id: terminalID, tabs: restoration.tabs, selected: restoration.selected,
-                    environment: restoration.launch.environment, launchContext: restoration.launch)
+                    environment: restoration.launch.environment, launchContext: restoration.launch,
+                    agentChild: isAgentChild, freshAgentRoot: false)
             } else {
                 created = try await local.create(spec, id: terminalID)
             }
@@ -1192,13 +1216,14 @@ extension PersistentTerminalHost: HostLifecyclePeer {
         if claudeResume != nil {
             record.terminal = projected(created, previous: intent)
             record.revision += 1
-            do { try persist(record) }
+            pendingInitialPublication.insert(terminalID)
+            do { try persistVerifiedClaudeRestore(record, credentialHash: credentialHash) }
             catch {
+                pendingInitialPublication.remove(terminalID)
                 try? await local.terminate(terminalID)
                 throw lifecycleFailure(.storageUnavailable)
             }
             known[terminalID] = record
-            pendingInitialPublication.insert(terminalID)
             pendingImportPublications[terminalID] = .init(
                 operationID: operationID, context: context, source: source)
             publish()
@@ -1263,6 +1288,22 @@ extension PersistentTerminalHost: HostLifecyclePeer {
         pendingImportPublications.removeValue(forKey: terminalID)
         if let final = deferredFinalizations.removeValue(forKey: terminalID) {
             await endManagedAttempt(terminalID, current: final)
+        }
+    }
+
+    /// Same-Host recovery keeps the stable child role recorded for the exact
+    /// authorized source record. A different Host retains the existing ordinary
+    /// peer semantics; a role read failure is refused rather than downgraded.
+    private func importedAgentChildRole(_ context: HostRecreateContext,
+                                        source: HostRecordRoute) throws -> Bool {
+        guard source.current.host.hostID == hostID else { return false }
+        guard source.recordID == context.recordID else {
+            throw lifecycleFailure(.wrongOwner)
+        }
+        do {
+            return try store.agentChildMain(context.recordID) != nil
+        } catch {
+            throw lifecycleFailure(.storageUnavailable)
         }
     }
 

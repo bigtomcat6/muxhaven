@@ -1,5 +1,6 @@
 import Foundation
 import MuxHavenCore
+import MuxHavenIngress
 @testable import MuxHavenHost
 import Testing
 
@@ -15,6 +16,15 @@ struct AdapterLaunchTests {
         "MUXHAVEN_OPENCODE_PROFILE", "MUXHAVEN_OPENCODE_VERSION",
         "MUXHAVEN_OPENCODE_TUI_PID", "MUXHAVEN_OPENCODE_STARTUP_EXECUTABLE",
         "MUXHAVEN_OPENCODE_RECOVERY_PROFILE",
+        MuxHavenEnvironment.agent, MuxHavenEnvironment.agentCredential,
+        MuxHavenEnvironment.agentSocket,
+    ]
+
+    /// These values are launch-owned by one Claude main process. A saved spec
+    /// must never be able to inject them into any launch or surface.
+    private let orchestrationLaunchKeys = [
+        MuxHavenEnvironment.agent, MuxHavenEnvironment.agentCredential,
+        MuxHavenEnvironment.agentSocket,
     ]
 
     private func spec(environment: [String: String] = [:], openCodeConfiguration: OpenCodeConfigurationReference? = nil) -> TerminalLaunchSpec {
@@ -46,13 +56,28 @@ struct AdapterLaunchTests {
         let base = inherited()
         let explicit = Dictionary(uniqueKeysWithValues: inheritedLaunchKeys.map { ($0, "explicit-" + $0) })
         let overridden = HarnessLaunchEnvironment.make(spec(environment: explicit), base: base)
-        for key in inheritedLaunchKeys {
+        for key in inheritedLaunchKeys where !orchestrationLaunchKeys.contains(key) {
             #expect(overridden[key] == explicit[key], "explicit \(key) must win over inherited scrub")
+        }
+        for key in orchestrationLaunchKeys {
+            #expect(overridden[key] == nil, "saved \(key) must never inject an ephemeral orchestration value")
         }
         let empty = Dictionary(uniqueKeysWithValues: inheritedLaunchKeys.map { ($0, "") })
         let blanked = HarnessLaunchEnvironment.make(spec(environment: empty), base: base)
-        for key in inheritedLaunchKeys {
+        for key in inheritedLaunchKeys where !orchestrationLaunchKeys.contains(key) {
             #expect(blanked[key] == "", "explicit empty \(key) must survive")
+        }
+        for key in orchestrationLaunchKeys {
+            #expect(blanked[key] == nil, "blanked \(key) must stay absent")
+        }
+    }
+
+    @Test func conversationEnvironmentNeverInheritsOrLoadsOrchestrationValues() {
+        let base = inherited()
+        let saved = Dictionary(uniqueKeysWithValues: inheritedLaunchKeys.map { ($0, "saved-" + $0) })
+        let environment = HarnessLaunchEnvironment.conversation(base: base, saved: saved, configuration: nil)
+        for key in orchestrationLaunchKeys {
+            #expect(environment[key] == nil, "conversation must not gain \(key)")
         }
     }
 
@@ -114,5 +139,42 @@ struct AdapterLaunchTests {
         #expect(throws: (any Error).self) { try ClaudeCodeAdapter.launch(terminalID: TerminalSessionID(), context: context) }
         #expect(throws: (any Error).self) { try CodexAdapter.launch(terminalID: TerminalSessionID(), context: context) }
         #expect(throws: (any Error).self) { try OpenCodeAdapter.launch(terminalID: TerminalSessionID(), context: context) }
+    }
+
+    @Test func claudeAdapterCarriesFreshOrchestrationOnlyIntoThisLaunch() throws {
+        var context = HarnessLaunchContext(runtimeDirectory: URL(fileURLWithPath: "/tmp/synthetic terminal"),
+            statusSocket: URL(fileURLWithPath: "/tmp/synthetic.sock"),
+            hookExecutable: URL(fileURLWithPath: "/tmp/synthetic-hook"), harnessExecutable: "synthetic-claude")
+        context.codexNotifyConfiguration = .absent
+        context.claudeOrchestration = ClaudeAgentOrchestrationLaunch(
+            credential: "synthetic-agent-credential",
+            socket: URL(fileURLWithPath: "/tmp/synthetic-agent.sock"),
+            helperExecutable: URL(fileURLWithPath: "/tmp/My Apps/muxhaven-agent"))
+        let launch = try ClaudeCodeAdapter.launch(terminalID: TerminalSessionID(), context: context)
+        #expect(launch.environment[MuxHavenEnvironment.agentCredential] == "synthetic-agent-credential")
+        #expect(launch.environment[MuxHavenEnvironment.agentSocket] == "/tmp/synthetic-agent.sock")
+        #expect(launch.environment[MuxHavenEnvironment.agent] == "/tmp/My Apps/muxhaven-agent")
+        #expect(launch.arguments.contains("--append-system-prompt"))
+        #expect(!launch.arguments.contains("synthetic-agent-credential"))
+        #expect(launch.generatedFiles.count == 1)
+    }
+
+    @Test func claudeAdapterRejectsAmbiguousUserOptionsForAnOrchestrationMain() {
+        var context = HarnessLaunchContext(runtimeDirectory: URL(fileURLWithPath: "/tmp/synthetic terminal"),
+            statusSocket: URL(fileURLWithPath: "/tmp/synthetic.sock"),
+            hookExecutable: URL(fileURLWithPath: "/tmp/synthetic-hook"), harnessExecutable: "synthetic-claude")
+        context.codexNotifyConfiguration = .absent
+        context.claudeOrchestration = ClaudeAgentOrchestrationLaunch(
+            credential: "synthetic-agent-credential",
+            socket: URL(fileURLWithPath: "/tmp/synthetic-agent.sock"))
+        for arguments in [["--settings", "/tmp/user.json"], ["--append-system-prompt", "user"],
+                          ["--system-prompt-file", "/tmp/user.md"], ["--bare"]] {
+            context.claudeUserArguments = arguments
+            #expect(throws: (any Error).self) {
+                try ClaudeCodeAdapter.launch(terminalID: TerminalSessionID(), context: context)
+            }
+        }
+        context.claudeUserArguments = ["--model", "sonnet"]
+        _ = try? ClaudeCodeAdapter.launch(terminalID: TerminalSessionID(), context: context)
     }
 }

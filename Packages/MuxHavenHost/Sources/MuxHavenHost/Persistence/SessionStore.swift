@@ -52,10 +52,46 @@ public final class SessionStore: @unchecked Sendable {
         "conversation_contexts": "CREATE TABLE conversation_contexts (terminal_id TEXT PRIMARY KEY NOT NULL, record_id TEXT NOT NULL, generation TEXT NOT NULL, restoration BLOB NOT NULL)",
     ]
 
+    /// Host-owned agent-orchestration rows. They are additive to surface schema
+    /// 3: an older catalogue without them remains valid, and the writer creates
+    /// them transactionally without rewriting records or the schema version.
+    static let agentTables: Set<String> = [
+        "agent_families", "agent_members", "agent_operations", "agent_events",
+        "agent_requests", "agent_notices", "agent_control",
+    ]
+    static let agentIndexes: Set<String> = [
+        "agent_families_credential", "agent_members_main", "agent_operations_main",
+        "agent_events_dedupe", "agent_events_pending", "agent_requests_open",
+        "agent_notices_open", "agent_control_main",
+    ]
+    private static let agentDefinitions: [String: String] = [
+        "agent_families": "CREATE TABLE agent_families (main_id TEXT PRIMARY KEY NOT NULL, credential_hash TEXT NOT NULL, credential_revision INTEGER NOT NULL CHECK (credential_revision > 0), host_generation TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+        "agent_members": "CREATE TABLE agent_members (record_id TEXT PRIMARY KEY NOT NULL, main_id TEXT NOT NULL, parent_id TEXT, role TEXT NOT NULL CHECK (role IN ('main','child')), one_shot INTEGER NOT NULL CHECK (one_shot IN (0,1)), title TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, CHECK ((role = 'main' AND parent_id IS NULL AND record_id = main_id) OR (role = 'child' AND parent_id IS NOT NULL AND parent_id = main_id AND record_id <> main_id)))",
+        "agent_operations": "CREATE TABLE agent_operations (operation_id TEXT PRIMARY KEY NOT NULL, main_id TEXT, kind TEXT NOT NULL CHECK (kind IN ('createMain','spawn','send','answer','permit','stop')), child_id TEXT, intent TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('reserved','unknown','started','settled')), credential_hash TEXT, credential_revision INTEGER, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+        "agent_events": "CREATE TABLE agent_events (event_id TEXT PRIMARY KEY NOT NULL, main_id TEXT NOT NULL, child_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('waiting','permission','completed','failed','attention')), observed_at REAL NOT NULL, detail TEXT, request_id TEXT, result BLOB, dedupe_key TEXT NOT NULL, terminal_id TEXT, host_generation TEXT, claim_id TEXT, claim_expires_at REAL, acknowledged_at REAL, resolved_by TEXT CHECK (resolved_by IN ('acknowledge','status','control','replaced')), created_at REAL NOT NULL)",
+        "agent_requests": "CREATE TABLE agent_requests (child_id TEXT NOT NULL, request_id TEXT NOT NULL, binding TEXT NOT NULL, event_id TEXT NOT NULL, main_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('permission','form')), tool TEXT NOT NULL, detail TEXT, created_at REAL NOT NULL, resolved_at REAL, resolution TEXT CHECK (resolution IN ('acknowledged','replaced','control','status','dismissed')), PRIMARY KEY (child_id, request_id, binding))",
+        "agent_notices": "CREATE TABLE agent_notices (notice_id TEXT PRIMARY KEY NOT NULL, main_id TEXT NOT NULL, child_id TEXT, kind TEXT NOT NULL CHECK (kind IN ('userRequested','approvalRequired','unhandledFailure')), message TEXT NOT NULL, request_id TEXT, event_id TEXT, revision_key TEXT, due_at REAL, created_at REAL NOT NULL, resolved_at REAL, resolution TEXT CHECK (resolution IN ('acknowledged','status','control','replaced','returnControl','dismissed')))",
+        "agent_control": "CREATE TABLE agent_control (child_id TEXT PRIMARY KEY NOT NULL, main_id TEXT NOT NULL, takeover INTEGER NOT NULL CHECK (takeover IN (0,1)), updated_at REAL NOT NULL)",
+        "agent_families_credential": "CREATE UNIQUE INDEX agent_families_credential ON agent_families(credential_hash)",
+        "agent_members_main": "CREATE INDEX agent_members_main ON agent_members(main_id, role, record_id)",
+        "agent_operations_main": "CREATE INDEX agent_operations_main ON agent_operations(main_id, state, updated_at)",
+        "agent_events_dedupe": "CREATE UNIQUE INDEX agent_events_dedupe ON agent_events(main_id, child_id, dedupe_key)",
+        "agent_events_pending": "CREATE INDEX agent_events_pending ON agent_events(main_id, acknowledged_at, observed_at, event_id)",
+        "agent_requests_open": "CREATE INDEX agent_requests_open ON agent_requests(main_id, resolved_at, created_at)",
+        "agent_notices_open": "CREATE INDEX agent_notices_open ON agent_notices(main_id, resolved_at, due_at)",
+        "agent_control_main": "CREATE INDEX agent_control_main ON agent_control(main_id)",
+    ]
+
     let lock = NSRecursiveLock()
     var database: OpaquePointer?
     public private(set) var hostID: UUID = UUID()
     let managed: Bool
+    /// True when the validated catalogue contains the complete additive agent
+    /// orchestration schema. Older surface catalogues remain readable without it.
+    private(set) var agentSchemaPresent = false
+    public var supportsAgentOrchestration: Bool {
+        managed && schemaVersion == 3 && agentSchemaPresent
+    }
     /// Test-only fault seam at the real catalogue write boundary. It is inert
     /// unless a regression installs it to model a failed save before a local
     /// destructive call.
@@ -113,6 +149,7 @@ public final class SessionStore: @unchecked Sendable {
                         try Self.verifyManagedSchema(database, version: Int(writerLayout.rawValue))
                     }
                     schemaVersion = Int(writerLayout.rawValue)
+                    agentSchemaPresent = writerLayout == .surface
                 case 1:
                     // Old validated history remains readable, never writer-compatible.
                     // No configure/WAL/schema mutation precedes this fence.
@@ -124,13 +161,24 @@ public final class SessionStore: @unchecked Sendable {
                 case 2, 3:
                     guard readOnly || version == writerLayout.rawValue else { throw SessionStoreError.incompatibleSchema }
                     try Self.verifyManagedSchema(database, version: Int(version))
+                    let agentState = try Self.agentSchemaState(database)
+                    if agentState == .partial { throw SessionStoreError.incompatibleSchema }
                     let identity = try Self.readManagedIdentity(
                         database, expectedNamespace: expectedNamespace)
                     guard existingHostID == nil || identity == existingHostID else { throw SessionStoreError.invalidRecord }
                     existingManagedIdentity = identity
                     schemaVersion = Int(version)
+                    agentSchemaPresent = agentState == .complete
                     if !readOnly {
                         try Self.configure(database)
+                        // Additive only: a validated surface catalogue from an
+                        // earlier build gains the orchestration rows without a
+                        // record rewrite or version change.
+                        if version == 3, agentState == .absent, writerLayout == .surface {
+                            try Self.transaction(database) { try Self.createAgentSchema(database) }
+                            try Self.verifyManagedSchema(database, version: 3)
+                            agentSchemaPresent = true
+                        }
                     }
                 default:
                     throw SessionStoreError.incompatibleSchema
@@ -264,7 +312,26 @@ public final class SessionStore: @unchecked Sendable {
         try createManagedOperationTables(database)
         if layout == .surface {
             for definition in schema3Definitions.values { try run(database, definition) }
+            try createAgentSchema(database)
         }
+    }
+
+    /// Creates only the additive orchestration rows. Callers validate the
+    /// surrounding catalogue and run this in a transaction.
+    private static func createAgentSchema(_ database: OpaquePointer) throws {
+        for name in agentDefinitions.keys.sorted() {
+            guard let definition = agentDefinitions[name] else { throw SessionStoreError.incompatibleSchema }
+            try run(database, definition)
+        }
+    }
+
+    enum AgentSchemaState: Equatable { case absent, complete, partial }
+
+    private static func agentSchemaState(_ database: OpaquePointer) throws -> AgentSchemaState {
+        let actual = try objects(database)
+        let present = actual.intersection(agentTables.union(agentIndexes))
+        if present.isEmpty { return .absent }
+        return present == agentTables.union(agentIndexes) ? .complete : .partial
     }
 
     private static func createManagedOperationTables(_ database: OpaquePointer) throws {
@@ -406,8 +473,12 @@ public final class SessionStore: @unchecked Sendable {
 
     private static func verifyManagedSchema(_ database: OpaquePointer, version: Int = 3) throws {
         let expectedTables = version == 3 ? schema3Tables : schema2Tables
-        guard try tables(database) == expectedTables,
-              try objects(database) == expectedTables.union(schema2Indexes) else {
+        let agentState = try agentSchemaState(database)
+        if version != 3, agentState != .absent { throw SessionStoreError.incompatibleSchema }
+        guard agentState != .partial,
+              try tables(database) == expectedTables.union(agentState == .complete ? agentTables : []),
+              try objects(database) == expectedTables.union(schema2Indexes)
+                .union(agentState == .complete ? agentTables.union(agentIndexes) : []) else {
             throw SessionStoreError.incompatibleSchema
         }
         try verifyColumns(database, "meta", [
@@ -487,6 +558,127 @@ public final class SessionStore: @unchecked Sendable {
         try verifyIndexes(database, table: "transfer_attempt_cleanups", primaryKey: ["terminal_id"], unique: [])
         try verifyDefinitions(database, schema2Definitions)
         if version == 3 { try verifyDefinitions(database, schema3Definitions) }
+        guard agentState == .complete else { return }
+        try verifyColumns(database, "agent_families", [
+            ColumnShape("main_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("credential_hash", "TEXT", notNull: true),
+            ColumnShape("credential_revision", "INTEGER", notNull: true),
+            ColumnShape("host_generation", "TEXT", notNull: true),
+            ColumnShape("created_at", "REAL", notNull: true),
+            ColumnShape("updated_at", "REAL", notNull: true),
+        ])
+        try verifyColumns(database, "agent_members", [
+            ColumnShape("record_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("main_id", "TEXT", notNull: true),
+            ColumnShape("parent_id", "TEXT", notNull: false),
+            ColumnShape("role", "TEXT", notNull: true),
+            ColumnShape("one_shot", "INTEGER", notNull: true),
+            ColumnShape("title", "TEXT", notNull: true),
+            ColumnShape("created_at", "REAL", notNull: true),
+            ColumnShape("updated_at", "REAL", notNull: true),
+        ])
+        try verifyColumns(database, "agent_operations", [
+            ColumnShape("operation_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("main_id", "TEXT", notNull: false),
+            ColumnShape("kind", "TEXT", notNull: true),
+            ColumnShape("child_id", "TEXT", notNull: false),
+            ColumnShape("intent", "TEXT", notNull: true),
+            ColumnShape("state", "TEXT", notNull: true),
+            ColumnShape("credential_hash", "TEXT", notNull: false),
+            ColumnShape("credential_revision", "INTEGER", notNull: false),
+            ColumnShape("created_at", "REAL", notNull: true),
+            ColumnShape("updated_at", "REAL", notNull: true),
+        ])
+        try verifyColumns(database, "agent_events", [
+            ColumnShape("event_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("main_id", "TEXT", notNull: true),
+            ColumnShape("child_id", "TEXT", notNull: true),
+            ColumnShape("kind", "TEXT", notNull: true),
+            ColumnShape("observed_at", "REAL", notNull: true),
+            ColumnShape("detail", "TEXT", notNull: false),
+            ColumnShape("request_id", "TEXT", notNull: false),
+            ColumnShape("result", "BLOB", notNull: false),
+            ColumnShape("dedupe_key", "TEXT", notNull: true),
+            ColumnShape("terminal_id", "TEXT", notNull: false),
+            ColumnShape("host_generation", "TEXT", notNull: false),
+            ColumnShape("claim_id", "TEXT", notNull: false),
+            ColumnShape("claim_expires_at", "REAL", notNull: false),
+            ColumnShape("acknowledged_at", "REAL", notNull: false),
+            ColumnShape("resolved_by", "TEXT", notNull: false),
+            ColumnShape("created_at", "REAL", notNull: true),
+        ])
+        try verifyColumns(database, "agent_requests", [
+            ColumnShape("child_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("request_id", "TEXT", notNull: true, primaryKey: 2),
+            ColumnShape("binding", "TEXT", notNull: true, primaryKey: 3),
+            ColumnShape("event_id", "TEXT", notNull: true),
+            ColumnShape("main_id", "TEXT", notNull: true),
+            ColumnShape("kind", "TEXT", notNull: true),
+            ColumnShape("tool", "TEXT", notNull: true),
+            ColumnShape("detail", "TEXT", notNull: false),
+            ColumnShape("created_at", "REAL", notNull: true),
+            ColumnShape("resolved_at", "REAL", notNull: false),
+            ColumnShape("resolution", "TEXT", notNull: false),
+        ])
+        try verifyColumns(database, "agent_notices", [
+            ColumnShape("notice_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("main_id", "TEXT", notNull: true),
+            ColumnShape("child_id", "TEXT", notNull: false),
+            ColumnShape("kind", "TEXT", notNull: true),
+            ColumnShape("message", "TEXT", notNull: true),
+            ColumnShape("request_id", "TEXT", notNull: false),
+            ColumnShape("event_id", "TEXT", notNull: false),
+            ColumnShape("revision_key", "TEXT", notNull: false),
+            ColumnShape("due_at", "REAL", notNull: false),
+            ColumnShape("created_at", "REAL", notNull: true),
+            ColumnShape("resolved_at", "REAL", notNull: false),
+            ColumnShape("resolution", "TEXT", notNull: false),
+        ])
+        try verifyColumns(database, "agent_control", [
+            ColumnShape("child_id", "TEXT", notNull: true, primaryKey: 1),
+            ColumnShape("main_id", "TEXT", notNull: true),
+            ColumnShape("takeover", "INTEGER", notNull: true),
+            ColumnShape("updated_at", "REAL", notNull: true),
+        ])
+        try verifyIndexes(database, table: "agent_families", primaryKey: ["main_id"], unique: [],
+                          named: ["agent_families_credential": NamedIndex(
+                              unique: true, columns: [IndexColumn(name: "credential_hash", descending: 0)])])
+        try verifyIndexes(database, table: "agent_members", primaryKey: ["record_id"], unique: [],
+                          named: ["agent_members_main": NamedIndex(unique: false, columns: [
+                              IndexColumn(name: "main_id", descending: 0),
+                              IndexColumn(name: "role", descending: 0),
+                              IndexColumn(name: "record_id", descending: 0)])])
+        try verifyIndexes(database, table: "agent_operations", primaryKey: ["operation_id"], unique: [],
+                          named: ["agent_operations_main": NamedIndex(unique: false, columns: [
+                              IndexColumn(name: "main_id", descending: 0),
+                              IndexColumn(name: "state", descending: 0),
+                              IndexColumn(name: "updated_at", descending: 0)])])
+        try verifyIndexes(database, table: "agent_events", primaryKey: ["event_id"], unique: [],
+                          named: [
+                              "agent_events_dedupe": NamedIndex(unique: true, columns: [
+                                  IndexColumn(name: "main_id", descending: 0),
+                                  IndexColumn(name: "child_id", descending: 0),
+                                  IndexColumn(name: "dedupe_key", descending: 0)]),
+                              "agent_events_pending": NamedIndex(unique: false, columns: [
+                                  IndexColumn(name: "main_id", descending: 0),
+                                  IndexColumn(name: "acknowledged_at", descending: 0),
+                                  IndexColumn(name: "observed_at", descending: 0),
+                                  IndexColumn(name: "event_id", descending: 0)]),
+                          ])
+        try verifyIndexes(database, table: "agent_requests", primaryKey: ["child_id", "request_id", "binding"], unique: [],
+                          named: ["agent_requests_open": NamedIndex(unique: false, columns: [
+                              IndexColumn(name: "main_id", descending: 0),
+                              IndexColumn(name: "resolved_at", descending: 0),
+                              IndexColumn(name: "created_at", descending: 0)])])
+        try verifyIndexes(database, table: "agent_notices", primaryKey: ["notice_id"], unique: [],
+                          named: ["agent_notices_open": NamedIndex(unique: false, columns: [
+                              IndexColumn(name: "main_id", descending: 0),
+                              IndexColumn(name: "resolved_at", descending: 0),
+                              IndexColumn(name: "due_at", descending: 0)])])
+        try verifyIndexes(database, table: "agent_control", primaryKey: ["child_id"], unique: [],
+                          named: ["agent_control_main": NamedIndex(unique: false, columns: [
+                              IndexColumn(name: "main_id", descending: 0)])])
+        try verifyDefinitions(database, agentDefinitions)
     }
 
     /// Exact definitions of the tables and named indexes this catalogue owns.

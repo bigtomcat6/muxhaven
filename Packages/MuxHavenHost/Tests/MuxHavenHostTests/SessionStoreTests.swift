@@ -161,8 +161,8 @@ struct SessionStoreTests {
         let route = HostRecordRoute(recordID: recordID, current: HostedTerminalReference(
             host: owner, terminalID: terminalID), revision: 1)
         #expect(throws: HostLifecycleIssue.unavailable) { try store.recordForRoute(route) }
-        let saved = try store.publishConversationCreate(id: id, currentRoute: route)
-        #expect(try store.publishConversationCreate(id: id, currentRoute: route) == saved)
+        let saved = try store.publishConversationCreate(id: id, request: request, currentRoute: route)
+        #expect(try store.publishConversationCreate(id: id, request: request, currentRoute: route) == saved)
         #expect(try store.conversationRestoration(terminalID: terminalID) == home)
         #expect(try store.count() == 1)
         var updated = saved
@@ -281,7 +281,8 @@ struct SessionStoreTests {
         do {
             let fixture = try SessionStore(directory: url, managed: true)
             try fixture.save(record)
-            for table in ["surface_replacement_attempts", "conversation_stop_intents", "conversation_stop_receipts", "conversation_contexts"] {
+            for table in ["surface_replacement_attempts", "conversation_stop_intents", "conversation_stop_receipts", "conversation_contexts",
+                          "agent_families", "agent_members", "agent_operations", "agent_events", "agent_requests", "agent_notices", "agent_control"] {
                 try fixture.execute("DROP TABLE \(table)")
             }
             try fixture.execute("PRAGMA user_version=2")

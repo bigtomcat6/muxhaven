@@ -23,37 +23,42 @@ keep both locks synchronized when intentionally updating dependencies.
 The hosted release build uses the committed root workspace lock for strict
 dependency resolution.
 
-The app, Host and Hook are native targets that link the existing Swift package
-libraries. Their source files remain in `Apps/`. The native targets use the
-Package Access Identifier derived from the checked-out root directory (normalized,
-last component, lowercase, then C99 identifier mangling), matching SwiftPM's
-local package identity. This preserves existing `package` API access; the
-manifest display name is not that identity. GitHub Actions checks the public
-repository out as `muxhaven`, so the derived identity is `muxhaven`; keep the
-workspace directory name stable. See [Swift package access](https://docs.swift.org/swift-book/documentation/the-swift-programming-language/accesscontrol/).
+The app, Host, Hook and agent helper are native targets that link the existing
+Swift package libraries. Their source files remain in `Apps/`. The native
+targets use the Package Access Identifier derived from the checked-out root
+directory (normalized, last component, lowercase, then C99 identifier mangling),
+matching SwiftPM's local package identity. This preserves existing `package`
+API access; the manifest display name is not that identity. GitHub Actions checks
+the public repository out as `muxhaven`, so the derived identity is `muxhaven`;
+keep the workspace directory name stable. See [Swift package access](https://docs.swift.org/swift-book/documentation/the-swift-programming-language/accesscontrol/).
 The resources-only bundle keeps
 the flat `MuxHaven_MuxHavenMac.bundle` layout used by `Strings`. Explicit Copy
-Files phases preserve the Host, Hook and launch-agent paths expected at runtime.
+Files phases preserve the Host, Hook, agent-helper and launch-agent paths
+expected at runtime. App resources also carry
+`Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md`,
+the orchestration prompt the Host reads.
 The icon phase decodes the existing committed base64 icon before app signing.
-The `Assemble independent Host support app` phase then runs the reviewable
-`assemble-support-app.sh` owner. That phase invokes the same Host manifest
-generator and support-app assembler as the local build with the native target's
-effective `ARCHS`, `CONFIGURATION`, `MACOSX_DEPLOYMENT_TARGET` and
+The `Assemble Host support app and pinned observation helper` phase delegates to
+the checked-in `assemble-support-app.sh` owner. That phase invokes the same Host
+manifest generator and support-app assembler as the local build with the native
+target's effective `ARCHS`, `CONFIGURATION`, `MACOSX_DEPLOYMENT_TARGET` and
 `SWIFT_VERSION`, writing its own `Contents/Resources/host-build.json` and
 build-qualified launch agent under `Contents/Helpers/MuxHavenHostRuntime.app`.
-The Host and Hook targets skip installation, and Archive may expose their
+The Host, Hook and Agent targets skip installation, and Archive may expose their
 `BUILT_PRODUCTS_DIR` entries as symlinks. The phase instead validates the regular,
 owned executable copies already embedded by Xcode at
-`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/muxhaven-host` and
-`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/muxhaven-hook`. It stages just
-those two files in a private, uniquely named `TARGET_TEMP_DIR` directory for the
+`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/muxhaven-host`,
+`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/muxhaven-hook` and
+`$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/muxhaven-agent`.
+It stages those three executables and the `MuxHaven_MuxHavenIngress.bundle`
+prompt resource in a private, uniquely named `TARGET_TEMP_DIR` directory for the
 unchanged assembler, removes only that temporary stage on exit, and writes the
 nested app beside the desktop at the archive's `TARGET_BUILD_DIR` installation
-root. It neither follows nor changes the product symlinks. Before it returns, it signs
-the nested hook, Host and support app inside-out with the current Xcode
-`EXPANDED_CODE_SIGN_IDENTITY` (hardened runtime when Xcode requests it) and
-verifies the sealed bundle, so Xcode's automatic outer desktop signature never
-wraps an unsigned support app. An explicitly unsigned build
+root. It neither follows nor changes the product symlinks. Before it returns, it
+signs the nested hook, agent helper, Host and support app inside-out with the
+current Xcode `EXPANDED_CODE_SIGN_IDENTITY` (hardened runtime when Xcode requests
+it) and verifies the sealed bundle, so Xcode's automatic outer desktop signature
+never wraps an unsigned support app. An explicitly unsigned build
 (`CODE_SIGNING_ALLOWED=NO`) skips that step and still requires the separate
 Developer ID packaging re-sign; a signing build without a resolved identity
 fails closed instead of publishing an unsigned nested app.
@@ -68,12 +73,14 @@ It requires the release run identity, exact source SHA and a `v0.1.x` tag.
 Distribution scripts validate this receipt before Developer ID signing and
 notarization. Final Developer ID signing is a separate packaging step; any Xcode
 archive signing is not release signing. `scripts/release/package-dmg.sh` signs the
-legacy hook, observation helper and Host, then the nested support hook, Host and
-support app, then the desktop app, and verifies the support app as a standalone
-signed artifact. The archive validator checks the exact six-Mach-O inventory
-(desktop app, observation helper, legacy Host and Hook, nested support Host and
-Hook), the nested manifest/key, build-qualified bundle and agent identities, and
-the absence of desktop receipts inside the support app.
+legacy hook, agent helper, observation helper and Host, then the nested support
+hook, agent helper, Host and support app, then the desktop app, and verifies the
+support app as a standalone signed artifact. The archive validator checks the
+exact eight-Mach-O inventory (desktop app, observation helper, legacy Host, Hook
+and agent helper, nested support Host, Hook and agent helper), the prompt in both
+desktop and nested `MuxHaven_MuxHavenIngress.bundle` resources, the nested
+manifest/key, build-qualified bundle and agent identities, and the absence of
+desktop receipts inside the support app.
 
 Read-only local checks are `xcodebuild -list -workspace
 MuxHavenRelease.xcworkspace` and `xcodebuild -showBuildSettings -project

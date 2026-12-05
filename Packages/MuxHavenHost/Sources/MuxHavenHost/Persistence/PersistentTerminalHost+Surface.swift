@@ -11,7 +11,7 @@ extension PersistentTerminalHost {
 
     public func createConversation(_ request: OpenCodeConversationRequest, operationID: UUID) async throws -> TerminalSession {
         guard request.pinnedServiceGeneration == nil else { throw HostLifecycleIssue.wrongOwner }
-        return try await createConversation(request, operationID: operationID, service: nil)
+        return try await createConversation(request, operationID: operationID, service: nil, agentChildMain: nil)
     }
 
     public func createPinnedAutomationDraft(in directory: String, service: OpenCodeAutomationService,
@@ -21,15 +21,20 @@ extension PersistentTerminalHost {
         guard await runtimeInfo()?.supportsPinnedAutomationDraft == true else { throw HostLifecycleIssue.unsupported }
         guard !stopped else { throw HostLifecycleIssue.unavailable }
         return try await createConversation(.init(workingDirectory: directory,
-            pinnedServiceGeneration: service.serviceGeneration), operationID: operationID, service: service)
+            pinnedServiceGeneration: service.serviceGeneration), operationID: operationID,
+            service: service, agentChildMain: nil)
     }
 
-    private func createConversation(_ request: OpenCodeConversationRequest, operationID: UUID,
-                                    service: OpenCodeAutomationService?) async throws -> TerminalSession {
+    func createConversation(_ request: OpenCodeConversationRequest, operationID: UUID,
+                            service: OpenCodeAutomationService?,
+                            agentChildMain: SessionRecordID?) async throws -> TerminalSession {
         guard allowsSurfaceOperations else { throw HostLifecycleIssue.unsupported }
+        guard agentChildMain == nil || policy != nil else { throw HostLifecycleIssue.unsupported }
         guard !stopped else { throw HostLifecycleIssue.unavailable }
         if let previous = conversationCreateOperations[operationID] {
-            guard previous.request == request else { throw HostLifecycleIssue.staleReview }
+            guard previous.request == request, previous.agentChildMain == agentChildMain else {
+                throw HostLifecycleIssue.staleReview
+            }
             let result = try await previous.task.value
             if let policy {
                 guard await local.surfaceSession(result.id)?.process.isLive == true else { throw HostLifecycleIssue.targetOutcomeUnknown }
@@ -40,8 +45,9 @@ extension PersistentTerminalHost {
         }
         guard createOperations[operationID] == nil, operations[operationID] == nil else { throw HostLifecycleIssue.staleReview }
         guard conversationCreateOperations.count < 2_048 else { throw TerminalHostError.tooManyTerminals }
-        let task = Task { try await self.performConversationCreate(request, operationID: operationID, service: service) }
-        conversationCreateOperations[operationID] = (request, task)
+        let task = Task { try await self.performConversationCreate(
+            request, operationID: operationID, service: service, agentChildMain: agentChildMain) }
+        conversationCreateOperations[operationID] = (request, agentChildMain, task)
         do {
             return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         } catch {
@@ -54,12 +60,16 @@ extension PersistentTerminalHost {
     }
 
     private func performConversationCreate(_ request: OpenCodeConversationRequest, operationID: UUID,
-                                           service: OpenCodeAutomationService?) async throws -> TerminalSession {
+                                           service: OpenCodeAutomationService?,
+                                           agentChildMain: SessionRecordID?) async throws -> TerminalSession {
         observeIfNeeded()
         guard !stopped else { throw HostFailureDiagnostics.notRunning("createConversation.stopped", generation: generation, stopped: stopped) }
         if let policy {
-            return try await createManagedConversation(request, operationID: operationID, policy: policy, service: service)
+            return try await createManagedConversation(
+                request, operationID: operationID, policy: policy,
+                service: service, agentChildMain: agentChildMain)
         }
+        let agentChild = agentChildMain != nil
         let intent = TerminalSession(
             title: "OpenCode",
             workingDirectory: request.workingDirectory,
@@ -71,7 +81,8 @@ extension PersistentTerminalHost {
             openCodeConversationSelected: nil
         )
         let created = try await local.createConversation(
-            request, id: intent.id, pinned: request.pinnedServiceGeneration)
+            request, id: intent.id, pinned: request.pinnedServiceGeneration,
+            agentChild: agentChild)
         // The last suspension is over. A cancelled create or a stopped owner must not
         // store or publish a running record; roll the provisional surface back by
         // releasing its lease (never End).
@@ -92,14 +103,16 @@ extension PersistentTerminalHost {
     }
 
     private func createManagedConversation(_ request: OpenCodeConversationRequest, operationID: UUID,
-                                            policy: ManagedHostPolicy, service: OpenCodeAutomationService?) async throws -> TerminalSession {
+                                            policy: ManagedHostPolicy, service: OpenCodeAutomationService?,
+                                            agentChildMain: SessionRecordID?) async throws -> TerminalSession {
+        let agentChild = agentChildMain != nil
         // HostRuntime's service authorization generation must be the executing
         // managed generation. Refuse before even catalogue/directory intent if
         // startup wired two different identities; never rewrite a service ticket.
         guard try await local.serviceHostGeneration() == policy.reference.generation,
               policy.reference.generation == generation,
               policy.reference.hostID == hostID else { throw HostLifecycleIssue.invalidRuntime }
-        let intent = try SessionStore.operationIntent(for: request)
+        let intent = try SessionStore.operationIntent(for: request, agentChildMain: agentChildMain)
         if let existing = try store.operation(id: operationID) {
             guard existing.intent == intent else { throw HostLifecycleIssue.staleReview }
             guard existing.state == .started else { throw HostLifecycleIssue.targetOutcomeUnknown }
@@ -108,7 +121,8 @@ extension PersistentTerminalHost {
             }
             // Catalogue acknowledgement may precede directory acknowledgement at
             // a crash. Repair with its original owner, never this process's UUID.
-            guard let acknowledgement = try store.conversationCreateAcknowledgement(id: operationID, request: request),
+            guard let acknowledgement = try store.conversationCreateAcknowledgement(id: operationID, request: request,
+                                                                                    agentChildMain: agentChildMain),
                   acknowledgement.terminalID == existing.terminalID,
                   acknowledgement.host.hostID == hostID else { throw HostLifecycleIssue.targetOutcomeUnknown }
             guard let allocation = try await policy.allocation(id: operationID),
@@ -138,13 +152,15 @@ extension PersistentTerminalHost {
             guard ticket.hostGeneration == acknowledgement.host.generation,
                   ticket.launch.terminalID == existing.terminalID,
                   !stopped, !Task.isCancelled else { throw HostLifecycleIssue.targetOutcomeUnknown }
-            let record = try store.publishConversationCreate(id: operationID, currentRoute: route)
+            let record = try store.publishConversationCreate(id: operationID, request: request,
+                currentRoute: route, agentChildMain: agentChildMain)
+            pendingInitialPublication.remove(existing.terminalID)
             known[record.terminal.id] = record
             publish()
             return record.terminal
         }
         guard try await policy.allocation(id: operationID) == nil else { throw HostLifecycleIssue.targetOutcomeUnknown }
-        let prepared = try await local.prepareConversation(request)
+        let prepared = try await local.prepareConversation(request, agentChild: agentChild)
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
         let recordID = SessionRecordID(), terminalID = TerminalSessionID()
@@ -155,13 +171,15 @@ extension PersistentTerminalHost {
                 operationID: operationID, surface: .conversation,
                 pinnedOwner: .init(hostID: service.hostID, generation: service.hostGeneration))
             do {
-                _ = try store.beginConversationCreate(id: operationID, recordID: recordID, terminalID: terminalID, request: request)
+                _ = try store.beginConversationCreate(id: operationID, recordID: recordID,
+                    terminalID: terminalID, request: request, agentChildMain: agentChildMain)
             } catch {
                 try await policy.abortConversationCreateBeforeStart(allocation)
                 throw error
             }
         } else {
-            _ = try store.beginConversationCreate(id: operationID, recordID: recordID, terminalID: terminalID, request: request)
+            _ = try store.beginConversationCreate(id: operationID, recordID: recordID,
+                terminalID: terminalID, request: request, agentChildMain: agentChildMain)
             allocation = try await policy.reserveCreate(recordID: recordID, terminalID: terminalID,
                                                          operationID: operationID, surface: .conversation)
         }
@@ -174,7 +192,8 @@ extension PersistentTerminalHost {
             pendingInitialPublication.remove(terminalID)
             throw error
         }
-        guard case .execute = try store.admitConversationCreateStart(id: operationID, request: request) else {
+        guard case .execute = try store.admitConversationCreateStart(id: operationID, request: request,
+                                                                    agentChildMain: agentChildMain) else {
             throw HostLifecycleIssue.targetOutcomeUnknown
         }
         // Both durable start fences precede the first external acquisition. Any
@@ -183,10 +202,11 @@ extension PersistentTerminalHost {
         try Task.checkCancellation()
         pendingInitialPublication.insert(terminalID)
         let created = try await local.createConversation(
-            request, id: terminalID, pinned: request.pinnedServiceGeneration, prepared: prepared)
+            request, id: terminalID, pinned: request.pinnedServiceGeneration,
+            prepared: prepared, agentChild: agentChild)
         let restoration = try await liveConversationRestoration(created)
         try store.recordConversationCreateStarted(id: operationID, request: request, session: created,
-            owner: policy.reference, restoration: restoration)
+            owner: policy.reference, restoration: restoration, agentChildMain: agentChildMain)
         try await policy.recordStarted(operationID: operationID, terminalID: terminalID, reference: policy.reference)
         if let barrier = managedInitialPublicationBarrier { await barrier() }
         if stopped || Task.isCancelled {
@@ -196,7 +216,8 @@ extension PersistentTerminalHost {
         try await policy.commitCreate(recordID: recordID, terminalID: terminalID, operationID: operationID)
         guard let route = try await policy.route(recordID: recordID) else { throw HostLifecycleIssue.unavailable }
         _ = try await local.conversationServiceTicket(terminalID)
-        let record = try store.publishConversationCreate(id: operationID, currentRoute: route)
+        let record = try store.publishConversationCreate(id: operationID, request: request,
+            currentRoute: route, agentChildMain: agentChildMain)
         pendingInitialPublication.remove(terminalID)
         known[terminalID] = record
         publish()
@@ -236,6 +257,17 @@ extension PersistentTerminalHost {
     public func performConversationAction(_ id: TerminalSessionID, attachmentID: UUID,
                                           requestSequence: UInt64, action: OpenCodeConversationAction) async throws {
         try await requireManagedOwner(for: id)
+        // Only the conversation actor can admit a fresh, live attachment send.
+        // Non-send actions keep their existing direct path.
+        if case .send = action, let record = try store.record(terminalID: id),
+           let member = try store.agentMember(recordID: record.id), member.role == .child {
+            try await local.performConversationAction(id, attachmentID: attachmentID,
+                requestSequence: requestSequence, action: action) { [store, agentNow] in
+                try store.setAgentTakeover(childID: member.recordID, mainID: member.mainID,
+                                           takeover: true, at: agentNow())
+            }
+            return
+        }
         try await local.performConversationAction(
             id, attachmentID: attachmentID, requestSequence: requestSequence, action: action
         )
@@ -407,6 +439,11 @@ extension PersistentTerminalHost {
 
     private func switchToTUI(recordID: SessionRecordID, sourceID: TerminalSessionID,
                              replacementID: TerminalSessionID, operationID: UUID, draft: String?) async throws -> TerminalSession {
+        guard try store.agentChildMain(recordID) == nil else {
+            // A managed child is not a peer and its shared TUI generation must
+            // not receive a messaging credential or the launch-scoped skill.
+            throw TerminalHostError.launchFailed("Managed agent children stay on their Host-owned conversation surface")
+        }
         guard let source = try store.record(id: recordID), source.terminal.id == sourceID,
               source.terminal.process.isLive, source.terminal.surface == .conversation else {
             throw HostFailureDiagnostics.notRunning("switchToTUI.source", request: operationID, terminal: sourceID, generation: generation)
@@ -561,8 +598,10 @@ extension PersistentTerminalHost {
         // Validate the saved configuration and capture the exact launch input before
         // the durable start intent. A missing configuration must fail while the
         // directory operation is still provably pending, never after admission.
+        let isAgentChild = try store.agentChildMain(recordID) != nil
         let prepared = try await local.prepareConversation(
-            request, environment: launch.environment, launchContext: launch
+            request, environment: launch.environment, launchContext: launch,
+            agentChild: isAgentChild
         )
         try await validateSwitchFence(recordID, sourceID, operationID)
         var committed = false
@@ -573,7 +612,8 @@ extension PersistentTerminalHost {
                 created = try await local.createConversation(
                     request, id: replacementID, tabs: tabs, selected: intended,
                     environment: launch.environment, launchContext: launch,
-                    pinned: generationID, prepared: prepared
+                    pinned: generationID, prepared: prepared, agentChild: isAgentChild,
+                    freshAgentRoot: false
                 )
             } catch let error as OpenCodeServiceError {
                 switch error {
@@ -1253,9 +1293,11 @@ extension PersistentTerminalHost {
             metadata: previous.metadata
         )
         let id = TerminalSessionID()
+        let isAgentChild = try store.agentChildMain(replacement.id) != nil
         let created = try await local.createConversation(
             request, id: id, tabs: tabs, selected: targetID,
-            environment: target.launch.environment, launchContext: target.launch
+            environment: target.launch.environment, launchContext: target.launch,
+            agentChild: isAgentChild, freshAgentRoot: false
         )
         guard !stopped, !Task.isCancelled else {
             await local.discardConversation(created.id)
