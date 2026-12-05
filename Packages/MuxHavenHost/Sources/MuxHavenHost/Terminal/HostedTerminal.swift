@@ -27,6 +27,7 @@ final class HostedTerminal: @unchecked Sendable {
     private let sourceEndAdmission: HostSourceEndAdmission
     let changes: AsyncStream<Void>
     let initialSession: TerminalSession
+    typealias Write = @Sendable ([UInt8], @escaping @Sendable (Result<Int, LocalProcessError>) -> Void) -> Void
     /// True only for the Host-created ephemeral Claude orchestration main. An
     /// ordinary managed Claude launch keeps the #114 one-shot Stop guard.
     let isClaudeOrchestrationMain: Bool
@@ -38,7 +39,8 @@ final class HostedTerminal: @unchecked Sendable {
          onOpenCodeMonitoringLost: (@Sendable (TerminalSessionID, UUID) -> Void)? = nil, baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
          control: OpenCodeBridgeControlServer? = nil, controlRoutes: OpenCodeControlRoutes? = nil,
          claudeOrchestration: ClaudeAgentOrchestrationLaunch? = nil,
-         agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil) throws {
+         agentMessaging: AgentMessagingLaunch? = nil, agentMessagingSkill: URL? = nil,
+         write: Write? = nil) throws {
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         changes = stream
         isClaudeOrchestrationMain = claudeOrchestration != nil
@@ -56,6 +58,7 @@ final class HostedTerminal: @unchecked Sendable {
             return (state, state.session)
         }
         state = launched.0
+        state?.write = write
         initialSession = launched.1
     }
 
@@ -66,6 +69,25 @@ final class HostedTerminal: @unchecked Sendable {
     }
 
     func snapshot() -> TerminalSession { queue.sync { state!.session } }
+
+    /// Deterministic test access on the terminal's own serial queue. It never
+    /// escapes the state; tests use it only to interleave attach/detach with the
+    /// production queue and to inspect the exact attachment records.
+    func withStateForTesting<T>(_ body: (State) throws -> T) rethrows -> T {
+        try queue.sync { try body(state!) }
+    }
+
+    /// The canonical emulator grid for a read-only remote attach. The Host, not a viewer,
+    /// owns these dimensions; remote viewers never resize the PTY. Invalid dimensions are
+    /// reported as nil rather than substituted, so the caller fails visibly.
+    func currentGrid() -> TerminalGrid? {
+        queue.sync {
+            guard let state else { return nil }
+            let size = state.getWindowSize()
+            return try? TerminalGrid(columns: Int(size.ws_col), rows: Int(size.ws_row))
+        }
+    }
+
     /// Fresh managed resume evidence for the reviewed conversation. The target
     /// waits for this outside attach/input; a seeded snapshot or launch argument
     /// alone never proves that `--resume` found the session.
@@ -73,6 +95,14 @@ final class HostedTerminal: @unchecked Sendable {
         queue.sync { state?.statusRouter.claudeResumeEvidenceMatches(expected) ?? nil }
     }
     func attach(openCodeNativeTabsRevision: Int? = nil) -> TerminalAttachment { queue.sync { state!.attach(openCodeNativeTabsRevision: openCodeNativeTabsRevision) } }
+    /// A read-only observer for a network viewer. It renders the Host's canonical
+    /// presentation but never enters the local OpenCode tab-presentation negotiation,
+    /// takes focus or changes the local grid/metadata. A separately approved control
+    /// grant still addresses this exact attachment through the shared coordinator.
+    func attachPassive(retireOnReset: Bool = false,
+                       onEnd: @escaping @Sendable () -> Void) throws -> TerminalAttachment {
+        try queue.sync { try state!.attachPassive(retireOnReset: retireOnReset, onEnd: onEnd) }
+    }
     func attachAwaitingPresentation(openCodeNativeTabsRevision revision: Int?) async throws -> TerminalAttachment {
         let id = UUID(), cancellation = OpenCodeTabCancellation()
         return try await withTaskCancellationHandler {
@@ -98,6 +128,35 @@ final class HostedTerminal: @unchecked Sendable {
     }
     func detach(_ id: UUID) { queue.sync { state!.detach(id) } }
     func setFocus(_ id: UUID, focused: Bool) { queue.sync { state!.setFocus(id, focused: focused) } }
+
+    /// Synchronously fences future admitted input, then discards queued bytes
+    /// for the previous epoch. An already submitted kernel write still reports
+    /// its own result and is never replayed.
+    func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool = true,
+                             remoteAdmission: RemoteEffectAdmission? = nil) {
+        queue.sync {
+            state?.controlInputBarrier(epoch: epoch, attachment: attachment,
+                                       bounded: bounded, remoteAdmission: remoteAdmission)
+        }
+    }
+
+    /// Test-only evidence for the exact epoch/attachment gate used by the
+    /// permission verdict commit. The production commit reads the same state
+    /// inside its terminal-queue turn.
+    func controlIsCurrentForTesting(epoch: UUID, attachment: UUID) -> Bool {
+        queue.sync {
+            state?.controlIsCurrent(epoch: epoch, attachment: attachment) ?? false
+        }
+    }
+
+    func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
+                           completion: (@Sendable (Result<Void, any Error>) -> Void)? = nil) throws {
+        try queue.sync {
+            guard let state else { throw TerminalHostError.notRunning }
+            try state.admitControlInput(epoch: epoch, attachment: attachment,
+                                        event: event, completion: completion)
+        }
+    }
     func setClaudePermissionObserver(
         _ observer: (@Sendable (ClaudePermissionChange, TerminalSessionID) -> Void)?
     ) {
@@ -197,13 +256,23 @@ final class HostedTerminal: @unchecked Sendable {
         }
     }
     /// Writes the exact helper decision inside the terminal queue, then clears
-    /// the confirmation state only if that write succeeded.
+    /// the confirmation state only if that write succeeded. A network/control
+    /// watch passes its bound epoch and attachment: the commit runs only while
+    /// that exact grant still owns the terminal turn.
     @discardableResult
     func answerClaudePermission(requestID: UUID, decision: ClaudePermissionDecision,
+                                expectedControlEpoch: UUID? = nil,
+                                attachment: UUID? = nil,
                                 commit: () -> Bool) -> Bool {
         queue.sync {
-            state?.statusRouter.answerClaudePermission(requestID: requestID, decision: decision,
-                                                       commit: commit) ?? false
+            guard let state else { return false }
+            return state.statusRouter.answerClaudePermission(
+                requestID: requestID, decision: decision
+            ) {
+                guard state.controlIsCurrent(epoch: expectedControlEpoch,
+                                             attachment: attachment) else { return false }
+                return commit()
+            }
         }
     }
     func revokeClaudePermission(requestID: UUID) {
@@ -390,6 +459,15 @@ final class HostedTerminal: @unchecked Sendable {
             var encoder = PresentationEncoder()
             var needsResync = true
             var admitted = false
+            /// A network observer renders canonical presentation without owning the
+            /// local OpenCode tab strip, local focus or geometry.
+            var onPassiveEnd: (@Sendable () -> Void)?
+            var passive: Bool { onPassiveEnd != nil }
+            var retireOnPassiveReset = false
+            /// Monotonic event counter for passive attachments. Starts at 1 for the
+            /// initial reset and advances for every attempted delivery. A dropped
+            /// event retires the attachment; there is no replay or replacement reset.
+            var passiveSequence: UInt64 = 0
         }
         var attachments: [UUID: Attachment] = [:]
         private var focusedAttachments: Set<UUID> = []
@@ -398,7 +476,28 @@ final class HostedTerminal: @unchecked Sendable {
         private let performanceTrace: PresentationPerformanceTrace
         private var finished = false
         private var writes = TerminalWriteQueue()
+        var write: Write?
         private var writeFailed = false
+        /// Admitted control input is ordered separately from ordinary local
+        /// input so a revoked grant can discard its queued bytes. The active
+        /// kernel write remains charged until it reports completion.
+        private var controlInputEpoch: UUID?
+        private var controlInputAttachment: UUID?
+        private var remoteAdmission: RemoteEffectAdmission?
+        private var controlInputBounded = true
+        private struct ControlInputOperation {
+            let epoch: UUID
+            let attachment: UUID
+            let event: RemoteInputEvent
+            let completion: (@Sendable (Result<Void, any Error>) -> Void)?
+            var charge: Int {
+                if case .input(let bytes) = event { return max(1, bytes.count) }
+                return 16
+            }
+        }
+        private var controlInputQueue: [ControlInputOperation] = []
+        private var activeControlInput: UUID?
+        private var controlInputBytes: [UUID: Int] = [:]
         private var lastActivity: ContinuousClock.Instant?
         private(set) var terminationMaster: Int32 = -1
         private(set) var terminationError: Int32?
@@ -778,6 +877,45 @@ final class HostedTerminal: @unchecked Sendable {
             return attachment
         }
 
+        /// A read-only presentation attachment for the LAN viewer. It is deliberately
+        /// absent from `tabPresentation` and `admissions`: the viewer displays the
+        /// canonical bytes but does not render the local strip, so it must neither
+        /// restore nor hide that strip and must not wait for local tab admission.
+        ///
+        /// The initial event is a typed reset whose grid and bytes are captured from one
+        /// render snapshot on this queue. A full buffer retires the attachment and signals
+        /// its end before EOF, which may be stuck behind an outstanding transport write.
+        /// `onEnd` must not wait for any actor or transport work.
+        func attachPassive(retireOnReset: Bool = false,
+                           onEnd: @escaping @Sendable () -> Void = {}) throws -> TerminalAttachment {
+            let id = UUID()
+            let (stream, continuation) = AsyncStream<PresentationUpdate>.makeStream(bufferingPolicy: .bufferingOldest(1))
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { [weak self] in self?.detach(id) }
+            }
+            let sequence: UInt64 = 1
+            var attachment = Attachment(openCodeNativeTabsRevision: nil, continuation: continuation,
+                                        onPassiveEnd: onEnd, retireOnPassiveReset: retireOnReset,
+                                        passiveSequence: sequence)
+            guard case .reset(let grid, let bytes) = attachment.encoder.fullResyncFrame(
+                from: screen, trace: performanceTrace) else {
+                continuation.finish()
+                throw TerminalHostError.invalidSize
+            }
+            attachment.needsResync = false
+            attachment.admitted = true
+            attachments[id] = attachment
+            switch continuation.yield(.passive(.reset(sequence: sequence, grid: grid, bytes: bytes))) {
+            case .dropped, .terminated:
+                detach(id)
+            default:
+                break
+            }
+            return TerminalAttachment(id: id, terminalID: session.id, updates: stream,
+                                      controlling: false)
+        }
+
         func setTabsPresentation(_ id: UUID, bridgeID: UUID, layoutGeneration: UInt64, reportSequence: UInt64, ready: Bool) {
             if ready { tabPresentation.ready(id, bridgeID: bridgeID, layoutGeneration: layoutGeneration, reportSequence: reportSequence, at: Date()) }
             else { tabPresentation.withdraw(id) }
@@ -816,11 +954,15 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         func setFocus(_ id: UUID, focused: Bool) {
-            guard !finished, session.process.isLive, attachments[id] != nil else { return }
+            if applyFocus(id, focused: focused) { sendReplies() }
+        }
+
+        private func applyFocus(_ id: UUID, focused: Bool) -> Bool {
+            guard !finished, session.process.isLive, attachments[id] != nil else { return false }
             let wasFocused = !focusedAttachments.isEmpty
             if focused { focusedAttachments.insert(id) }
             else { focusedAttachments.remove(id) }
-            updateFocus(wasFocused: wasFocused)
+            return updateScreenFocus(wasFocused: wasFocused)
         }
 
         func setAppearance(_ appearance: TerminalAppearance) {
@@ -839,23 +981,32 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         func detach(_ id: UUID) {
+            // A duplicate or post-termination callback no longer owns this id and
+            // cannot know whether the removed attachment was passive. Returning
+            // before any tab arbitration keeps that release from draining
+            // unrelated local tab state or its presentation timer.
+            guard let attachment = attachments[id] else { return }
+            attachment.onPassiveEnd?()
             if commandOwner?.attachmentID == id { tabCommands.invalidate() }
-            let attachment = attachments.removeValue(forKey: id)
+            if controlInputAttachment == id {
+                controlInputBarrier(epoch: nil, attachment: nil)
+            }
+            attachments.removeValue(forKey: id)
             let admission = admissions.removeValue(forKey: id)
-            tabPresentation.detach(id)
-            admission?.completion?(.failure(attachment?.openCodeNativeTabsRevision == 1 ? TerminalHostError.openCodeTabs(.unavailable) : HostFailureDiagnostics.notRunning("detach.pendingAdmission", terminal: session.id, attachment: id, state: session.process)))
+            if !attachment.passive { tabPresentation.detach(id) }
+            admission?.completion?(.failure(attachment.openCodeNativeTabsRevision == 1 ? TerminalHostError.openCodeTabs(.unavailable) : HostFailureDiagnostics.notRunning("detach.pendingAdmission", terminal: session.id, attachment: id, state: session.process)))
             let wasFocused = !focusedAttachments.isEmpty
             focusedAttachments.remove(id)
-            updateFocus(wasFocused: wasFocused)
-            attachment?.continuation.finish()
-            drainTabPresentation()
+            if updateScreenFocus(wasFocused: wasFocused) { sendReplies() }
+            attachment.continuation.finish()
+            if !attachment.passive { drainTabPresentation() }
         }
 
-        private func updateFocus(wasFocused: Bool) {
+        private func updateScreenFocus(wasFocused: Bool) -> Bool {
             let focused = !focusedAttachments.isEmpty
-            guard !finished, session.process.isLive, focused != wasFocused else { return }
+            guard !finished, session.process.isLive, focused != wasFocused else { return false }
             screen.setFocus(focused)
-            sendReplies()
+            return true
         }
 
         func terminate() throws {
@@ -954,11 +1105,19 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         func resize(columns: Int, rows: Int) throws {
+            try applyResize(columns: columns, rows: rows)
+            invalidateResizePresentation()
+        }
+
+        private func applyResize(columns: Int, rows: Int) throws {
             do { try TerminalLimits.validate(columns: columns, rows: rows) }
             catch { throw TerminalHostError.invalidSize }
             var size = winsize(ws_row: UInt16(rows), ws_col: UInt16(columns), ws_xpixel: 0, ws_ypixel: 0)
             _ = process?.updateWindowSize(&size)
             try screen.resize(columns: columns, rows: rows)
+        }
+
+        private func invalidateResizePresentation() {
             for id in attachments.keys {
                 attachments[id]?.encoder.invalidate()
                 attachments[id]?.needsResync = true
@@ -987,7 +1146,21 @@ final class HostedTerminal: @unchecked Sendable {
         func acceptedLaunchContext() -> OpenCodeLaunchContext? {
             sourceEndAdmission.hasContextPublication ? publicationLaunchContext : statusRouter.openCodeLaunchContext
         }
-        func beginContextPublication() { publicationLaunchContext = statusRouter.openCodeLaunchContext }
+        func beginContextPublication() {
+            publicationLaunchContext = statusRouter.openCodeLaunchContext
+            // A reviewed publication owns the next terminal turn. Fail queued user
+            // input now, not when a later PTY dequeue happens to discover it.
+            var cancelled: [ControlInputOperation] = []
+            controlInputQueue.removeAll { item in
+                guard case .input = item.event else { return false }
+                cancelled.append(item)
+                return true
+            }
+            for item in cancelled {
+                completeControlInput(item, result: .failure(SourceEndAdmissionFailure(issue: .staleReview)))
+            }
+            writes.cancelPendingUserInput()
+        }
         func finishContextPublication() {
             publicationLaunchContext = nil
             guard contextStatusPending else { return }
@@ -1164,6 +1337,179 @@ final class HostedTerminal: @unchecked Sendable {
             return snapshot
         }
 
+        /// Installs the exact grant epoch as the final admission barrier. Queued
+        /// operations from the previous epoch are failed; the active write keeps
+        /// its own completion. Focus loss is reported once, by the Host.
+        func controlInputBarrier(epoch: UUID?, attachment: UUID?, bounded: Bool = true,
+                                 remoteAdmission: RemoteEffectAdmission? = nil) {
+            let previous = controlInputEpoch
+            let previousAttachment = controlInputAttachment
+            controlInputEpoch = epoch
+            controlInputAttachment = attachment
+            self.remoteAdmission = remoteAdmission
+            controlInputBounded = bounded
+            let cancelled = controlInputQueue
+            controlInputQueue.removeAll()
+            for item in cancelled {
+                completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+            }
+            if let previous { writes.cancelPending(epoch: previous) }
+            if let previousAttachment { setFocus(previousAttachment, focused: false) }
+        }
+
+        /// Exact current grant check used by a permission verdict commit. The
+        /// nil-epoch form preserves the local seam that never binds a control
+        /// epoch; a bound watch requires the exact epoch and attachment.
+        func controlIsCurrent(epoch: UUID?, attachment: UUID?) -> Bool {
+            guard let epoch else { return true }
+            guard let attachment else { return false }
+            return controlInputEpoch == epoch && controlInputAttachment == attachment
+                && attachments[attachment] != nil
+        }
+
+        /// Admission only. Network input acknowledgements do not wait for a
+        /// kernel write; local RPC completion is delivered through the callback.
+        func admitControlInput(epoch: UUID, attachment: UUID, event: RemoteInputEvent,
+                               completion: (@Sendable (Result<Void, any Error>) -> Void)?) throws {
+            let isInput: Bool
+            let requiresRunning: Bool
+            if case .input = event {
+                isInput = true
+                requiresRunning = true
+            } else {
+                isInput = false
+                requiresRunning = controlInputBounded
+            }
+            guard !finished, !writeFailed else { throw TerminalHostError.notRunning }
+            // A reviewed upgrade owns the terminal context while its publication
+            // is in flight. Warm local and remote input admitted before that
+            // boundary must not reach the PTY after it opens.
+            guard !isInput || !sourceEndAdmission.hasContextPublication else {
+                throw SourceEndAdmissionFailure(issue: .staleReview)
+            }
+            guard !requiresRunning || session.process == .running,
+                  controlIsCurrent(epoch: epoch, attachment: attachment),
+                  withControlEffect({}) else {
+                throw TerminalHostError.notRunning
+            }
+            if case .resize(let grid) = event {
+                do { try TerminalLimits.validate(columns: grid.columns, rows: grid.rows) }
+                catch { throw TerminalHostError.invalidSize }
+            }
+            let item = ControlInputOperation(epoch: epoch, attachment: attachment,
+                                             event: event, completion: completion)
+            guard item.charge <= RemoteProtocolLimits.maximumInputBytes,
+                  !controlInputBounded
+                    || item.charge <= RemoteProtocolLimits.maximumInputBytes
+                        - controlInputBytes[epoch, default: 0] else {
+                throw TerminalHostError.launchFailed("Input exceeds the terminal byte limit")
+            }
+            controlInputBytes[epoch, default: 0] += item.charge
+            controlInputQueue.append(item)
+            executeControlInput()
+        }
+
+        private func completeControlInput(_ item: ControlInputOperation,
+                                          result: Result<Void, any Error>) {
+            controlInputBytes[item.epoch, default: 0] -= item.charge
+            if controlInputBytes[item.epoch] == 0 {
+                controlInputBytes.removeValue(forKey: item.epoch)
+            }
+            item.completion?(result)
+        }
+
+        private func withControlEffect(_ effect: () -> Void) -> Bool {
+            guard let remoteAdmission else { effect(); return true }
+            do { try remoteAdmission(effect); return true }
+            catch { return false }
+        }
+
+        private func rejectUnsubmittedWrites(epoch: UUID) {
+            if sourceEndAdmission.hasContextPublication { writes.cancelPendingUserInput() }
+            writes.cancelPending(epoch: epoch)
+        }
+
+        private func executeControlInput() {
+            guard activeControlInput == nil else { return }
+            while !controlInputQueue.isEmpty {
+                let item = controlInputQueue.removeFirst()
+                guard controlIsCurrent(epoch: item.epoch, attachment: item.attachment) else {
+                    completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                    continue
+                }
+                switch item.event {
+                case .input(let data):
+                    guard !sourceEndAdmission.hasContextPublication else {
+                        completeControlInput(item, result: .failure(
+                            SourceEndAdmissionFailure(issue: .staleReview)))
+                        continue
+                    }
+                    guard session.process == .running else {
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    guard withControlEffect({}) else {
+                        rejectUnsubmittedWrites(epoch: item.epoch)
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    activeControlInput = item.epoch
+                    let accepted = writes.enqueue(
+                        Array(data), isReply: false, epoch: item.epoch,
+                        enqueuedAt: DispatchTime.now().uptimeNanoseconds) { [weak self] outcome in
+                            guard let self else { return }
+                            self.activeControlInput = nil
+                            let result: Result<Void, any Error> = switch outcome {
+                            case .written: .success(())
+                            case .notRunning: .failure(TerminalHostError.notRunning)
+                            case .contextPublication: .failure(SourceEndAdmissionFailure(issue: .staleReview))
+                            }
+                            self.completeControlInput(item, result: result)
+                            // The callback runs inside a mutating TerminalWriteQueue
+                            // method in the active-write path. Yield before touching
+                            // that outbox again (Swift exclusivity).
+                            self.queue.async { [weak self] in self?.executeControlInput() }
+                        }
+                    guard accepted else {
+                        activeControlInput = nil
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    if !data.isEmpty { statusRouter.noteUserInput() }
+                    activity()
+                    sendNextWrite()
+                    return
+                case .focus(let focused):
+                    var replies: [[UInt8]]?
+                    guard withControlEffect({
+                        if applyFocus(item.attachment, focused: focused) { replies = screen.drainReplies() }
+                    }) else {
+                        rejectUnsubmittedWrites(epoch: item.epoch)
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    if let replies {
+                        // Preserve FIFO and epoch ownership. Pumping can acquire the
+                        // proof again for the reply's own PTY handoff, only after unlock.
+                        stageReplies(replies, epoch: item.epoch)
+                        sendNextWrite()
+                    }
+                    completeControlInput(item, result: .success(()))
+                case .resize(let grid):
+                    var result: Result<Void, any Error> = .success(())
+                    guard withControlEffect({
+                        result = Result { try applyResize(columns: grid.columns, rows: grid.rows) }
+                    }) else {
+                        rejectUnsubmittedWrites(epoch: item.epoch)
+                        completeControlInput(item, result: .failure(TerminalHostError.notRunning))
+                        continue
+                    }
+                    if case .success = result { invalidateResizePresentation() }
+                    completeControlInput(item, result: result)
+                }
+            }
+        }
+
         func sendInput(_ bytes: [UInt8], submittedAt: UInt64,
                        completion: CheckedContinuation<Void, any Error>) {
             let queueEnteredAt = DispatchTime.now().uptimeNanoseconds
@@ -1172,9 +1518,12 @@ final class HostedTerminal: @unchecked Sendable {
             }
             let terminalID = session.id
             guard !finished, !writeFailed, writes.enqueue(bytes, isReply: false,
-                enqueuedAt: queueEnteredAt, completion: { succeeded in
-                    if succeeded { completion.resume() }
-                    else { completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.writeFailed", terminal: terminalID)) }
+                enqueuedAt: queueEnteredAt, completion: { outcome in
+                    switch outcome {
+                    case .written: completion.resume()
+                    case .notRunning: completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.writeFailed", terminal: terminalID))
+                    case .contextPublication: completion.resume(throwing: SourceEndAdmissionFailure(issue: .staleReview))
+                    }
                 }) else {
                 completion.resume(throwing: HostFailureDiagnostics.notRunning("sendInput.queueRejected", terminal: session.id, state: session.process, stopped: finished))
                 return
@@ -1203,21 +1552,50 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         private func sendNextWrite() {
-            guard !finished, let write = writes.next() else { return }
-            let id = write.id
-            let count = write.bytes.count
-            let tracesUserInput = !write.isReply && count > 0
-            if tracesUserInput, let enqueuedAt = write.enqueuedAt {
-                let now = DispatchTime.now().uptimeNanoseconds
-                performanceTrace.record(
-                    phase: .inputWriteWait, byteCount: count, rowCount: 0,
-                    durationNanoseconds: now >= enqueuedAt ? now - enqueuedAt : 0)
+            guard !finished, !writeFailed else { return }
+            // Final PTY dequeue fence: input queued before a reviewed context
+            // publication must never be handed to the process afterwards.
+            if sourceEndAdmission.hasContextPublication {
+                writes.cancelPendingUserInput()
             }
+            while let pending = writes.nextPending {
+                var submittedAt: UInt64?
+                func submit() {
+                    if let item = writes.next() { submittedAt = submitWrite(item) }
+                }
+                if let epoch = pending.epoch {
+                    // Only promote the exact FIFO head under its epoch's connection
+                    // proof. Denial leaves it unsent, so local work can advance.
+                    guard let attachment = controlInputAttachment,
+                          controlIsCurrent(epoch: epoch, attachment: attachment),
+                          withControlEffect(submit) else {
+                        rejectUnsubmittedWrites(epoch: epoch)
+                        continue
+                    }
+                } else {
+                    submit()
+                }
+                if !pending.isReply, !pending.bytes.isEmpty,
+                   let enqueuedAt = pending.enqueuedAt, let submittedAt {
+                    performanceTrace.record(
+                        phase: .inputWriteWait, byteCount: pending.bytes.count, rowCount: 0,
+                        durationNanoseconds: submittedAt >= enqueuedAt ? submittedAt - enqueuedAt : 0)
+                }
+                return
+            }
+        }
+
+        private func submitWrite(_ item: TerminalWriteQueue.Write) -> UInt64 {
+            let id = item.id
+            let bytes = item.bytes
+            let count = bytes.count
+            let tracesUserInput = !item.isReply && count > 0
             let submittedAt = DispatchTime.now().uptimeNanoseconds
-            process.send(data: write.bytes[...]) { [weak self] result in
+            let completion: @Sendable (Result<Int, LocalProcessError>) -> Void = { [weak self] result in
                 let completedAt = DispatchTime.now().uptimeNanoseconds
                 guard let self else { return }
-                // LocalProcess can complete inline or on its writer queue; never synchronously join.
+                // Only hop queues here: LocalProcess can complete inline under the
+                // connection proof. Settle the write and pump on a later queue turn.
                 self.queue.async { [weak self] in
                     guard let self, !self.finished else { return }
                     if tracesUserInput {
@@ -1230,21 +1608,34 @@ final class HostedTerminal: @unchecked Sendable {
                     else { self.stopWriting() }
                 }
             }
+            if let sink = self.write {
+                sink(bytes, completion)
+            } else {
+                process.send(data: bytes[...], completion: completion)
+            }
+            return submittedAt
         }
 
         private func stopWriting() {
             guard !writeFailed else { return }
             HostFailureDiagnostics.record("write.failed", terminal: session.id, state: session.process, stopped: finished)
             writeFailed = true
+            controlInputBarrier(epoch: nil, attachment: nil)
             writes.stop()
             // Overflow or a possibly partial write is terminal: never drop-and-continue or replay.
             if session.process == .running { try? terminate() }
         }
 
-        private func sendReplies() {
-            for reply in screen.drainReplies() where !writeFailed && session.process.isLive {
-                guard writes.enqueue(reply, isReply: true) else { stopWriting(); break }
+        private func stageReplies(_ replies: [[UInt8]], epoch: UUID? = nil) {
+            for reply in replies where !writeFailed && session.process.isLive {
+                guard writes.enqueue(reply, isReply: true, epoch: epoch) else {
+                    stopWriting(); break
+                }
             }
+        }
+
+        private func sendReplies() {
+            stageReplies(screen.drainReplies())
             sendNextWrite()
         }
 
@@ -1303,6 +1694,7 @@ final class HostedTerminal: @unchecked Sendable {
             if sourceEndAdmission.hasContextPublication, terminationStarted == nil { sourceEndAdmission.contextChanged() }
             statusRouter.terminalEnded()
             invalidateControl()
+            controlInputBarrier(epoch: nil, attachment: nil)
             controlRoutes?.remove(session.id)
             routes?.remove(session.id)
             writes.finishAfterExit()
@@ -1323,7 +1715,43 @@ final class HostedTerminal: @unchecked Sendable {
         }
 
         private func yield(_ update: PresentationUpdate, to id: UUID, fullResync: Bool) {
-            guard let attachment = attachments[id], attachment.admitted else { return }
+            guard var attachment = attachments[id], attachment.admitted else { return }
+            // Passive attachments carry their own monotonic sequence. A dropped event
+            // advances it so a consumer can never mistake a post-loss delta for a
+            // contiguous update, and the attachment is then retired: the producer never
+            // replays the lost frame.
+            if attachment.passive, case .passive(let event) = update {
+                if attachment.retireOnPassiveReset, case .reset = event {
+                    // This lane has no predecessor input-ACK proof. Its exact producer
+                    // retires before buffering a reset, closing peer admission via onEnd.
+                    detach(id)
+                    return
+                }
+                let nextSequence = attachment.passiveSequence + 1
+                attachment.passiveSequence = nextSequence
+                attachments[id] = attachment
+                let sequenced: PassivePresentationUpdate
+                switch event {
+                case .reset(_, let grid, let bytes):
+                    sequenced = .reset(sequence: nextSequence, grid: grid, bytes: bytes)
+                case .delta(_, let bytes):
+                    sequenced = .delta(sequence: nextSequence, bytes: bytes)
+                }
+                // The one-slot passive buffer reports `.dropped` only when the viewer is
+                // genuinely behind by at least one event: true detected loss. Retire this
+                // attachment at once instead of scheduling an unbounded stream of
+                // full-screen resyncs that would keep rebuilding on the terminal's own
+                // queue. Detach signals producer loss even if the consumer cannot read EOF.
+                switch attachment.continuation.yield(.passive(sequenced)) {
+                case .dropped, .terminated:
+                    detach(id)
+                default: break
+                }
+                return
+            }
+            // Metadata updates are local views' concern; a passive attachment's stream
+            // is strictly the typed canonical reset/delta sequence.
+            guard !attachment.passive else { return }
             switch attachment.continuation.yield(update) {
             case .dropped where !fullResync:
                 attachments[id]?.encoder.invalidate()
@@ -1348,18 +1776,45 @@ final class HostedTerminal: @unchecked Sendable {
             }
         }
 
-        private func encode(forceFullResync: Bool = false) {
+        func encode(forceFullResync: Bool = false) {
             guard !finished else { return }
             encodeScheduled = false
             presentationCadence.beganEncoding(at: .now())
             for id in Array(attachments.keys) {
                 guard var attachment = attachments[id], attachment.admitted else { continue }
                 let full = forceFullResync || attachment.needsResync
-                let bytes = full ? attachment.encoder.fullResync(from: screen, trace: performanceTrace)
-                    : attachment.encoder.update(from: screen, trace: performanceTrace)
+                // A passive viewer receives a typed reset/delta stream: the reset's grid
+                // and bytes are captured together on this queue. A local attachment keeps
+                // the legacy `.bytes` producer and wire representation.
+                if attachment.passive {
+                    let frame = full
+                        ? attachment.encoder.fullResyncFrame(from: screen, trace: performanceTrace)
+                        : attachment.encoder.updateFrame(from: screen, trace: performanceTrace)
+                    attachment.needsResync = false
+                    attachments[id] = attachment
+                    if full, case .none = frame {
+                        // A forced reset must produce a captured grid. Fail the viewer
+                        // closed rather than leave it on the previous screen.
+                        detach(id)
+                        continue
+                    }
+                    switch frame {
+                    case .none:
+                        break
+                    case .reset(let grid, let bytes):
+                        yield(.passive(.reset(sequence: 0, grid: grid, bytes: bytes)), to: id, fullResync: true)
+                    case .delta(let bytes):
+                        yield(.passive(.delta(sequence: 0, bytes: bytes)), to: id, fullResync: false)
+                    }
+                    continue
+                }
+                let frame = full
+                    ? attachment.encoder.fullResyncFrame(from: screen, trace: performanceTrace)
+                    : attachment.encoder.updateFrame(from: screen, trace: performanceTrace)
                 attachment.needsResync = false
                 attachments[id] = attachment
-                if !bytes.isEmpty { yield(.bytes(bytes), to: id, fullResync: full) }
+                if case .none = frame { continue }
+                yield(.bytes(frame.bytes), to: id, fullResync: frame.isReset)
             }
         }
 
@@ -1375,6 +1830,7 @@ final class HostedTerminal: @unchecked Sendable {
             finished = true
             statusRouter.terminalEnded()
             invalidateControl()
+            controlInputBarrier(epoch: nil, attachment: nil)
             controlRoutes?.remove(session.id)
             routes?.remove(session.id)
             writes.stop()
@@ -1388,7 +1844,10 @@ final class HostedTerminal: @unchecked Sendable {
             let waiting = admissions; admissions.removeAll()
             for item in waiting.values { item.completion?(.failure(HostFailureDiagnostics.notRunning("finishAttachments.pendingAdmission", terminal: session.id, state: session.process, stopped: finished))) }
             tabPresentation.end()
-            for attachment in attachments.values { attachment.continuation.finish() }
+            for attachment in attachments.values {
+                attachment.onPassiveEnd?()
+                attachment.continuation.finish()
+            }
             attachments.removeAll()
             focusedAttachments.removeAll()
         }

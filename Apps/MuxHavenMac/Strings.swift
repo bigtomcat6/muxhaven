@@ -235,6 +235,54 @@ enum Strings {
     static func openCodeUnknownFormOwner(_ owner: String) -> String {
         String(localized: "Unknown owner: \(owner)", bundle: bundle)
     }
+    // MARK: - Remote device access (presentation slice)
+
+    static var remoteControlLost: String { String(localized: "Control released or lost", bundle: bundle) }
+    static var remoteInputRejected: String { String(localized: "Input was not sent. Review control status before trying again.", bundle: bundle) }
+    static var staleConsent: String { String(localized: "This request changed or expired. Review the current request.", bundle: bundle) }
+    static var deviceOperationFailed: String { String(localized: "Device operation failed. Check the selected interface, port and identity, then retry.", bundle: bundle) }
+    static var remoteUnsupported: String { String(localized: "The running Host does not support device access. Use the explicit Background Host update when ready.", bundle: bundle) }
+    static var chooseRemoteSession: String { String(localized: "Select a remote session", bundle: bundle) }
+    static var remoteWorkspace: String { String(localized: "Remote workspace", bundle: bundle) }
+    static var remoteWindowCompositionUnavailable: String { String(localized: "Remote device access is unavailable until the authenticated Host composition and saved-device trust are installed in this build.", bundle: bundle) }
+    static var devicesMenu: String { String(localized: "Devices", bundle: bundle) }
+    // MARK: - LAN sharing status (passive checkpoint)
+    static var lanSharing: String { String(localized: "LAN sharing", bundle: bundle) }
+    static var lanSharingStatus: String { String(localized: "Sharing status", bundle: bundle) }
+    static var lanSharingInterface: String { String(localized: "Interface", bundle: bundle) }
+    static var lanSharingSignedBuildNotice: String { String(localized: "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled.", bundle: bundle) }
+    static var lanSharingStatusOff: String { String(localized: "Off", bundle: bundle) }
+    static var lanSharingStatusUnavailable: String { String(localized: "Unavailable", bundle: bundle) }
+    static var lanSharingUnavailableDetail: String { String(localized: "LAN sharing status is unavailable for the current Host connection. Nothing was started or changed.", bundle: bundle) }
+    static var lanSharingStatusHelp: String { String(localized: "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.", bundle: bundle) }
+    static var lanSharingRefresh: String { String(localized: "Refresh LAN sharing status", bundle: bundle) }
+    static var reconnectDevice: String { String(localized: "Reconnect", bundle: bundle) }
+    static var requestControl: String { String(localized: "Request control", bundle: bundle) }
+    static var releaseControl: String { String(localized: "Release control", bundle: bundle) }
+    static var waitingApproval: String { String(localized: "Waiting for approval", bundle: bundle) }
+    static var remoteControlling: String { String(localized: "Controlling", bundle: bundle) }
+    static var remoteReadOnly: String { String(localized: "Read-only", bundle: bundle) }
+    static var remoteConnecting: String { String(localized: "Connecting on local network", bundle: bundle) }
+    static var remoteConnected: String { String(localized: "Connected on local network", bundle: bundle) }
+    static var remoteUnavailable: String { String(localized: "Unavailable", bundle: bundle) }
+    static var remoteDisconnected: String { String(localized: "Disconnected", bundle: bundle) }
+    static var remoteIdentityChanged: String { String(localized: "Identity changed", bundle: bundle) }
+    static var remoteDenied: String { String(localized: "Access denied or approval expired", bundle: bundle) }
+    static var remoteIncompatible: String { String(localized: "Incompatible Host", bundle: bundle) }
+    static var remoteSynchronizing: String { String(localized: "Synchronizing terminal", bundle: bundle) }
+    static var remoteGridControlsPending: String { String(localized: "Remote mouse and terminal resize are unavailable until exact Host grid sync is supported.", bundle: bundle) }
+    static func remoteFailure(_ failure: RemoteConnectionFailure) -> String {
+        switch failure {
+        case .identityChanged: remoteIdentityChanged
+        case .accessDenied: remoteDenied
+        case .incompatible: remoteIncompatible
+        case .cancelled: remoteDisconnected
+        case .unreachable: String(localized: "Remote device is unreachable. Check its address and network connection.", bundle: bundle)
+        case .timeout: String(localized: "Remote connection timed out. Try again.", bundle: bundle)
+        case .localUnavailable: remoteUnavailable
+        }
+    }
+
     static var applicationBuild: String { String(localized: "Application build", bundle: bundle) }
     static var runningHostBuild: String { String(localized: "Running Host build", bundle: bundle) }
     static var unknownBuild: String { String(localized: "Unknown build", bundle: bundle) }

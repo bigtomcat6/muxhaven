@@ -2,6 +2,30 @@ import Foundation
 import Synchronization
 import MuxHavenCore
 
+/// The attachment and grant epoch a view observed when it produced an input, focus or resize
+/// event. A remote adapter admits the event against this exact pair so a newer grant never
+/// inherits work queued for an older one.
+public struct TerminalInputAuthorization: Equatable, Sendable {
+    public let attachmentID: UUID
+    public let epoch: UUID
+
+    public init(attachmentID: UUID, epoch: UUID) {
+        self.attachmentID = attachmentID
+        self.epoch = epoch
+    }
+}
+
+/// Optional capability for hosts that can validate an event against the authorization observed
+/// by the view. Local hosts keep the unqualified `TerminalHost` methods.
+public protocol AuthorizedInputTerminalHost: TerminalHost {
+    func sendInput(_ bytes: [UInt8], to id: TerminalSessionID,
+                   authorization: TerminalInputAuthorization) async throws
+    func resize(_ id: TerminalSessionID, columns: Int, rows: Int,
+                authorization: TerminalInputAuthorization) async throws
+    func setFocus(_ attachmentID: UUID, focused: Bool,
+                  authorization: TerminalInputAuthorization) async
+}
+
 /// The client side of one attachment, shared by every client view.
 ///
 /// It attaches once, delivers the view's input, grid size and focus to the Host in the order the
@@ -16,11 +40,12 @@ public final class TerminalConnection: Sendable {
     }
 
     private enum Event: Sendable {
-        case message(Message)
+        case message(Message, TerminalInputAuthorization?)
         case close
     }
 
     private let events: AsyncStream<Event>.Continuation
+    private let fencedHost: (any AuthorizedInputTerminalHost)?
     private let claudePermissions: ClaudePermissionBridge
 
     /// - Parameter onInputSent: receives only the accepted input byte count, never the bytes.
@@ -43,6 +68,11 @@ public final class TerminalConnection: Sendable {
     ) {
         let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
         events = continuation
+fencedHost = host as? any AuthorizedInputTerminalHost
+        // Capture the optional capability locally: the delivery task must not capture `self`,
+        // or its strong reference would keep the connection alive and skip `deinit`, which is
+        // what detaches a connection dropped without `close()`.
+        let fencedHost = fencedHost
         // A client-initiated close cancels the receiving task, which also ends its
         // stream iteration. Only an end before close is an unexpected disconnection.
         let closing = TerminalConnectionClosing()
@@ -76,14 +106,36 @@ public final class TerminalConnection: Sendable {
             }
             delivery: for await event in stream {
                 switch event {
-                case .message(.input(let bytes)):
-                    if (try? await host.sendInput(bytes, to: terminalID)) != nil {
+                case .message(.input(let bytes), let authorization):
+                    if let authorization {
+                        // An event that carried event-time authorization must never fall back to
+                        // an unqualified method: that would let a newer grant inherit it.
+                        guard let fencedHost else { continue }
+                        if (try? await fencedHost.sendInput(
+                            bytes, to: terminalID, authorization: authorization)) != nil {
+                            onInputSent?(bytes.count)
+                        }
+                    } else if (try? await host.sendInput(bytes, to: terminalID)) != nil {
                         onInputSent?(bytes.count)
                     }
-                case .message(.resize(let columns, let rows)):
-                    try? await host.resize(terminalID, columns: columns, rows: rows)
-                case .message(.focus(let focused)):
-                    if let attachment { await host.setFocus(attachment.id, focused: focused) }
+                case .message(.resize(let columns, let rows), let authorization):
+                    if let authorization {
+                        guard let fencedHost else { continue }
+                        try? await fencedHost.resize(
+                            terminalID, columns: columns, rows: rows,
+                            authorization: authorization)
+                    } else {
+                        try? await host.resize(terminalID, columns: columns, rows: rows)
+                    }
+                case .message(.focus(let focused), let authorization):
+                    guard let attachment else { continue }
+                    if let authorization {
+                        guard let fencedHost else { continue }
+                        await fencedHost.setFocus(
+                            attachment.id, focused: focused, authorization: authorization)
+                    } else {
+                        await host.setFocus(attachment.id, focused: focused)
+                    }
                 case .close:
                     closing.close()
                     continuation.finish()
@@ -103,8 +155,9 @@ public final class TerminalConnection: Sendable {
         events.finish()
     }
 
-    public func send(_ message: Message) {
-        events.yield(.message(message))
+    public func send(_ message: Message,
+                     authorization: TerminalInputAuthorization? = nil) {
+        events.yield(.message(message, authorization))
     }
 
     /// Detaches after every message sent before this call; later messages are dropped.

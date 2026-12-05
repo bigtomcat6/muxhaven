@@ -71,6 +71,7 @@ extension HostRequest.Operation {
     var failureContext: (name: StaticString, terminal: TerminalSessionID?, attachment: UUID?) {
         switch self {
         case .hello: ("hello", nil, nil)
+        case .deviceAdministration: ("deviceAdministration", nil, nil)
         case .list: ("list", nil, nil)
         case .subscribe: ("subscribe", nil, nil)
         case .cancel: ("cancel", nil, nil)

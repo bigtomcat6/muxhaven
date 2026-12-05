@@ -19,7 +19,9 @@ let package = Package(
         .package(
             url: "https://github.com/bigtomcat6/SwiftTerm",
             revision: "2f757cbc0ead70a690fcf8c9776a32ed679314f1"
-        )
+        ),
+        // X.509 construction for the device TLS identity; macOS-only use in MuxHavenHost.
+        .package(url: "https://github.com/apple/swift-certificates.git", exact: "1.21.1")
     ],
     targets: [
         .systemLibrary(name: "CSQLite", path: "Packages/CSQLite",
@@ -37,7 +39,8 @@ let package = Package(
                 "MuxHavenCore",
                 "MuxHavenIngress",
                 "CSQLite",
-                .product(name: "SwiftTerm", package: "SwiftTerm")
+                .product(name: "SwiftTerm", package: "SwiftTerm"),
+                .product(name: "X509", package: "swift-certificates", condition: .when(platforms: [.macOS]))
             ],
             path: "Packages/MuxHavenHost/Sources/MuxHavenHost"
         ),

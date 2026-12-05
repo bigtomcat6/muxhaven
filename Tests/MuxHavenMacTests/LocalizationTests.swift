@@ -148,6 +148,22 @@ struct LocalizationTests {
         }
     }
 
+    @Test func lanSharingStatusKeysResolveInBothLocales() throws {
+        let keys = [
+            "LAN sharing", "Sharing status", "Interface",
+            "Status only. This build has no verified Developer ID enrollment, starts no LAN listener, leaves sharing controls inactive and keeps remote input disabled.",
+            "Off", "Unavailable",
+            "LAN sharing status is unavailable for the current Host connection. Nothing was started or changed.",
+            "Read-only status of the running Host's LAN sharing. Refreshing never starts a Host, opens a listener or changes a setting.",
+            "Refresh LAN sharing status"
+        ]
+        for locale in ["en", "zh-Hans"] {
+            let table = try #require(NSDictionary(contentsOf: Self.appDirectory.appending(
+                path: "Resources/\(locale).lproj/Localizable.strings")) as? [String: String])
+            for key in keys { #expect(table[key]?.isEmpty == false, "Missing \(locale): \(key)") }
+        }
+    }
+
     @Test func repositoryReviewStatesResolveInBothLocales() throws {
         let keys = ["Changes", "Staged", "Unstaged", "Untracked", "Conflicted", "Refresh changes", "No local changes", "Select a file to review its changes.", "Binary file. Open it in an editor to inspect it.", "Preview truncated. Open the file in an editor to see more.", "Untracked file. Open or reveal it to inspect its contents.", "This folder is not a Git worktree.", "This Host does not support Git review.", "The repository changed. Refresh to review its current state.", "The selected editor is no longer installed. Choose another app in Settings.", "Could not save the editor choice. Please retry.", "%lld changed · %lld staged · %lld unstaged · %lld untracked · %lld conflicted"]
         for locale in ["en", "zh-Hans"] {

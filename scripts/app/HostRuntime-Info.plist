@@ -11,6 +11,7 @@
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
+    <key>NSLocalNetworkUsageDescription</key><string>MuxHaven uses the local network only when you explicitly enable LAN sharing to view a paired Mac's terminals. Sharing is off by default, and denying access leaves local terminals unaffected.</string>
     <key>MuxHavenDeploymentNamespace</key><string>org.muxhaven.local.app.development</string>
 </dict>
 </plist>

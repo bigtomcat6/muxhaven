@@ -634,6 +634,11 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
     /// notification and cancels the previous owner's stream. Events that arrive
     /// after the switch are never published from the old endpoint.
     func sessionUpdates() async -> AsyncStream<[TerminalSession]> {
+        await sessionUpdates(onSelectionChange: nil)
+    }
+
+    func sessionUpdates(onSelectionChange: (@MainActor @Sendable () -> Void)?) async
+        -> AsyncStream<[TerminalSession]> {
         let streamID = UUID()
         let (stream, continuation) = AsyncStream<[TerminalSession]>.makeStream(
             bufferingPolicy: .bufferingNewest(1))
@@ -645,6 +650,9 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
             Task {
                 await owner.switchEndpoint(selection: selection, facade: self.facade,
                                            legacy: self.legacy)
+                // Managed-to-managed selection may keep the same catalogue
+                // endpoint. Invalidate status even if no new rows are yielded.
+                await onSelectionChange?()
             }
         }
         streamRegistrations[streamID] = StreamRegistration(owner: owner,
@@ -904,6 +912,15 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         await facade.blockNewWorkForHostCandidate(reason)
     }
 
+    /// Use only the already-resolved managed facade; it fails closed until
+    /// passive status can be isolated from the shared command channel.
+    func lanSharingStatusOfActiveConnectedOwner() async throws -> OwnedLANSharingStatus {
+        guard !resolvedLegacy, let facade = resolved as? MultiplexedTerminalHost else {
+            throw DeviceAdministrationError.unavailable
+        }
+        return try await facade.lanSharingStatusOfActiveConnectedOwner()
+    }
+
     private static func describe(_ error: TerminalHostError) -> String {
         switch error {
         case .launchFailed(let reason) where reason == Strings.hostAdoptionPending:
@@ -914,6 +931,8 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         }
     }
 }
+
+extension BackgroundHostSwitch: LANSharingStatusReading {}
 
 /// One catalogue subscriber whose endpoint may move from the legacy singleton
 /// to the managed facade after adoption. The generation guard makes a late

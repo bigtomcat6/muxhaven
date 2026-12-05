@@ -81,11 +81,12 @@ import Darwin
                 } catch StatusIngressError.socketExists {
                     return
                 }
-                let preferences = PreferencesStore(directory: try HostServiceCommand.preferencesDirectory(
+                let preferencesDirectory = try HostServiceCommand.preferencesDirectory(
                     namespace: options.namespace, storagePath: options.storagePath,
                     applicationSupport: {
                         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    }))
+                    })
+                let preferences = PreferencesStore(directory: preferencesDirectory)
                 let hostEnvironment = ProcessInfo.processInfo.environment
                 let hookExecutable = HookExecutableLocator.locate(for: Bundle.main.executableURL)
                 let configuration = HostConfiguration(
@@ -141,12 +142,18 @@ import Darwin
                     exit(0)
                 })
                 try server.start()
+                if policy != nil {
+                    await host.startLANSharing(ownership: ownership,
+                        directory: preferencesDirectory.appendingPathComponent("RemoteAccess"))
+                }
                 let keepAwakeTask = Task { await keepAwake.run(await host.sessionUpdates()) }
                 defer {
                     keepAwakeTask.cancel()
                     keepAwake.shutdown()
                 }
-                while !Task.isCancelled { try await Task.sleep(for: .seconds(3_600)) }
+                do { while !Task.isCancelled { try await Task.sleep(for: .seconds(3_600)) } }
+                catch is CancellationError { /* Join inbound teardown below on cancellation. */ }
+                await host.stopLANSharing()
                 withExtendedLifetime(server) {}
             }
         } catch {

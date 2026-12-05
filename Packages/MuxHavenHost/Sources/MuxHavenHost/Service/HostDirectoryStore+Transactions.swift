@@ -1799,7 +1799,24 @@ extension HostDirectoryStore {
     /// reply can then query this exact receipt instead of inferring a stop from a
     /// disconnected socket.
     public func recordRetirementReceipt(_ receipt: HostRetirementReceipt) throws {
-        try transaction {
+        try recordRetirementReceipt(receipt, closingLANWhen: nil)
+    }
+
+    func recordRetirementReceipt(_ receipt: HostRetirementReceipt,
+                                 closingLANWhen: (@Sendable (() -> Bool) -> Void)?) throws {
+        try transaction(committing: { commit in
+            guard let closingLANWhen else { return try commit() }
+            var result: Result<Void, any Error> = .success(())
+            closingLANWhen {
+                result = Result { try commit() }
+                if case .success = result { return true }
+                // Roll back if SQLite still has an open transaction. Reopen
+                // admission only on a fresh, successful read proving absence.
+                try? execute("ROLLBACK")
+                return (try? retirement(receipt.host) == nil) != true
+            }
+            try result.get()
+        }) {
             guard let existing = try readRetirementRow(receipt.host.hostID) else {
                 throw HostLifecycleIssue.unavailable
             }

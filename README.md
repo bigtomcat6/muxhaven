@@ -119,9 +119,10 @@ Apache License 2.0; see [LICENSE](LICENSE).
 
 The public repository uses GitHub-hosted runners only. Pull requests, pushes to
 `main` and manual dispatches run `.github/workflows/ci.yml`: an `ubuntu-latest`
-job runs the portable Python/Node suites, and a `macos-26` job selects Xcode 26.x
-and runs `swift build` and `swift test`. There is no `macos-15` fallback. Fork
-pull requests run with read-only permissions and no secrets.
+job runs the portable Python/Node suites, and an `xcode-27` job selects Xcode
+27.2 build 27B52 and runs `swift build` and `swift test`. There is no
+`macos-26` or `macos-15` fallback. Fork pull requests run with read-only
+permissions and no secrets.
 
 The macOS 26+ arm64 Developer ID DMG release workflow is documented in
 [the release runbook](docs/runbooks/release.md). It is manually dispatched by
@@ -131,11 +132,12 @@ in the same attempt of the canonical `ci.yml` `push` run on `main` at the
 exact source SHA before any tag or draft is created. The attempt need not be
 the first: a later rerun in which both jobs run again and succeed is eligible,
 but jobs from different attempts are never combined. The workflow then archives
-with `macos-26` and Xcode 26.3, signs in a temporary keychain, notarizes with a
-Team App Store Connect API key, staples and validates, and publishes only the
-DMG, `release-manifest.json` and `SHA256SUMS` from a verified draft using
-`GITHUB_TOKEN`. The release build does not rerun the repository test suites,
-including Rust tests; its setup step builds the locked Rust observation helper.
+with `xcode-27` and Xcode 27.2 build 27B52, signs in a temporary keychain,
+notarizes with a Team App Store Connect API key, staples and validates, and
+publishes only the DMG, `release-manifest.json` and `SHA256SUMS` from a
+verified draft using `GITHUB_TOKEN`. The release build does not rerun the
+repository test suites, including Rust tests; its setup step builds the locked
+Rust observation helper.
 Versions are restricted to v0.1.x; the archived v0.1.20 release is the floor and
 later build numbers increase by one for each patch. Xcode Cloud, its workflow
 variables and the extra release PAT are retired. The five signing and notary

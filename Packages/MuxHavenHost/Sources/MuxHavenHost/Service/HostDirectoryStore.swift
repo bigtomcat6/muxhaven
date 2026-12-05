@@ -1017,10 +1017,16 @@ public actor HostDirectoryStore {
     }
 
     public func retirement(_ host: HostReference) throws -> HostRetirementReceipt? {
-        try readTransaction {
+        try retirement(host, onReceipt: nil)
+    }
+
+    func retirement(_ host: HostReference, onReceipt: (@Sendable () -> Void)?) throws -> HostRetirementReceipt? {
+        let saved = try readTransaction {
             let receipt = try readRetirementReceipt(hostID: host.hostID)
             return receipt?.host == host ? receipt : nil
         }
+        if saved != nil { onReceipt?() }
+        return saved
     }
 
     /// Durable receipt lookup by the immutable HostID when the caller has not
@@ -1203,13 +1209,14 @@ public actor HostDirectoryStore {
     // MARK: - Storage transactions and identity
 
     @discardableResult
-    func transaction<T>(_ body: () throws -> T) throws -> T {
+    func transaction<T>(committing: (() throws -> Void) throws -> Void = { try $0() },
+                        _ body: () throws -> T) throws -> T {
         try validateStorage()
         guard let database else { throw HostLifecycleIssue.unavailable }
         try Self.execute(database, "BEGIN IMMEDIATE")
         do {
             let value = try body()
-            try Self.execute(database, "COMMIT")
+            try committing { try Self.execute(database, "COMMIT") }
             return value
         } catch {
             try? Self.execute(database, "ROLLBACK")

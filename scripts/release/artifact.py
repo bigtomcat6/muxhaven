@@ -98,11 +98,13 @@ def validate_environment(env, head):
 
 
 def validate_toolchain(xcode, macos):
-    require(xcode.strip() == "Xcode 26.3\nBuild version 17C529",
-            "Release requires Xcode 26.3 build 17C529")
+    # The release runs on the official GitHub-hosted xcode-27 image (macOS 27.0.1),
+    # which preinstalls Xcode 27.2 at this exact build and needs no provisioning.
+    require(xcode.strip() == "Xcode 27.2\nBuild version 27B52",
+            "Release requires Xcode 27.2 build 27B52")
     require(bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", macos.strip()))
-            and int(macos.strip().split(".")[0]) >= 26,
-            "Release requires macOS 26 or newer")
+            and int(macos.strip().split(".")[0]) >= 27,
+            "Release requires macOS 27 or newer")
 
 
 def regular_json(path, base):

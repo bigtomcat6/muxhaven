@@ -70,9 +70,10 @@ release. Never register a self-hosted runner for this repository or add
 self-hosted labels to a workflow. Fork pull requests are untrusted code: use
 `pull_request`, never `pull_request_target`; grant only read-only `contents`
 permission; and pass no secrets or write-capable token. The macOS CI job uses
-`macos-26` with an explicitly selected Xcode 26.x; do not add a `macos-15`
-fallback. A local or remote macOS run is not a merge condition for workflow- or
-documentation-only changes. The Linux job runs the portable Python/Node group.
+the GitHub-hosted `xcode-27` image with the exact preinstalled Xcode 27.2
+build 27B52; do not add a `macos-26` or `macos-15` fallback. A local or remote
+macOS run is not a merge condition for workflow- or documentation-only
+changes. The Linux job runs the portable Python/Node group.
 
 A release is dispatched by the repository owner from `main` only; reruns are
 also owner-only. The release build does not rerun tests; setup builds the
@@ -96,8 +97,8 @@ succeed in the same attempt of the canonical `ci.yml` `push` run on `main` at
 the exact SHA before its formal version tag is created. The attempt need not be
 the first: a later rerun in which both jobs run again and succeed is eligible,
 but jobs from different attempts are never combined. The release job then
-archives that SHA on `macos-26` with Xcode 26.3. See the release runbook. CI
-does not waive the local regression checks below.
+archives that SHA on `xcode-27` with Xcode 27.2 build 27B52. See the release
+runbook. CI does not waive the local regression checks below.
 
 Run these commands from the repository root, selecting the rows that apply:
 

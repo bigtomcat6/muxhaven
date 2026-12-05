@@ -33,9 +33,9 @@ struct AutomationsView: View {
                     .accessibilityIdentifier("automations-draft")
             }
         }
-        .background(WindowStateObserver { _, isVisible in
+        .background(WindowStateObserver(onChange: { _, isVisible in
             model.setVisible(isVisible)
-        })
+        }))
         .onAppear { model.setVisible(true) }
         .onDisappear { model.setVisible(false) }
         .sheet(item: $model.editor) { editor in

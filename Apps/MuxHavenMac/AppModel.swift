@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import Foundation
 import MuxHavenCore
 import MuxHavenHost
@@ -39,6 +40,10 @@ final class AppModel {
     /// The runtime build key and verified bundle identity stay authoritative.
     var hostDistributionOrders = HostDistributionCatalog.empty
     @ObservationIgnored var hostDistributionCatalogReader: HostDistributionCatalogReader?
+    /// Passive LAN sharing status surface. It is created only when the installed
+    /// host can answer it from an already-resolved endpoint; it never resolves a
+    /// Host, reads a selection or starts a service itself.
+    var deviceAccess: DeviceAccessModel?
     var hiddenRetiredSessionProblem: String?
     var hostNewWorkProblem: String?
     var hostAdoptionPresentation: HostAdoptionPresentation = .unavailable
@@ -80,6 +85,10 @@ final class AppModel {
     var windowIsKey = false {
         didSet { markShownSessionRead() }
     }
+    /// The exact NSWindow hosting this local workspace, reported by ContentView's
+    /// window observer. App commands compare it with the live key window so a
+    /// remote device window or an unknown window can never route local mutations.
+    @ObservationIgnored weak var localWorkspaceWindow: NSWindow?
     /// Whether any part of the main window can be seen; continuous status effects pause otherwise.
     var windowIsVisible = true {
         didSet {
@@ -220,7 +229,18 @@ final class AppModel {
     let branchSleep: @Sendable () async throws -> Void
     private let healthSleep: @Sendable () async throws -> Void
     var connectionProblem: String?
-    private(set) var hostRuntimeInfo: HostRuntimeInfo?
+    private(set) var hostRuntimeInfo: HostRuntimeInfo? {
+        didSet {
+            // Detect owner loss or a new generation on the existing refresh.
+            if Self.sharingOwner(oldValue) != Self.sharingOwner(hostRuntimeInfo) {
+                deviceAccess?.invalidateSharingEvidence()
+            }
+        }
+    }
+    private static func sharingOwner(_ info: HostRuntimeInfo?) -> HostReference? {
+        guard let hostID = info?.hostID, let generation = info?.generation else { return nil }
+        return HostReference(hostID: hostID, generation: generation)
+    }
     enum HostStatusCompatibility { case unknown, older, current }
     var hostStatusCompatibility: HostStatusCompatibility {
         guard let identity = hostRuntimeInfo?.buildIdentity else { return .unknown }
@@ -241,6 +261,16 @@ final class AppModel {
         if let hostLifecycle {
             hostReconciliationReport = await hostLifecycle.lastReconciliation()
         }
+    }
+
+    /// Install the status surface with the authenticated Host, not from Settings.
+    /// This performs no selection lookup, status read or endpoint resolution.
+    func installPassiveLANSharingSurface() {
+        guard deviceAccess == nil,
+              let reading = host as? any LANSharingStatusReading else { return }
+        deviceAccess = DeviceAccessModel(sharing: reading, publishedOwner: { [weak self] in
+            Self.sharingOwner(self?.hostRuntimeInfo)
+        })
     }
 
     /// Existing work is authorized by its current owner, never by the new-work default.
@@ -333,6 +363,10 @@ final class AppModel {
         self.hostLifecycle = hostLifecycle
         self.hostUpgrades = hostUpgrades
         terminalProfile = TerminalProfile.current(preferences.appearance)
+        // The status row is installed with the authenticated Host, before any
+        // Settings page exists. It reads nothing; it is present for the first
+        // Settings open and needs no model mutation or reopen to appear.
+        installPassiveLANSharingSurface()
     }
 
     deinit {
@@ -422,7 +456,15 @@ final class AppModel {
         catalogueTask = Task { [weak self, host] in
             guard let appearance = self?.terminalProfile.appearance else { return }
             await host.setAppearance(appearance)
-            for await snapshot in await host.sessionUpdates() {
+            let updates: AsyncStream<[TerminalSession]>
+            if let background = host as? BackgroundHostSwitch {
+                updates = await background.sessionUpdates(onSelectionChange: { [weak self] in
+                    self?.deviceAccess?.invalidateSharingEvidence()
+                })
+            } else {
+                updates = await host.sessionUpdates()
+            }
+            for await snapshot in updates {
                 guard !Task.isCancelled, self != nil else { break }
                 if let provider = host as? any HostRuntimeSummariesProviding {
                     // Managed stream events wake the consumer; their raw rows
@@ -852,8 +894,13 @@ final class AppModel {
     }
 
     /// Asks for a folder, then starts a shell there; its group follows from that folder.
-    func newShellInFolder() async {
-        guard let directory = await FolderPicker.chooseDirectory(startingAt: suggestedDirectory) else { return }
+    func newShellInFolder(
+        chooseDirectory: @MainActor (URL) async -> URL? = { await FolderPicker.chooseDirectory(startingAt: $0) },
+        currentFocus: @MainActor (AppModel) -> LocalWorkspaceFocus = LocalWorkspaceFocus.current(for:)
+    ) async {
+        guard currentFocus(self).isFocused,
+              let directory = await chooseDirectory(suggestedDirectory),
+              currentFocus(self).isFocused else { return }
         await launchShell(in: directory)
     }
 

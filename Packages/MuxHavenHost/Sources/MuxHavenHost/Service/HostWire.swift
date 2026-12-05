@@ -45,6 +45,15 @@ struct HostHello: Codable, Sendable {
         openCodeAutomationsRevision == HostRuntimeInfo.currentOpenCodeAutomationsRevision
     }
     var pinnedAutomationDraftRevision: Int?
+    /// Present only when this exact Host serves local-owner device access
+    /// administration. Absence keeps old App clients and old Hosts byte-shape
+    /// compatible; a new App must not send administration frames without it.
+    var deviceAccessRevision: Int? = nil
+    /// Present only when this exact Host serves the additive local-owner LAN
+    /// sharing status and explicit authorization seam. Absence means an older
+    /// Host; new Apps must not send these frames to it. Revision 1 is the only
+    /// supported value and remains compatible with deviceAccessRevision 1.
+    var deviceAccessAdministrationRevision: Int? = nil
     var buildIdentity: RuntimeBuildIdentity?
     /// Exact revision 1 only. A missing value is an older Host and receives no
     /// agent orchestration frames at all.
@@ -61,6 +70,15 @@ struct HostHello: Codable, Sendable {
     var supportsConversation: Bool {
         (openCodeLaunchRevision ?? 0) >= HostRuntimeInfo.minimumOpenCodeConversationLaunchRevision
             && openCodeConversationRevision == HostRuntimeInfo.currentOpenCodeConversationRevision
+    }
+    /// Exactly revision 1 is the local-owner control administration contract.
+    /// Missing or unrecognized values never enable its request frames.
+    var supportsDeviceAccess: Bool { deviceAccessRevision == 1 }
+    /// Exactly revision 1 adds LAN sharing status and explicit local sharing
+    /// authorization on the same verified Unix owner route. It requires the
+    /// existing control revision so old control frames keep their meaning.
+    var supportsDeviceAccessAdministration: Bool {
+        deviceAccessAdministrationRevision == 1 && supportsDeviceAccess
     }
     var supportsReliableStatus: Bool {
         (buildIdentity?.statusRevision ?? 0) >= RuntimeBuildIdentity.currentStatusRevision
@@ -192,6 +210,8 @@ struct HostRequest: Codable, Sendable {
     var operation: Operation
     enum Operation: Codable, Sendable, Equatable {
         case hello(Int), list, subscribe, cancel(UUID)
+        /// Local Unix owner only; gated by the negotiated device access revision.
+        case deviceAdministration(DeviceAdministrationOperation)
         case createWorktree(WorktreeCreation)
         case worktrees(String)
         var isWorktreeMutation: Bool { if case .createWorktree = self { true } else { false } }
@@ -295,6 +315,14 @@ struct HostResponse: Codable, Sendable {
         case hello(HostHello), sessions([TerminalSession], Bool)
         case session(TerminalSession), attachment(UUID, Bool), update(WirePresentation)
         case preview([String]), ok, failure(TerminalHostError)
+        /// Additive local-owner control administration result. Old Apps never
+        /// request it, so their response set keeps the existing shapes.
+        case remoteControl(RemoteControlStatus)
+        case controlFailure(RemoteControlAccessError)
+        /// Additive local-owner LAN status/authorization result. Only a client
+        /// that negotiated the administration revision receives it.
+        case lanSharing(LANSharingStatus)
+        case deviceAccessFailure(DeviceAdministrationError)
         case endAndForgetReview(HostEndAndForgetReview?)
         case worktree(GitWorktree)
         case worktrees([GitWorktree])
@@ -324,11 +352,44 @@ struct HostClaudePermissionUpdate: Codable, Equatable, Sendable {
 }
 
 /// Binary bytes use base64, avoiding JSON number-array expansion for terminal snapshots.
+/// This allowlist belongs exclusively to the verified Unix transport. Nothing
+/// here creates, opens, renames or terminates a terminal.
+enum DeviceAdministrationOperation: Codable, Sendable, Equatable {
+    case controlStatus
+    case approveControl(UUID)
+    case denyControl(UUID)
+    case reclaimControl(TerminalSessionID)
+    /// Read-only LAN sharing status for the exact owner. It never creates the
+    /// namespace inbound store or activates a listener.
+    case lanSharingStatus
+    /// Explicit local-owner sharing authorization for this exact managed
+    /// generation. The numeric interface/address is revalidated against the
+    /// live interface table before any mutation; it is never a stale saved
+    /// endpoint, active-pointer or old singleton fallback.
+    case authorizeLANSharing(LANSharingSelection)
+}
+
+/// Local-owner LAN selection carried by the additive administration revision.
+/// It is a request only; the Host mints authorization from its verified peer
+/// context, exact running generation and trusted identity.
+struct LANSharingSelection: Codable, Sendable, Equatable {
+    let interface: String
+    let address: String
+    init(interface: String, address: String) {
+        self.interface = interface
+        self.address = address
+    }
+}
+
 enum WirePresentation: Codable, Sendable {
     case bytes(Data), title(String), bell, attention(String), process(TerminalProcessState), control(Bool)
     init?(_ value: PresentationUpdate) {
         switch value {
         case .synchronization: return nil
+        // Passive LAN frames are produced only by `attachPassive`; the local Unix
+        // wire never carries them. A passive frame reaching this encoder is an
+        // unsupported path, not a silent conversion to legacy bytes.
+        case .passive: return nil
         case .bytes(let bytes): self = .bytes(Data(bytes))
         case .title(let title): self = .title(title)
         case .bell: self = .bell

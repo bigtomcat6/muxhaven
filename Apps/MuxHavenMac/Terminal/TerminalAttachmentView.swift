@@ -18,6 +18,17 @@ struct TerminalAttachmentView: NSViewRepresentable {
     let terminalID: TerminalSessionID
     let profile: TerminalProfile
     var allowsInput = true
+    /// Remote windows refuse link activation so a Host-provided URL or filesystem path cannot
+    /// open a local browser or file. The default preserves the existing local behavior.
+    var allowsLinkActivation = true
+    var openLink: (@MainActor (String) -> Void)? = { TerminalView.openDefaultLink($0) }
+    /// The exact attachment/grant pair observed by this view when it produces an event.
+    var inputAuthorization: @MainActor () -> TerminalInputAuthorization? = { nil }
+    /// Remote authorization is mandatory; a missing pair drops the event instead of falling back
+    /// to the unqualified Host methods.
+    var requiresInputAuthorization = false
+    var onDetach: @MainActor () -> Void = {}
+    var onUnavailable: @MainActor @Sendable () -> Void = {}
     /// The catalogue's process state at the last view update. It is diagnostic context
     /// only; it never replaces attachment evidence.
     var process: TerminalProcessState = .running
@@ -31,22 +42,29 @@ struct TerminalAttachmentView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(host: host, terminalID: terminalID, attempt: attempt, process: process,
-                    allowsInput: allowsInput, onAttachmentEvent: onAttachmentEvent,
+                    allowsInput: allowsInput,
+                    allowsLinkActivation: allowsLinkActivation, openLink: openLink,
+                    inputAuthorization: inputAuthorization,
+                    requiresInputAuthorization: requiresInputAuthorization,
+                    onDetach: onDetach,
+                    onUnavailable: onUnavailable,
+                    onAttachmentEvent: onAttachmentEvent,
                     onPresentationStatusChange: onPresentationStatusChange,
-                    permissionModel: permissionModel, permissionDisplayVisible: permissionDisplayVisible)
+                    permissionModel: permissionModel,
+                    permissionDisplayVisible: permissionDisplayVisible)
     }
 
     func makeNSView(context: Context) -> TerminalContainerView {
-        let terminal = FocusTrackingTerminalView(
-            frame: .zero,
-            font: profile.font,
-            // The Host sends every palette entry; never derive one locally when default colors
-            // change, or an opacity change would overwrite colors a program set.
-            options: TerminalOptions(scrollback: TerminalLimits.scrollbackLines, ansi256PaletteStrategy: .xterm)
-        )
+        // The Host sends every palette entry; never derive one locally when default colors
+        // change, or an opacity change would overwrite colors a program set.
+        let options = TerminalOptions(scrollback: TerminalLimits.scrollbackLines, ansi256PaletteStrategy: .xterm)
+        let terminal = requiresInputAuthorization
+            ? RemoteFocusTrackingTerminalView(frame: .zero, font: profile.font, options: options)
+            : FocusTrackingTerminalView(frame: .zero, font: profile.font, options: options)
         let container = TerminalContainerView(terminal: terminal)
         container.configure(profile)
         let coordinator = context.coordinator
+        if !coordinator.allowsLinkActivation { terminal.linkReporting = .none }
         // Connect before the view can report anything, so nothing it sends is lost.
         coordinator.attach(to: container)
         terminal.terminalDelegate = coordinator
@@ -102,6 +120,12 @@ struct TerminalAttachmentView: NSViewRepresentable {
         private var sentGrid: Grid?
         private var gridUpdateScheduled = false
         private var allowsInput: Bool
+let allowsLinkActivation: Bool
+        private let openLink: (@MainActor (String) -> Void)?
+        private let inputAuthorization: @MainActor () -> TerminalInputAuthorization?
+        private let requiresInputAuthorization: Bool
+        private let onDetach: @MainActor () -> Void
+        private let onUnavailable: @MainActor @Sendable () -> Void
         private var controlling = false
         /// Feed-only: the process-wide frame hook has no terminal identity.
         private let trace = TerminalPerformanceTrace()
@@ -119,10 +143,21 @@ struct TerminalAttachmentView: NSViewRepresentable {
 
         init(host: any TerminalHost, terminalID: TerminalSessionID, attempt: UUID,
              process: TerminalProcessState, allowsInput: Bool,
+             allowsLinkActivation: Bool = true,
+             openLink: (@MainActor (String) -> Void)? = { TerminalView.openDefaultLink($0) },
+             inputAuthorization: @escaping @MainActor () -> TerminalInputAuthorization? = { nil },
+             requiresInputAuthorization: Bool = false,
+             onDetach: @escaping @MainActor () -> Void = {},
+             onUnavailable: @escaping @MainActor @Sendable () -> Void,
              onAttachmentEvent: @escaping @MainActor @Sendable (OpenCodeTabsAttachmentEvent) -> Void = { _ in },
              onPresentationStatusChange: @escaping @MainActor @Sendable (UUID, TerminalPresentationStatus) -> Void = { _, _ in },
              permissionModel: ClaudePermissionModel? = nil, permissionDisplayVisible: Bool = true) {
-            self.allowsInput = allowsInput
+            self.allowsInput = allowsInput; self.onUnavailable = onUnavailable
+            self.allowsLinkActivation = allowsLinkActivation
+            self.openLink = openLink
+            self.inputAuthorization = inputAuthorization
+            self.requiresInputAuthorization = requiresInputAuthorization
+            self.onDetach = onDetach
             self.onAttachmentEvent = onAttachmentEvent
             self.onPresentationStatusChange = onPresentationStatusChange
             self.permissionModel = permissionModel
@@ -136,6 +171,18 @@ struct TerminalAttachmentView: NSViewRepresentable {
 
         func attach(to container: TerminalContainerView) {
             self.container = container
+            if requiresInputAuthorization {
+                // Pending: the renderer does not have the exact canonical Host grid/continuity.
+                // Leave SwiftTerm's selection and scrollback routing local even in mouse mode.
+                container.terminal.allowMouseReporting = false
+                if let terminal = container.terminal as? RemoteFocusTrackingTerminalView {
+                    terminal.takesFocusOnWindowEntry = false
+                    terminal.authorize = { [weak self] in self?.remoteAuthorization() }
+                    terminal.onPasteBytes = { [weak self] bytes, authorization in
+                        self?.connection?.send(.input(bytes), authorization: authorization)
+                    }
+                }
+            }
             let trace = trace
             let inputSink: (@Sendable (Int) -> Void)?
             if trace.isEnabled {
@@ -162,6 +209,9 @@ struct TerminalAttachmentView: NSViewRepresentable {
                     publishPresentationStatus()
                     TerminalAttachmentDiagnostics.record(event: .attachFailed, terminalID: terminalID,
                                                          attempt: attempt, process: presentationState.process)
+                    // Remote windows surface an attach failure as a selection failure; the local
+                    // default is a no-op.
+                    onUnavailable()
                 },
                 onAttached: { [weak self, weak container] enabled in
                     guard let self, active else { return }
@@ -248,6 +298,7 @@ struct TerminalAttachmentView: NSViewRepresentable {
         func detach() {
             guard active else { return }
             active = false; controlling = false; synchronizedAttachment = nil
+            onDetach()
             container?.onWindowPresenceChange = nil
             permissionModel?.detach(owner: attachmentOwner)
             permissionModel = nil
@@ -259,6 +310,7 @@ struct TerminalAttachmentView: NSViewRepresentable {
             guard allowsInput != value else { return }
             allowsInput = value
             refreshPermissionEligibility()
+            if value, let container { sendGridIfVisible(container.terminal) }
         }
 
         func setPermissionModel(_ model: ClaudePermissionModel?) {
@@ -286,13 +338,24 @@ struct TerminalAttachmentView: NSViewRepresentable {
         }
 
         func focusChanged(_ focused: Bool) {
-            connection?.send(.focus(focused))
+            if requiresInputAuthorization {
+                guard let authorization = remoteAuthorization() else { return }
+                connection?.send(.focus(focused), authorization: authorization)
+            } else { connection?.send(.focus(focused)) }
         }
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
-            guard controlling, allowsInput else { return }
+            // SwiftTerm's shared sink has no proof of which native event produced the bytes.
+            guard !requiresInputAuthorization, controlling, allowsInput else { return }
             flushGridIfVisible(source)
             connection?.send(.input(Array(data)))
+        }
+
+        /// Explicit remote refusal: a Host-provided link or local path must never open a local
+        /// application. The default local path still uses SwiftTerm's own default handler.
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+            guard allowsLinkActivation else { return }
+            openLink?(link)
         }
 
         /// The display never grows past the Host's grid limits, and hidden, detached or tiny views
@@ -307,10 +370,10 @@ struct TerminalAttachmentView: NSViewRepresentable {
             sendGridIfVisible(source)
         }
 
-        /// Waits for SwiftUI to remove the read-only banner before publishing the new viewport.
-        /// Intermediate attachment sizes must not race the TUI's resize handling.
+        /// Coalesces local layout changes before publishing the viewport. A remote renderer's
+        /// cached viewer dimensions are never sent, including when a control grant arrives.
         func sendGridIfVisible(_ view: TerminalView) {
-            guard !gridUpdateScheduled else { return }
+            guard !requiresInputAuthorization, !gridUpdateScheduled else { return }
             gridUpdateScheduled = true
             DispatchQueue.main.async { [weak self, weak view] in
                 guard let self, let view else { return }
@@ -326,6 +389,12 @@ struct TerminalAttachmentView: NSViewRepresentable {
                   grid.columns >= TerminalLimits.minColumns, grid.rows >= TerminalLimits.minRows else { return }
             sentGrid = grid
             connection?.send(.resize(columns: grid.columns, rows: grid.rows))
+        }
+
+        private func remoteAuthorization() -> TerminalInputAuthorization? {
+            guard active, controlling, allowsInput, let authorization = inputAuthorization(),
+                  authorization.attachmentID == synchronizedAttachment else { return nil }
+            return authorization
         }
 
         // Titles and directories come from the Host, not from the display emulator.
@@ -492,7 +561,7 @@ final class TerminalContainerView: NSView {
 
 /// Takes keyboard focus when it first enters a window and reports effective focus: first
 /// responder of the key window.
-final class FocusTrackingTerminalView: TerminalView {
+class FocusTrackingTerminalView: TerminalView {
     @MainActor struct InputContexts {
         var context: @MainActor (NSView) -> NSTextInputContext? = { $0.inputContext }
         var current: @MainActor () -> NSTextInputContext? = { NSTextInputContext.current }
@@ -501,7 +570,7 @@ final class FocusTrackingTerminalView: TerminalView {
     var onFocusChange: ((Bool) -> Void)?
     /// Called when the view joins a window or is shown again.
     var onBecameVisible: (() -> Void)?
-    private var takesFocusOnWindowEntry = true
+    var takesFocusOnWindowEntry = true
     private var reportedFocus: Bool?
     private var responderHasFocus = false
     private var keyObservers: [NSObjectProtocol] = []
@@ -575,13 +644,6 @@ final class FocusTrackingTerminalView: TerminalView {
         }
     }
 
-    override func interpretKeyEvents(_ eventArray: [NSEvent]) {
-        for event in eventArray { traceKeyEvent(event) }
-        traceInputContext("interpret.before")
-        super.interpretKeyEvents(eventArray)
-        traceInputContext("interpret.after")
-    }
-
     override func insertText(_ string: Any, replacementRange: NSRange) {
         traceInputContext("insert.before")
         if Self.tracesInputContext, !tracedUnmarkedInsertion, !hasMarkedText() {
@@ -607,6 +669,15 @@ final class FocusTrackingTerminalView: TerminalView {
         return rect
     }
 #endif
+
+    override func interpretKeyEvents(_ eventArray: [NSEvent]) {
+#if DEBUG
+        for event in eventArray { traceKeyEvent(event) }
+        traceInputContext("interpret.before")
+#endif
+        super.interpretKeyEvents(eventArray)
+        traceInputContext("interpret.after")
+    }
 
     isolated deinit {
         for observer in keyObservers { NotificationCenter.default.removeObserver(observer) }
@@ -703,8 +774,9 @@ final class FocusTrackingTerminalView: TerminalView {
 
     private func observeFocus(_ name: Notification.Name, object: AnyObject, refresh: Bool) {
         keyObservers.append(NotificationCenter.default.addObserver(
-            forName: name, object: object, queue: .main
+            forName: name, object: object, queue: self is RemoteFocusTrackingTerminalView ? nil : .main
         ) { [weak self] _ in
+            guard Thread.isMainThread else { return }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.traceInputContext(refresh ? "notification.refresh" : "notification.cancel")
@@ -775,6 +847,43 @@ final class FocusTrackingTerminalView: TerminalView {
         guard focused != reportedFocus else { return }
         reportedFocus = focused
         onFocusChange?(focused)
+    }
+}
+
+/// Remote keyboard/IME is read-only: pinned SwiftTerm's key handlers are not open, and the
+/// input-method callbacks do not identify an event or a composition. Leave responder and menu
+/// dispatch alone, but only an explicit text paste has a proven encoding boundary here.
+final class RemoteFocusTrackingTerminalView: FocusTrackingTerminalView {
+    var authorize: (() -> TerminalInputAuthorization?)?
+    var onPasteBytes: (([UInt8], TerminalInputAuthorization) -> Void)?
+    private var pasteBytes: [UInt8]?
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {}
+    override func insertText(_ string: Any, replacementRange: NSRange) {}
+
+    override func paste(_ sender: Any) {
+        pasteAuthorizedText { NSPasteboard.general.string(forType: .string) }
+    }
+
+    func pasteAuthorizedText(_ readText: () -> String?) {
+        // Clipboard retrieval may reenter AppKit. Do not collect output across that boundary
+        // or let a different grant authorize the paste that initiated the read.
+        guard pasteBytes == nil, let authorization = authorize?(), let text = readText(),
+              authorization == authorize?() else { return }
+        pasteBytes = []
+        pasteText(text)
+        let bytes = pasteBytes
+        pasteBytes = nil
+        if let bytes, !bytes.isEmpty { onPasteBytes?(bytes, authorization) }
+    }
+
+    nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        // The pinned text paste emits directly under the parser lock. Capture those bytes only;
+        // do not hand off output under that lock or forward unqualified parser output on main.
+        guard Thread.isMainThread else { return }
+        MainActor.assumeIsolated {
+            if pasteBytes != nil { pasteBytes = Array(data) }
+        }
     }
 }
 

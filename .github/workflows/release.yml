@@ -73,7 +73,7 @@ jobs:
       github.actor == 'bigtomcat6' &&
       github.triggering_actor == 'bigtomcat6' &&
       github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 360
     environment: release
     permissions:
@@ -95,17 +95,26 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$MUXHAVEN_SOURCE_SHA"
-      - name: Select Xcode 26.3
+      # The official xcode-27 image is a GitHub-hosted arm64 runner (not
+      # self-hosted) that preinstalls Xcode 27.2 build 27B52; selecting it
+      # needs no download, credential or manual provisioning step.
+      - name: Select Xcode 27.2
         shell: bash
         run: |
           set -euo pipefail
-          xcode_path=/Applications/Xcode_26.3.app
+          xcode_path=/Applications/Xcode_27.2.app
           if [[ ! -d "$xcode_path" ]]; then
-            echo "::error::macos-26 does not provide $xcode_path; do not fall back to another macOS image."
+            echo "::error::xcode-27 does not provide $xcode_path; do not fall back to another macOS image."
             exit 1
           fi
           sudo xcode-select -s "$xcode_path"
-          xcodebuild -version
+          expected=$'Xcode 27.2\nBuild version 27B52'
+          actual=$(xcodebuild -version)
+          printf '%s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::xcode-27 does not provide Xcode 27.2 build 27B52."
+            exit 1
+          fi
           swift --version
       - name: Prepare the reviewed hosted toolchain
         shell: bash

@@ -242,6 +242,7 @@ final class HostRPCChannel: @unchecked Sendable {
             throw error
         }
         if case .failure(let error) = first.body { removeStream(request.id); throw error }
+        if case .controlFailure(let error) = first.body { removeStream(request.id); throw error }
         return (first, pair.stream)
     }
 

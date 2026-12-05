@@ -61,6 +61,9 @@ ALLOWED_TARGET_SETTINGS = {
     "define", "swiftLanguageMode", "enableUpcomingFeature",
     "enableExperimentalFeature", "linkedFramework", "linkedLibrary",
     "headerSearchPath", "cLanguageStandard", "cxxLanguageStandard",
+    # C/C++ warning-group suppression used by the pinned crypto closure; the
+    # reviewed warning name is hashed like every other classified setting.
+    "disableWarning",
 }
 CLANG_TARGET_METADATA_KEYS = {
     "dependencies", "exclude", "name", "packageAccess", "path",

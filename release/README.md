@@ -2,7 +2,7 @@
 
 The GitHub-hosted release build opens `MuxHavenRelease.xcworkspace` at the
 repository root and archives its shared `MuxHavenRelease` scheme using Xcode
-26.3 on `macos-26`.
+27.2 build 27B52 on the standard arm64 `xcode-27` image.
 
 `MuxHaven.xcodeproj` is checked in and ready to open. The release build does not
 need XcodeGen. Maintainers with XcodeGen 2.45.3 can regenerate it from the
@@ -18,8 +18,8 @@ paths against its current `Apps/` directory. Run it with
 `python3 -m unittest discover -s scripts/release/tests -v`.
 
 The root workspace and inner project both carry `xcshareddata/swiftpm/Package.resolved`
-with identical pins. Xcode 26.3's workspace resolution can update only the inner
-lock, so keep both locks synchronized when intentionally updating dependencies.
+with identical pins. Workspace resolution can update only the inner lock, so
+keep both locks synchronized when intentionally updating dependencies.
 The hosted release build uses the committed root workspace lock for strict
 dependency resolution.
 
@@ -85,7 +85,7 @@ desktop receipts inside the support app.
 Read-only local checks are `xcodebuild -list -workspace
 MuxHavenRelease.xcworkspace` and `xcodebuild -showBuildSettings -project
 release/MuxHaven.xcodeproj -alltargets -configuration Release`. Native release
-builds run on the GitHub-hosted `macos-26` runner and do not rerun the repository
+builds run on the GitHub-hosted `xcode-27` runner and do not rerun the repository
 test suites, including Rust tests; `scripts/release/prepare-build.sh` verifies
 the pinned toolchain and builds the locked Rust observation helper. Swift package
 tests run in public CI. Python receipt tests can run with
@@ -102,10 +102,11 @@ A real release requires exactly one canonical `ci.yml` `push` run on `main` at
 the exact source SHA, with both `Linux portable` and `macOS Swift` successful in
 the same attempt. The attempt need not be the first: a later rerun in which both
 jobs run again and succeed is eligible, but jobs from different attempts are
-never combined. The `macos-26` build job then archives that SHA with Xcode 26.3,
-runs `scripts/release/package-dmg.sh` to sign, notarize, staple and validate the
-app and DMG, and uploads exactly the DMG, `release-manifest.json` and
-`SHA256SUMS` as the same-run Actions build artifact. On this public repository,
+never combined. The `xcode-27` build job then archives that SHA with Xcode
+27.2 build 27B52, runs `scripts/release/package-dmg.sh` to sign, notarize,
+staple and validate the app and DMG, and uploads exactly the DMG,
+`release-manifest.json` and `SHA256SUMS` as the same-run Actions build
+artifact. On this public repository,
 Actions artifacts are downloadable by signed-in users with read access,
 including the public `dry_run` DMG and this real-build intermediate artifact
 before release publication. The publication job downloads and verifies that

@@ -104,6 +104,95 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
     var agentChildPublicationBarrier: (@Sendable (SessionRecordID) async throws -> Void)?
     public nonisolated let generation: UUID
     public nonisolated let hostID: UUID
+    /// The one control authority for this exact owner generation. Sharing stays
+    /// off until the pinned managed owner explicitly enables it; a restarted or
+    /// successor owner starts with no attachments, grants or pending requests.
+    nonisolated let accessCoordinator: HostAccessCoordinator
+    #if os(macOS)
+    nonisolated let lanStopGate: LANSharingStopGate
+    private var lanSharing: LANSharingService?
+
+    /// Called only by the authenticated managed serve path after publication.
+    /// Refuses once a stop has committed its fence, so idle stop and retirement
+    /// cannot race a new LAN start.
+    package func startLANSharing(ownership: HostServiceOwnership, directory: URL) async {
+        guard policy != nil, !stopped, !lanStopGate.isClosed, lanSharing == nil else { return }
+        let service = LANSharingService(host: self, ownership: ownership, directory: directory)
+        lanSharing = service
+        await service.start()
+        // A stop that committed its fence while start was suspended wins: tear down
+        // whatever this start opened instead of leaving authority behind it.
+        if stopped || lanStopGate.isClosed {
+            await service.stop()
+            if lanSharing === service { lanSharing = nil }
+        }
+    }
+
+    package func stopLANSharing() async {
+        fenceLANAuthority()
+        await lanSharing?.stop()
+        lanSharing = nil
+    }
+
+    /// Read-only exact-owner LAN status. It never constructs the service, opens
+    /// the namespace inbound store or activates identity; a missing prerequisite
+    /// is reported as unavailable instead of being created by a status read.
+    func lanSharingStatus() async -> LANSharingStatus {
+        guard policy != nil, !stopped, !lanStopGate.isClosed, let lanSharing else {
+            return LANSharingStatus(availability: .unavailable,
+                                    problem: String(describing: DeviceAdministrationError.unavailable))
+        }
+        return await lanSharing.status()
+    }
+
+    /// Explicit local-owner sharing authorization. The RPC boundary has already
+    /// proved the verified Unix peer and exact request generation; the service
+    /// repeats the exact executing-generation, durable policy, live numeric
+    /// address and trusted-identity checks before opening any namespace
+    /// resource. No listener is started in this checkpoint.
+    func authorizeLANSharing(_ selection: LANSharingSelection) async throws -> LANSharingStatus {
+        guard policy != nil, !stopped, !lanStopGate.isClosed, let lanSharing else {
+            throw DeviceAdministrationError.unavailable
+        }
+        return try await lanSharing.authorize(
+            selection, owner: HostReference(hostID: hostID, generation: generation))
+    }
+
+    /// Committed-stop fence. A caller that has irreversibly committed to stopping
+    /// calls this before its first awaited teardown: startup is closed, the
+    /// coordinator's remote-view gate is flipped, and the opened store's inbound
+    /// admission is closed, all without suspending.
+    nonisolated func fenceLANAuthority() {
+        lanStopGate.closeWhen { true }
+    }
+
+    /// Test-only attach with an explicit owner authorization so the lifecycle fence can
+    /// be exercised end to end. Production has no such caller and stays dormant.
+    func startLANSharingForTesting(ownership: HostServiceOwnership, directory: URL,
+                                   authorization: LANSharingAuthorization? = nil,
+                                   identityProvider: @escaping @Sendable (String) throws -> DeviceTLSIdentity,
+                                   validateBinding: @escaping @Sendable (LANSharingPolicy) throws -> Void
+                                      = LANSharingService.productionValidateBinding) async {
+        guard policy != nil, !stopped, !lanStopGate.isClosed, lanSharing == nil else { return }
+        let service = LANSharingService(host: self, ownership: ownership, directory: directory,
+                                        authorization: authorization,
+                                        identityProvider: identityProvider,
+                                        validateBinding: validateBinding)
+        lanSharing = service
+        await service.start()
+        if stopped || lanStopGate.isClosed {
+            await service.stop()
+            if lanSharing === service { lanSharing = nil }
+        }
+    }
+
+    /// Test observation of the committed LAN startup fence. It is set synchronously
+    /// before the awaited teardown and never cleared for this Host lifetime.
+    var lanSharingClosedForTesting: Bool { lanStopGate.isClosed }
+    /// Test observation of the attached service so a lifecycle test can inspect the
+    /// exact tenure the Host owns. Production code never reads it.
+    var lanSharingForTesting: LANSharingService? { lanSharing }
+    #endif
     /// Non-nil only for a managed runtime that enforces directory ownership.
     public nonisolated let policy: ManagedHostPolicy?
     public nonisolated var hostLifecycleRevision: Int? {
@@ -218,10 +307,19 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
     }
     var pendingImportPublications: [TerminalSessionID: PendingImportPublication] = [:]
     var managedInitialPublicationBarrier: (@Sendable () async -> Void)?
+    /// Controlled interleaving seam between the LAN attach's passive presenter
+    /// and its final managed-owner recheck. It is inert unless a test installs it.
+    var managedRemoteAttachBarrier: (@Sendable (TerminalAttachment) async throws -> Void)?
+    /// Controlled interleaving seam between a LAN preview's canonical screen read
+    /// and its final exact-attempt recheck. It is inert unless a test installs it.
+    var managedRemotePreviewBarrier: (@Sendable () async throws -> Void)?
     private var managedMutationValidationBarrier: (@Sendable () async -> Void)?
     private var managedFinalizationBarrier: (@Sendable (TerminalSessionID) async -> Void)?
     private var managedFinalizationWriteBarrier: (@Sendable () async -> Void)?
     private var shutdownBarrierForTesting: (@Sendable () async -> Void)?
+    /// Controlled interleaving seam between a committed stop's LAN fence and its
+    /// awaited local teardown. It is inert unless a test installs it.
+    var lanFenceBarrierForTesting: (@Sendable () async -> Void)?
     private var managedPublicationBarrier: (@Sendable () async -> Void)?
     private var managedPublicationCompletionBarrier: (@Sendable () async -> Void)?
     /// Controlled interleaving seam between a stale publication's live-owner
@@ -288,6 +386,11 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
         self.local = local; self.store = store; self.generation = generation; hostID = store.hostID
         self.policy = policy
         self.allowsUnmanagedSurfaces = allowsUnmanagedSurfaces
+        accessCoordinator = HostAccessCoordinator(
+            owner: HostReference(hostID: store.hostID, generation: generation))
+        #if os(macOS)
+        lanStopGate = LANSharingStopGate(access: accessCoordinator)
+        #endif
         try store.reconcile(generation: generation)
         lastCatalogue = try store.page().map(\.terminal)
         // A new Host generation never accepts a credential minted by the prior
@@ -308,6 +411,16 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
     /// regressions. It is inert unless a test installs it.
     func setManagedInitialPublicationBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
         managedInitialPublicationBarrier = barrier
+    }
+    /// Controlled interleaving seam between the LAN attach's passive presenter
+    /// and its final managed-owner recheck. It is inert unless a test installs it.
+    func setManagedRemoteAttachBarrierForTesting(_ barrier: (@Sendable (TerminalAttachment) async throws -> Void)?) {
+        managedRemoteAttachBarrier = barrier
+    }
+    /// Controlled interleaving seam between a LAN preview's canonical screen read
+    /// and its final exact-attempt recheck. It is inert unless a test installs it.
+    func setManagedRemotePreviewBarrierForTesting(_ barrier: (@Sendable () async throws -> Void)?) {
+        managedRemotePreviewBarrier = barrier
     }
 
     /// Controlled seam between a managed child's durable record publication and
@@ -468,6 +581,12 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
     /// and before the local teardown. It is inert unless a test installs it.
     func setManagedRetirementPostReceiptBarrierForTesting(_ barrier: (@Sendable () async throws -> Void)?) {
         managedRetirementPostReceiptBarrier = barrier
+    }
+
+    /// Controlled interleaving seam between a committed stop's LAN fence and the
+    /// awaited local teardown, so a test can prove the fence landed first.
+    func setLANFenceBarrierForTesting(_ barrier: (@Sendable () async -> Void)?) {
+        lanFenceBarrierForTesting = barrier
     }
 
     func hasSourceEndFenceForTesting() -> Bool { sourceEndFence != nil }
@@ -1096,6 +1215,34 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
         }
         try await validateManagedOwner(record.id, id)
     }
+    /// Exact durable-attempt proof shared by LAN attach and preview. Local
+    /// metadata may follow a HostID across restarts, so the looser
+    /// `requireManagedOwner` is not enough before terminal content is observed.
+    /// An unmanaged host has no durable attempt to prove.
+    func requireRemoteAttempt(recordID: SessionRecordID?,
+                              for id: TerminalSessionID) async throws {
+        guard let policy else { return }
+        guard let recordID else { throw TerminalHostError.unknownTerminal }
+        do {
+            // The durable record is read first: removing a live record is not a
+            // catalogue transaction, so its absence must fail as unknownTerminal
+            // rather than leak the directory's lower-level store error.
+            guard let durable = try store.record(terminalID: id),
+                  durable.id == recordID, durable.generation == generation,
+                  durable.terminal.id == id, durable.terminal.recordID == recordID,
+                  try !store.isAttemptTransferred(terminalID: id) else {
+                throw TerminalHostError.unknownTerminal
+            }
+            try await policy.validateCurrentAttempt(recordID: recordID,
+                                                    terminalID: id, generation: generation)
+        } catch let issue as TerminalHostError {
+            throw issue
+        } catch {
+            // A missing or re-owned route surfaces as the directory's lower-level
+            // error; remote observation only exposes an unavailable attempt.
+            throw TerminalHostError.unknownTerminal
+        }
+    }
 
     /// The owner observed the process end. That acknowledged outcome releases the
     /// directory slot; a storage failure remains visible on the retained record.
@@ -1716,11 +1863,22 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
     public func stopIfIdle() async throws {
         guard sourceEndFence == nil else { throw TerminalHostError.stillRunning }
         guard recovering.isEmpty else { throw TerminalHostError.stillRunning }
+        #if os(macOS)
+        // Refused idle stops leave LAN alone. Commit its fence on the local
+        // owner before returning across the actor boundary.
+        try await local.admitIdleStop { [lanStopGate] in lanStopGate.closeWhen { true } }
+        if let barrier = lanFenceBarrierForTesting { await barrier() }
+        await local.stopAfterIdleAdmission()
+        #else
         try await local.stopIfIdle()
+        #endif
         await shutdown()
     }
     public func shutdown() async {
         if let shutdownTask { await shutdownTask.value; return }
+        #if os(macOS)
+        fenceLANAuthority()
+        #endif
         stopped = true
         let task = Task { await self.performShutdown() }
         shutdownTask = task
@@ -1728,6 +1886,9 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
     }
 
     private func performShutdown() async {
+        #if os(macOS)
+        await stopLANSharing()
+        #endif
         // Join every owned create/recover/switch. A cancelled switch removes its
         // provisional lease and PTY before this actor stops the local owner.
         let pending = Array(operations.values) + createOperations.values.map(\.task)
@@ -1781,7 +1942,37 @@ public actor PersistentTerminalHost: AgentOrchestratingHost {
         for flight in flights { _ = try? await flight.task.value }
         maintenanceFlights.removeAll()
         maintenanceMutationPermits.removeAll()
+        // Stop serving admitted control before the PTY owner closes. No grant,
+        // pending request or attachment survives this exact owner generation.
+        await accessCoordinator.invalidateGeneration()
         await local.shutdown()
+    }
+
+    /// Reuses the same managed-owner admission as attach, then returns the
+    /// attachment-only PTY boundary. No raw PTY or process reference escapes.
+    func remoteControlTerminal(_ id: TerminalSessionID) async throws -> any RemoteControlTerminal {
+        try await requireManagedOwner(for: id)
+        return try await local.remoteControlTerminal(id)
+    }
+
+    func previewRemote(_ id: TerminalSessionID, lines: Int) async throws -> [String] {
+        // The local preview has no managed-route requirement; LAN cannot use that fallback.
+        guard policy != nil, !stopped,
+              let record = try known[id] ?? store.record(terminalID: id) else {
+            throw TerminalHostError.unknownTerminal
+        }
+        // A LAN reader proves the same exact executing generation and current
+        // durable attempt as passive attach, before it captures the screen.
+        try await requireRemoteAttempt(recordID: record.id, for: id)
+        guard !stopped else { throw TerminalHostError.unknownTerminal }
+        let text = try await local.preview(id, lines: lines)
+        // The record can be forgotten or its route re-owned while the canonical
+        // screen is read. Re-read the exact authority so a capture cannot outlive
+        // the durable attempt that authorized it.
+        if let barrier = managedRemotePreviewBarrier { try await barrier() }
+        try await requireRemoteAttempt(recordID: record.id, for: id)
+        guard !stopped else { throw TerminalHostError.unknownTerminal }
+        return text
     }
 
     public func attach(_ id: TerminalSessionID) async throws -> TerminalAttachment {

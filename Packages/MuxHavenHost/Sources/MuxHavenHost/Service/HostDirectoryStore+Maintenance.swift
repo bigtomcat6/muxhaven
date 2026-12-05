@@ -78,6 +78,31 @@ extension HostDirectoryStore {
         try readTransaction { try readExecutingGeneration(key: build) }
     }
 
+    func matchesExecutingGeneration(_ host: HostReference, build: HostBuildKey, namespace: String) throws -> Bool {
+        try readTransaction { try isExecutingGeneration(host, build: build, namespace: namespace) }
+    }
+
+    #if os(macOS)
+    /// A read snapshot (or actor isolation alone) cannot exclude a writer on
+    /// another SQLite connection. Reserve the writer through the in-memory
+    /// publication, in the same directory → LAN order as retirement.
+    func publishLANListener(_ endpoint: LANEndpoint, host: HostReference, build: HostBuildKey,
+                            namespace: String, store: RemoteAccessStore, gate: LANSharingStopGate) throws {
+        try transaction {
+            guard try isExecutingGeneration(host, build: build, namespace: namespace) else {
+                throw HostLifecycleIssue.wrongOwner
+            }
+            try gate.publishBind(endpoint, for: store)
+        }
+    }
+    #endif
+
+    private func isExecutingGeneration(_ host: HostReference, build: HostBuildKey, namespace: String) throws -> Bool {
+        guard let runtime = try readRuntime(key: build), runtime.namespace == namespace,
+              runtime.phase != .retired else { return false }
+        return try readExecutingGeneration(key: build) == host
+    }
+
     func readExecutingGeneration(key: HostBuildKey) throws -> HostReference? {
         let fetched = try row(
             "SELECT host_id, executing_generation FROM runtimes WHERE key = ?",

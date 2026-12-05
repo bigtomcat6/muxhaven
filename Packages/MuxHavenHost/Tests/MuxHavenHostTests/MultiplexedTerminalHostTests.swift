@@ -149,14 +149,15 @@ private final class FacadeFixture: @unchecked Sendable {
                                      expectedRevision: revision, explicit: true)
     }
 
-    func start(_ owner: Owner) throws {
+    func start(_ owner: Owner, deviceAccessEnabled: Bool = true) throws {
         // A managed runtime reports its own host-build.json key. The in-process
         // test server does not carry one, so inject the fixture's exact build.
         let identity = RuntimeBuildIdentity(
             version: "fixture", build: "1",
             hostBuild: HostBuildIdentity(key: owner.build, inputsSchema: 1))
         let server = HostRPCServer(host: owner.host, paths: owner.paths,
-                                   buildIdentity: identity)
+                                   buildIdentity: identity,
+                                   deviceAccessEnabled: deviceAccessEnabled)
         try server.start()
         owner.server = server
     }
@@ -3431,5 +3432,63 @@ struct MultiplexedTerminalHostTests {
         }
         hosts.shutdown()
     }
+
+    /// Control administration addresses the requested owner generation, not
+    /// the directory's active pointer. A retained/non-active owner still
+    /// answers for itself, and a wrong generation is refused before any
+    /// substituted owner can be used.
+    @Test func remoteControlAdministrationUsesExactOwnerNotActivePointer() async throws {
+        let hosts = try await FacadeFixture.make(ownerCount: 2)
+        do {
+            let active = hosts.owners[0], retained = hosts.owners[1]
+            try await hosts.activate(active)
+            try hosts.start(active)
+            try hosts.start(retained)
+            let facade = hosts.facade()
+            let activeStatus = try await facade.remoteControlStatus(for: active.reference)
+            #expect(activeStatus.owner == active.reference)
+            let retainedStatus = try await facade.remoteControlStatus(for: retained.reference)
+            #expect(retainedStatus.owner == retained.reference)
+            #expect(retainedStatus.owner != activeStatus.owner)
+            await #expect(throws: RemoteControlAccessError.self) {
+                _ = try await facade.remoteControlStatus(for: HostReference(
+                    hostID: retained.reference.hostID, generation: UUID()))
+            }
+            await facade.disconnect()
+        } catch {
+            await hosts.shutdown()
+            throw error
+        }
+        await hosts.shutdown()
+    }
+
+    @Test func passiveLANStatusSendsNothingWhileOrdinaryWorkWaits() async throws {
+        let hosts = try FakeHosts()
+        defer { hosts.shutdown() }
+        let (record, peer) = try await hosts.addPeer("a")
+        try await hosts.activate(record)
+        let facade = hosts.facade()
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await facade.lanSharingStatusOfActiveConnectedOwner()
+        }
+        #expect(hosts.connectCount(record.key) == 0)
+        _ = await facade.sessions()
+        let gate = AsyncGate()
+        await peer.setSessionGate(gate)
+        let listing = Task { await facade.sessions() }
+        defer { gate.open() }
+        #expect(await waitUntil { gate.isWaiting() })
+
+        await #expect(throws: DeviceAdministrationError.unavailable) {
+            _ = try await facade.lanSharingStatusOfActiveConnectedOwner()
+        }
+        #expect(gate.isWaiting())
+        gate.open()
+        _ = await listing.value
+        #expect(await facade.runtimeInfo()?.hostID == record.hostID)
+        #expect(hosts.connectCount(record.key) == 1)
+        await facade.disconnect()
+    }
+
 }
 #endif

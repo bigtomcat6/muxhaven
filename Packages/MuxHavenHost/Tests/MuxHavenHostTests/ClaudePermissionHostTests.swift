@@ -89,6 +89,23 @@ struct ClaudePermissionPayloadTests {
     }
 }
 
+struct ClaudePermissionWatchTests {
+    @Test func controlEpochBindingIsExactAndCancellationRejectsIt() {
+        let watch = ClaudePermissionWatch(terminal: TerminalSessionID(),
+                                          attachment: UUID())
+        let first = UUID(), second = UUID()
+        #expect(watch.bindControlEpoch(first))
+        #expect(watch.bindControlEpoch(first))
+        #expect(!watch.bindControlEpoch(second))
+        #expect(watch.controlEpoch == first)
+        #expect(watch.activate())
+        #expect(watch.bindControlEpoch(first))
+        watch.cancel()
+        #expect(!watch.bindControlEpoch(UUID()))
+        #expect(!watch.activate())
+    }
+}
+
 struct ClaudePermissionRouterTests {
     private let now = Date(timeIntervalSince1970: 500)
     private let first = HarnessSessionID("00000000-0000-4000-8000-000000000001")

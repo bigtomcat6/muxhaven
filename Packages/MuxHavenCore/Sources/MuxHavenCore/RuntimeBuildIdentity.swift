@@ -176,6 +176,15 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
     public let openCodeNativeTabsRevision: Int?
     public let openCodeLaunchRevision: Int?
     public let openCodeSharedServiceRevision: Int?
+    /// Optional so older Hosts decode unchanged. Absent means device access is unsupported.
+    public let deviceAccessRevision: Int?
+    public var supportsDeviceAccess: Bool { (deviceAccessRevision ?? 0) >= 1 }
+    /// Additive local-owner LAN status and explicit sharing authorization.
+    /// Absent or unrecognized values never enable the administration frames.
+    public let deviceAccessAdministrationRevision: Int?
+    public var supportsDeviceAccessAdministration: Bool {
+        deviceAccessAdministrationRevision == 1 && supportsDeviceAccess
+    }
     public var supportsReliableStatus: Bool {
         (buildIdentity?.statusRevision ?? 0) >= RuntimeBuildIdentity.currentStatusRevision
     }
@@ -191,7 +200,9 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
                 agentOrchestrationRevision: Int? = nil,
                 agentMessagingRevision: Int? = nil,
                 openCodeAutomationsRevision: Int? = nil,
-                pinnedAutomationDraftRevision: Int? = nil) {
+                pinnedAutomationDraftRevision: Int? = nil,
+                deviceAccessRevision: Int? = nil,
+                deviceAccessAdministrationRevision: Int? = nil) {
         self.openCodeTabAttentionRevision = openCodeTabAttentionRevision; self.openCodeNativeTabsRevision = openCodeNativeTabsRevision
         self.worktreeRevision = worktreeRevision; self.repositoryRevision = repositoryRevision
         self.openCodeConversationRevision = openCodeConversationRevision
@@ -208,5 +219,7 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
         self.agentMessagingRevision = agentMessagingRevision
         self.openCodeAutomationsRevision = openCodeAutomationsRevision
         self.pinnedAutomationDraftRevision = pinnedAutomationDraftRevision
+        self.deviceAccessRevision = deviceAccessRevision
+        self.deviceAccessAdministrationRevision = deviceAccessAdministrationRevision
     }
 }

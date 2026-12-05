@@ -161,6 +161,27 @@ public actor ManagedHostPolicy {
         }
     }
 
+    /// Exact executing-attempt authority for remote observation. `validateOwner` is
+    /// the looser metadata boundary that deliberately follows a durable HostID
+    /// across restarts; a LAN read instead proves that this exact executing
+    /// generation and terminal attempt is the route's current owner. A
+    /// same-Host restart, transferred attempt or re-owned record then cannot
+    /// serve terminal content captured under an older authority.
+    public func validateCurrentAttempt(recordID: SessionRecordID,
+                                       terminalID: TerminalSessionID,
+                                       generation: UUID) async throws {
+        do {
+            let owner = HostReference(hostID: reference.hostID, generation: generation)
+            guard reference == owner else { throw HostLifecycleIssue.wrongOwner }
+            let attempt = HostedTerminalReference(host: owner, terminalID: terminalID)
+            guard try await directory.route(recordID)?.current == attempt else {
+                throw HostLifecycleIssue.wrongOwner
+            }
+        } catch let issue as HostLifecycleIssue {
+            throw Self.failure(issue)
+        }
+    }
+
     /// New recovery or creation work is allowed only while this exact runtime is
     /// the active, non-draining generation and no operator maintenance gate is set.
     func requireAllocation() async throws {
@@ -324,6 +345,20 @@ public actor ManagedHostPolicy {
         }
     }
 
+    func verifyExecutingGeneration(namespace: String) async throws {
+        guard try await directory.matchesExecutingGeneration(reference, build: build, namespace: namespace) else {
+            throw HostLifecycleIssue.wrongOwner
+        }
+    }
+
+    #if os(macOS)
+    func publishLANListener(_ endpoint: LANEndpoint, namespace: String,
+                            store: RemoteAccessStore, gate: LANSharingStopGate) async throws {
+        try await directory.publishLANListener(endpoint, host: reference, build: build,
+                                               namespace: namespace, store: store, gate: gate)
+    }
+    #endif
+
     /// Forward the owner admission with this policy's exact Host reference. The
     /// directory remains the only authority that can return a new `.execute`.
     func admitMaintenance(
@@ -450,13 +485,20 @@ public actor ManagedHostPolicy {
         catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 
-    func recordRetirementReceipt(_ receipt: HostRetirementReceipt) async throws {
-        do { try await directory.recordRetirementReceipt(receipt) }
+    func recordRetirementReceipt(_ receipt: HostRetirementReceipt,
+                                 closingLANWhen: (@Sendable (() -> Bool) -> Void)? = nil) async throws {
+        do {
+            guard receipt.host == reference else { throw HostLifecycleIssue.wrongOwner }
+            try await directory.recordRetirementReceipt(receipt, closingLANWhen: closingLANWhen)
+        }
         catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 
-    func retirement(_ host: HostReference) async throws -> HostRetirementReceipt? {
-        do { return try await directory.retirement(host) }
+    func retirement(_ host: HostReference, onReceipt: (@Sendable () -> Void)? = nil) async throws -> HostRetirementReceipt? {
+        do {
+            guard host == reference else { throw HostLifecycleIssue.wrongOwner }
+            return try await directory.retirement(host, onReceipt: onReceipt)
+        }
         catch let issue as HostLifecycleIssue { throw Self.failure(issue) }
     }
 

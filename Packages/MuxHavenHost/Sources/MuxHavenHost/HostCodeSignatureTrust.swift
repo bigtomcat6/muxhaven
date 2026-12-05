@@ -398,6 +398,32 @@ public enum HostCodeSignatureVerifier {
                                     executable: bundle.standardizedFileURL)
     }
 
+    /// A static signing read proposes an identity; only the requirement on
+    /// the loaded code object authenticates it for LAN identity access.
+    static func runningCodeIdentity() throws -> HostPeerCodeIdentity {
+        var current: SecCode?
+        var staticCode: SecStaticCode?
+        var path: CFURL?
+        guard SecCodeCopySelf([], &current) == errSecSuccess, let current,
+              SecCodeCopyStaticCode(current, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopyPath(staticCode, [], &path) == errSecSuccess, let path else {
+            throw HostCodeSignatureError.invalidSignature
+        }
+        let verified = try classify(staticCode, identifier: nil, kind: nil, teamIdentifier: nil)
+        let exact = HostExecutableCodeIdentity(architecture: .arm64, codeDirectoryHash: verified.codeDirectoryHash)
+        let requirement = try dynamicRequirement(expected: verified.trust, identity: exact)
+        guard SecCodeCheckValidity(current, [], requirement) == errSecSuccess else {
+            throw HostCodeSignatureError.invalidSignature
+        }
+        let codePath = (path as URL).standardizedFileURL
+        guard let executable = Bundle.main.executableURL?.standardizedFileURL,
+              codePath.path == executable.path || codePath.path == Bundle.main.bundleURL.standardizedFileURL.path else {
+            throw HostCodeSignatureError.invalidSignature
+        }
+        return HostPeerCodeIdentity(trust: verified.trust, codeDirectoryHash: verified.codeDirectoryHash,
+                                    executable: executable)
+    }
+
     private static func peerCode(descriptor: Int32) throws -> SecCode {
         var token = audit_token_t()
         var size = socklen_t(MemoryLayout<audit_token_t>.size)
