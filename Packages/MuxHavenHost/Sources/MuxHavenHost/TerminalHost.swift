@@ -212,6 +212,14 @@ public protocol TerminalHost: Sendable {
     /// The executing info of the Host that owns this terminal, if it can be
     /// determined. A single-peer Host reports its own info.
     func runtimeInfo(for terminal: TerminalSessionID) async -> HostRuntimeInfo?
+    /// Launches one Host-owned agent main. Local agent orchestration only; a
+    /// Host that does not advertise revision 1 must refuse before allocating.
+    func createAgentMain(_ request: AgentMainLaunchRequest, operationID: UUID) async throws -> TerminalSession
+    /// Executes one command from an agent main. The credential binds the caller
+    /// to the main's owned children; `operationID` is stable across wait retries.
+    func agentCommand(_ command: AgentCommand, credential: String, operationID: UUID) async throws -> AgentCommandReply
+    /// Human-initiated orchestration UI reads and actions.
+    func agentUI(_ request: AgentUIRequest) async throws -> AgentFamilySnapshot
     /// Releases every stream, attachment and grant this client holds. It never
     /// terminates a PTY or stops a Host.
     func disconnect() async
@@ -219,6 +227,15 @@ public protocol TerminalHost: Sendable {
 
 // In-process previews and the demo do not promise background retention.
 public extension TerminalHost {
+    func createAgentMain(_ request: AgentMainLaunchRequest, operationID: UUID) async throws -> TerminalSession {
+        throw AgentOrchestrationError.unsupported
+    }
+    func agentCommand(_ command: AgentCommand, credential: String, operationID: UUID) async throws -> AgentCommandReply {
+        throw AgentOrchestrationError.unsupported
+    }
+    func agentUI(_ request: AgentUIRequest) async throws -> AgentFamilySnapshot {
+        throw AgentOrchestrationError.unsupported
+    }
     func runtimeInfo(for terminal: TerminalSessionID) async -> HostRuntimeInfo? { await runtimeInfo() }
     func disconnect() async {}
     func attach(_ terminalID: TerminalSessionID, openCodeNativeTabsRevision: Int?) async throws -> TerminalAttachment { try await attach(terminalID) }

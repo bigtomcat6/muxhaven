@@ -21,9 +21,11 @@ class RunningAppTests(unittest.TestCase):
         for relative in ["Contents/MacOS/MuxHavenMac",
                          "Contents/MacOS/muxhaven-host",
                          "Contents/Helpers/muxhaven-hook",
+                         "Contents/Helpers/muxhaven-agent",
                          "Contents/Helpers/muxhaven-observe",
                          "Contents/Helpers/MuxHavenHostRuntime.app/Contents/MacOS/muxhaven-host",
-                         "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook"]:
+                         "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook",
+                         "Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-agent"]:
             with self.subTest(executable=relative):
                 self.exercise_running_executable("muxhaven-host", relative=relative)
         self.exercise_running_executable("muxhaven-host", short_argv=True)

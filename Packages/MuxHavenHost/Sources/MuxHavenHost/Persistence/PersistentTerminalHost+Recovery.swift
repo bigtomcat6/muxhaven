@@ -1,5 +1,6 @@
 import Foundation
 import MuxHavenCore
+import MuxHavenIngress
 
 extension PersistentTerminalHost {
     /// Shared bounded idempotence cache for recovery and surface switches.
@@ -147,7 +148,8 @@ extension PersistentTerminalHost {
         if let expected = spec.claudeCodeSession?.sessionID {
             if let launchPreferences { spec.shellIntegrationEnabled = launchPreferences.load().shellIntegration }
             let id = TerminalSessionID()
-            let live = try await createVerifiedClaudeResume(spec, terminalID: id, expected: expected)
+            let proof = try await verifyClaudeRestore(spec, terminalID: id, expected: expected,
+                                                      replacing: replacement)
             do {
                 // Metadata may have changed while the provisional launch was waiting.
                 guard let latest = try store.record(id: record.id), latest.terminal.id == previous.id,
@@ -156,9 +158,9 @@ extension PersistentTerminalHost {
                     throw TerminalHostError.unknownTerminal
                 }
                 replacement = RetainedSession(id: latest.id, generation: generation,
-                    terminal: projected(live, previous: latest.terminal), revision: latest.revision + 1)
+                    terminal: projected(proof.session, previous: latest.terminal), revision: latest.revision + 1)
                 replacement.terminal.retentionReason = nil
-                try persist(replacement)
+                try persistVerifiedClaudeRestore(replacement, credentialHash: proof.credentialHash)
             } catch {
                 try? await local.terminate(id)
                 throw error
@@ -185,8 +187,14 @@ extension PersistentTerminalHost {
     /// The caller may commit a replacement only after its own PTY reports the
     /// reviewed conversation. Leave the original catalogue row untouched on failure.
     func createVerifiedClaudeResume(_ spec: TerminalLaunchSpec, terminalID: TerminalSessionID,
-                                    expected: HarnessSessionID) async throws -> TerminalSession {
-        _ = try await local.create(spec, id: terminalID)
+                                    expected: HarnessSessionID,
+                                    orchestration: ClaudeAgentOrchestrationLaunch? = nil) async throws -> TerminalSession {
+        if let orchestration {
+            guard let agentLaunchAdapter else { throw AgentOrchestrationError.unsupported }
+            _ = try await agentLaunchAdapter(spec, terminalID, orchestration)
+        } else {
+            _ = try await local.create(spec, id: terminalID)
+        }
         guard await local.awaitManagedClaudeResume(terminalID, expected: expected,
                                                    until: .now + .seconds(10)),
               let live = await local.liveSession(terminalID), live.process == .running,
@@ -195,6 +203,51 @@ extension PersistentTerminalHost {
             throw TerminalHostError.launchFailed(HostLifecycleIssue.recoveryUnavailable.rawValue)
         }
         return live
+    }
+
+    /// The authorized import calls this only after pinning the target. A foreign
+    /// source must remain an ordinary Claude restore even if it has the same record ID.
+    func verifyClaudeRestore(_ spec: TerminalLaunchSpec, terminalID: TerminalSessionID,
+                             expected: HarnessSessionID, source: HostRecordRoute) async throws
+        -> (session: TerminalSession, credentialHash: String?) {
+        let prior = if source.current.host.hostID == hostID {
+            try store.record(terminalID: source.current.terminalID)
+        } else { nil as RetainedSession? }
+        guard let prior, prior.id == source.recordID else {
+            return (try await createVerifiedClaudeResume(spec, terminalID: terminalID, expected: expected), nil)
+        }
+        return try await verifyClaudeRestore(spec, terminalID: terminalID, expected: expected, replacing: prior)
+    }
+
+    private func verifyClaudeRestore(_ spec: TerminalLaunchSpec, terminalID: TerminalSessionID,
+                                     expected: HarnessSessionID, replacing source: RetainedSession) async throws
+        -> (session: TerminalSession, credentialHash: String?) {
+        guard let member = try store.agentMember(recordID: source.id),
+              member.role == .main else {
+            return (try await createVerifiedClaudeResume(spec, terminalID: terminalID, expected: expected), nil)
+        }
+        guard !source.terminal.process.isLive, member.mainID == source.id,
+              agentOrchestrationRevision != nil, let socket = agentSocketURL else {
+            throw AgentOrchestrationError.unavailable
+        }
+        let credential = agentCredentialGenerator()
+        let hash = try AgentOrchestrationRuntime.credentialHash(credential)
+        let launch = ClaudeAgentOrchestrationLaunch(credential: credential, socket: socket,
+                                                   helperExecutable: agentHelperExecutable)
+        let live = try await createVerifiedClaudeResume(spec, terminalID: terminalID, expected: expected,
+                                                        orchestration: launch)
+        return (live, hash)
+    }
+
+    /// Publish the new digest and exact catalogue attempt together, never the bearer.
+    /// For a managed import, command admission also waits for route publication.
+    func persistVerifiedClaudeRestore(_ record: RetainedSession, credentialHash: String?) throws {
+        guard let credentialHash else { return try persist(record) }
+        try store.agentTransaction {
+            try persist(record)
+            try store.rotateAgentCredential(mainID: record.id, hash: credentialHash,
+                                            generation: generation, at: agentNow())
+        }
     }
 
     public nonisolated static func validateNativeRecovery(_ target: OpenCodeResumeContext, _ configuration: OpenCodeConfigurationReference?) async throws {

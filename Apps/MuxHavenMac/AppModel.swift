@@ -20,6 +20,9 @@ final class AppModel {
     /// Capture before a running application bundle can be replaced on disk.
     let applicationBuildIdentity: RuntimeBuildIdentity
     private(set) var host: any TerminalHost
+    /// The narrow local-Host boundary for agent orchestration. Production wraps
+    /// the active Host; tests can provide only the three operations this UI uses.
+    @ObservationIgnored var agentClient: any AgentOrchestrationClient
     /// The optional managed lifecycle coordinator. Demo and isolated tests use
     /// nil; they do not invent service or directory ownership.
     private(set) var hostLifecycle: HostLifecycleController?
@@ -30,6 +33,7 @@ final class AppModel {
     let store = SessionPresentationStore()
     private var catalogue = SessionCatalogue(sessions: [])
     var sessions: [TerminalSession] { catalogue.sessions }
+    var usesOwnerScopedAgentFamily: Bool { catalogue.revision != nil }
     var hostRuntimes: [HostRuntimeSummary] = []
     /// Display-only distribution provenance recorded by the Host catalogue.
     /// The runtime build key and verified bundle identity stay authoritative.
@@ -150,6 +154,25 @@ final class AppModel {
     }
     /// Notifications and the Dock badge (UI spec §9).
     let notifier: AttentionNotifier
+    /// `agentOrchestrationRevision == 1` on the active local Host, for new work.
+    var agentOrchestrationSupport = false
+    var agentFamily: AgentFamilySnapshot?
+    var agentOrchestrationProblem: String?
+    @ObservationIgnored var agentPollTask: Task<Void, Never>?
+    @ObservationIgnored var agentScheduledRefresh: Task<Void, Never>?
+    @ObservationIgnored var agentRefreshInFlight = false
+    @ObservationIgnored var agentRefreshQueued = false
+    @ObservationIgnored var agentDeferredAnnouncements: [TerminalSessionID: [DeferredAgentAnnouncement]] = [:]
+    @ObservationIgnored var agentDeliveringNotices: Set<UUID> = []
+    @ObservationIgnored var agentAcknowledgedNotices: Set<UUID> = []
+    @ObservationIgnored var agentPendingNoticeAcks: Set<UUID> = []
+    @ObservationIgnored var agentAcknowledgingNotices: Set<UUID> = []
+    @ObservationIgnored var agentKnownChildTerminals: Set<TerminalSessionID> = []
+    /// Terminal lifetimes covered by a successful owner read or an ordinary
+    /// launch in this window. Known children are tracked separately.
+    @ObservationIgnored var agentClassifiedSessionIDs: Set<TerminalSessionID> = []
+    /// An approval click waiting for its stable child record and exact request.
+    @ObservationIgnored var agentPendingApprovalNavigation: AgentPendingApprovalNavigation?
     /// Brings the main window back after it was closed; set by the window's content.
     @ObservationIgnored var showWindow: (() -> Void)?
     /// Opens the singleton Automations window; set by the main window's content.
@@ -213,6 +236,7 @@ final class AppModel {
     }
     func refreshRuntimeInfo() async {
         hostRuntimeInfo = await host.runtimeInfo()
+        updateAgentOrchestrationSupport(hostRuntimeInfo?.supportsAgentOrchestration == true)
         if case .session(let id) = route { await refreshTerminalRuntimeInfo(for: id) }
         if let hostLifecycle {
             hostReconciliationReport = await hostLifecycle.lastReconciliation()
@@ -273,12 +297,14 @@ final class AppModel {
          healthSleep: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
          hostLifecycle: HostLifecycleController? = nil,
          hostUpgrades: HostRecordUpgradeCoordinator? = nil,
-         notifier: AttentionNotifier = AttentionNotifier()) {
+         notifier: AttentionNotifier = AttentionNotifier(),
+         agentClient: (any AgentOrchestrationClient)? = nil) {
         applicationBuildIdentity = captureBuildIdentity()
         self.host = host
+        self.agentClient = agentClient ?? HostAgentOrchestrationClient(host: host)
+        self.notifier = notifier
         self.hostLifecycle = hostLifecycle
         self.hostUpgrades = hostUpgrades
-        self.notifier = notifier
         self.isDemo = isDemo
         self.branchReadService = branchReadService
         self.branchSleep = branchSleep
@@ -288,7 +314,8 @@ final class AppModel {
         self.preferences = preferences
         terminalProfile = TerminalProfile.current(preferences.appearance)
         harnessLocator = HarnessLocator(shell: TerminalLaunchSpec.loginShell(workingDirectory: "/").executable)
-        notifier.open = { [weak self] ids in self?.openFromNotification(ids) }
+        self.notifier.open = { [weak self] ids in self?.openFromNotification(ids) }
+        self.notifier.openAgentNotice = { [weak self] notice in self?.openAgentNotice(notice) }
     }
 
     /// Installs the authenticated production composition. Before this runs the
@@ -300,6 +327,7 @@ final class AppModel {
                                          hostUpgrades: HostRecordUpgradeCoordinator?) {
         guard !started else { return }
         self.host = host
+        self.agentClient = HostAgentOrchestrationClient(host: host)
         self.preferencesStore = preferencesStore
         self.preferences = preferencesStore.load()
         self.hostLifecycle = hostLifecycle
@@ -312,6 +340,8 @@ final class AppModel {
         healthTask?.cancel()
         selectedRuntimeInfoTask?.cancel()
         branchRefreshTask?.cancel()
+        agentPollTask?.cancel()
+        agentScheduledRefresh?.cancel()
     }
 
     /// Changes preferences and saves them; a failed save keeps the change for this run.
@@ -408,6 +438,7 @@ final class AppModel {
                 guard !Task.isCancelled else { break }
                 self?.connectionProblem = problem
                 self?.hostRuntimeInfo = runtime
+                self?.updateAgentOrchestrationSupport(runtime?.supportsAgentOrchestration == true)
                 if case .session(let id) = self?.route {
                     await self?.refreshTerminalRuntimeInfo(for: id)
                 }
@@ -422,6 +453,7 @@ final class AppModel {
                 guard !Task.isCancelled, self != nil else { return }
                 self?.connectionProblem = problem
                 self?.hostRuntimeInfo = runtime
+                self?.updateAgentOrchestrationSupport(runtime?.supportsAgentOrchestration == true)
                 if let provider = host as? any HostRuntimeSummariesProviding {
                     self?.applyCatalogue(await provider.sessionCatalogue(forUpdate: nil))
                 }
@@ -433,6 +465,7 @@ final class AppModel {
             }
         }
         startBranchRefreshIfNeeded()
+        await refreshAgentOrchestrationSupport()
     }
 
     var recoveryCandidates: [TerminalSession] {
@@ -554,6 +587,7 @@ final class AppModel {
         selectedRuntimeInfoTask = nil
         terminalRuntimeInfoRequests.removeAll()
         terminalRuntimeInfo.removeAll()
+        stopAgentOrchestrationPolling()
         catalogueTask?.cancel(); healthTask?.cancel()
         started = false
         cancelBranchRefresh()
@@ -924,8 +958,11 @@ final class AppModel {
     }
 
     /// Shows a session the Host just created, before its catalogue update arrives, and
-    /// remembers where it was launched.
-    func adopt(_ created: TerminalSession, launchedIn directory: String, workspace: UUID? = nil) {
+    /// remembers where it was launched. `agentManaged` marks a main this window asked
+    /// the Host's orchestration path to create; its family classification waits for a
+    /// snapshot. Every other create is an ordinary terminal, which that path never owns.
+    func adopt(_ created: TerminalSession, launchedIn directory: String, workspace: UUID? = nil,
+               agentManaged: Bool = false) {
         store.register(created, workspaces: preferences.workspaces)
         if !sessions.contains(where: { $0.id == created.id }) { catalogue.sessions.append(created) }
         if let workspace, preferences.workspaces.contains(where: { $0.id == workspace }) {
@@ -936,6 +973,7 @@ final class AppModel {
             preferences.lastLaunchDirectory = directory
         }
         open(created.id)
+        if !agentManaged { noteOrdinarySessionAdopted(created.id) }
     }
 
     func apply(_ snapshot: [TerminalSession], retired: RetiredSessionProjection = .empty) {
@@ -1011,6 +1049,8 @@ final class AppModel {
         reconcileOpenCodeTabIntent()
         markShownSessionRead()
         announce(publishable, previous: baselines)
+        reconcileAgentApprovalNavigation()
+        agentCatalogueChanged()
     }
 }
 

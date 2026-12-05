@@ -62,9 +62,11 @@ assert_output_not_running() {
         "$output/Contents/MacOS/MuxHavenMac" \
         "$output/Contents/MacOS/muxhaven-host" \
         "$output/Contents/Helpers/muxhaven-hook" \
+        "$output/Contents/Helpers/muxhaven-agent" \
         "$output/Contents/Helpers/muxhaven-observe" \
         "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/MacOS/muxhaven-host" \
-        "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook"; do
+        "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook" \
+        "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-agent"; do
         if /usr/sbin/lsof -a -d txt -t "$app_process_path" >/dev/null 2>&1; then
             fail "to replace a running MuxHaven at $output; quit the GUI and stop the idle Host before building (no sessions were stopped)"
         fi
@@ -80,9 +82,11 @@ assert_output_not_running() {
         case "$app_process_path" in
             "$output/Contents/MacOS/MuxHavenMac"|"$output/Contents/MacOS/muxhaven-host"|\
             "$output/Contents/Helpers/muxhaven-hook"|\
+            "$output/Contents/Helpers/muxhaven-agent"|\
             "$output/Contents/Helpers/muxhaven-observe"|\
             "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/MacOS/muxhaven-host"|\
-            "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook")
+            "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-hook"|\
+            "$output/Contents/Helpers/MuxHavenHostRuntime.app/Contents/Helpers/muxhaven-agent")
                 fail "to replace a running MuxHaven at $output; quit the GUI and stop the idle Host before building (no sessions were stopped)"
                 ;;
         esac
@@ -116,6 +120,7 @@ rename_helper="$stage/exact-rename"
 /usr/bin/xcrun swift build --build-system native --disable-automatic-resolution --skip-update --package-path "$root" -c release --product MuxHavenMac
 /usr/bin/xcrun swift build --build-system native --disable-automatic-resolution --skip-update --package-path "$root" -c release --product muxhaven-hook
 /usr/bin/xcrun swift build --build-system native --disable-automatic-resolution --skip-update --package-path "$root" -c release --product muxhaven-host
+/usr/bin/xcrun swift build --build-system native --disable-automatic-resolution --skip-update --package-path "$root" -c release --product muxhaven-agent
 products=$(/usr/bin/xcrun swift build --build-system native --disable-automatic-resolution --skip-update --package-path "$root" -c release --show-bin-path)
 # The observation helper is a separate, pinned Rust artifact. Its build inputs
 # and Cargo output stay outside the Swift products directory and Host manifest.
@@ -137,9 +142,14 @@ cp "$products/MuxHavenMac" "$app/Contents/MacOS/"
 cp "$products/muxhaven-host" "$app/Contents/MacOS/"
 cp "$root/scripts/app/MuxHavenHost.plist" "$app/Contents/Library/LaunchAgents/"
 cp "$products/muxhaven-hook" "$app/Contents/Helpers/"
+cp "$products/muxhaven-agent" "$app/Contents/Helpers/"
+/bin/bash "$root/scripts/app/stage-ingress-bundle.sh" \
+    --source "$products/MuxHaven_MuxHavenIngress.bundle" \
+    --destination "$app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle"
 cp "$observe" "$app/Contents/Helpers/muxhaven-observe"
 chmod 755 "$app/Contents/Helpers/muxhaven-observe"
-chmod 755 "$app/Contents/MacOS/muxhaven-host" "$app/Contents/MacOS/MuxHavenMac" "$app/Contents/Helpers/muxhaven-hook"
+chmod 755 "$app/Contents/MacOS/muxhaven-host" "$app/Contents/MacOS/MuxHavenMac" \
+    "$app/Contents/Helpers/muxhaven-hook" "$app/Contents/Helpers/muxhaven-agent"
 cp "$root/scripts/app/Info.plist" "$app/Contents/Info.plist"
 support="$app/Contents/Helpers/MuxHavenHostRuntime.app"
 # Local ad-hoc builds must never share the production service namespace.
@@ -152,10 +162,12 @@ printf '%s\n' "$root" > "$app/Contents/Resources/build-app-origin"
 /usr/bin/python3 "$root/scripts/app/write-runtime-provenance.py" "$root" "$app/Contents/Resources/runtime-build.json"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$support/Contents/Helpers/muxhaven-hook"
+/usr/bin/codesign --force --sign - "$support/Contents/Helpers/muxhaven-agent"
 /usr/bin/codesign --force --sign - "$support/Contents/MacOS/muxhaven-host"
 /usr/bin/codesign --force --sign - "$support"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$support"
 /usr/bin/codesign --force --sign - "$app/Contents/Helpers/muxhaven-hook"
+/usr/bin/codesign --force --sign - "$app/Contents/Helpers/muxhaven-agent"
 /usr/bin/codesign --force --sign - "$app/Contents/Helpers/muxhaven-observe"
 /usr/bin/codesign --force --sign - "$app/Contents/MacOS/muxhaven-host"
 /usr/bin/codesign --force --sign - "$app"

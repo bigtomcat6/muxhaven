@@ -4395,11 +4395,16 @@ exit "${STATUS_RC:-0}"
             key = "0" * 52 + "123456789abc"
             namespace = "org.muxhaven.local.app"
             for relative in ("Contents/MacOS/muxhaven-host",
-                             "Contents/Helpers/muxhaven-hook"):
+                             "Contents/Helpers/muxhaven-hook",
+                             "Contents/Helpers/muxhaven-agent"):
                 path = app / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture\n")
-            (app / "Contents/Resources").mkdir(parents=True)
+            prompt = (app / "Contents/Resources/MuxHaven_MuxHavenIngress.bundle" /
+                      "Contents/Resources/ClaudeAgentOrchestrationPrompt.md")
+            prompt.parent.mkdir(parents=True)
+            prompt.write_text("fixture prompt\n")
+            (app / "Contents/Resources").mkdir(parents=True, exist_ok=True)
             (app / "Contents/Resources/host-build.json").write_text(
                 json.dumps({"schema": 1, "inputsSchema": 1, "key": key}))
             (app / "Contents/Info.plist").write_bytes(plistlib.dumps({

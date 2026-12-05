@@ -31,6 +31,9 @@ PATH=/nonexistent /bin/bash "$scratch/checkout a'b 雪/scripts/build-app.sh"
 app="$root/build/MuxHaven.app"
 test -x "$app/Contents/MacOS/MuxHavenMac" || fail 'missing app executable'
 test -x "$app/Contents/Helpers/muxhaven-hook" || fail 'missing bundled hook'
+test -x "$app/Contents/Helpers/muxhaven-agent" || fail 'missing bundled agent helper'
+test -f "$app/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md" || fail 'missing agent orchestration prompt'
+/usr/bin/codesign --verify --strict "$app/Contents/Helpers/muxhaven-agent"
 test -x "$app/Contents/Helpers/muxhaven-observe" || fail 'missing bundled observation helper'
 /usr/bin/codesign --verify --strict "$app/Contents/Helpers/muxhaven-observe"
 /usr/bin/python3 "$root/scripts/app/check-observe-helper.py" "$app/Contents/Helpers/muxhaven-observe"
@@ -44,12 +47,15 @@ case "$host_libraries" in *'/opt/homebrew/'*|*'/usr/local/'*) fail 'Host links a
 support="$app/Contents/Helpers/MuxHavenHostRuntime.app"
 test -x "$support/Contents/MacOS/muxhaven-host" || fail 'missing bundled runtime Host'
 test -x "$support/Contents/Helpers/muxhaven-hook" || fail 'missing bundled runtime hook'
+test -x "$support/Contents/Helpers/muxhaven-agent" || fail 'missing bundled runtime agent helper'
+test -f "$support/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md" || fail 'missing runtime agent orchestration prompt'
 test -f "$support/Contents/Resources/host-build.json" || fail 'missing bundled Host manifest'
 test ! -e "$support/Contents/Resources/runtime-build.json" || fail 'runtime inherited desktop provenance'
 /usr/bin/plutil -lint "$support/Contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$support"
 /usr/bin/codesign --verify --strict "$support/Contents/MacOS/muxhaven-host"
 /usr/bin/codesign --verify --strict "$support/Contents/Helpers/muxhaven-hook"
+/usr/bin/codesign --verify --strict "$support/Contents/Helpers/muxhaven-agent"
 support_libraries=$(/usr/bin/otool -L "$support/Contents/MacOS/muxhaven-host")
 case "$support_libraries" in *'/opt/homebrew/'*|*'/usr/local/'*) fail 'runtime Host links a developer-machine library';; esac
 namespace=$(/usr/libexec/PlistBuddy -c 'Print :MuxHavenDeploymentNamespace' "$support/Contents/Info.plist") || fail 'runtime deployment namespace'
@@ -92,6 +98,9 @@ test "$(stat -f %Lp "$support/Contents/Resources/host-build.json")" = 600 || fai
 test "$(stat -f %Lp "$agent")" = 600 || fail 'public support agent'
 test "$(stat -f %Lp "$support/Contents/MacOS/muxhaven-host")" = 700 || fail 'public support Host'
 test "$(stat -f %Lp "$support/Contents/Helpers/muxhaven-hook")" = 700 || fail 'public support hook'
+test "$(stat -f %Lp "$support/Contents/Helpers/muxhaven-agent")" = 700 || fail 'public support agent helper'
+test "$(stat -f %Lp "$support/Contents/Resources/MuxHaven_MuxHavenIngress.bundle")" = 700 || fail 'public support prompt bundle'
+test "$(stat -f %Lp "$support/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md")" = 600 || fail 'public support prompt'
 test -f "$app/Contents/Resources/AppIcon.icns" || fail 'missing icon'
 localized_resources="$app/Contents/Resources/MuxHaven_MuxHavenMac.bundle"
 # Swift Build emits a native macOS bundle; SwiftPM's native backend uses a flat bundle.
@@ -119,9 +128,11 @@ test "${header// /}" = 69636e73 || fail 'not an ICNS file'
 /usr/bin/sips -g pixelWidth -g pixelHeight "$app/Contents/Resources/AppIcon.icns"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 /usr/bin/codesign --verify --strict --verbose=2 "$app/Contents/Helpers/muxhaven-hook"
+/usr/bin/codesign --verify --strict --verbose=2 "$app/Contents/Helpers/muxhaven-agent"
 # The nested support app remains independently signed after the desktop seal.
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$support"
 /usr/bin/codesign --verify --strict --verbose=2 "$support/Contents/MacOS/muxhaven-host"
+/usr/bin/codesign --verify --strict --verbose=2 "$support/Contents/Helpers/muxhaven-agent"
 commands=$(/usr/bin/otool -l "$app/Contents/Helpers/muxhaven-hook")
 case "$commands" in *AppKit*|*Metal*|*CoreText*|*SwiftTerm*) fail 'hook links a forbidden UI framework';; esac
 printf '%s\n' "$commands"
@@ -133,11 +144,13 @@ mkdir -p "$(dirname "$relocated")"
 test ! -e "$relocated/MuxHaven_MuxHavenMac.bundle" && test ! -L "$relocated/MuxHaven_MuxHavenMac.bundle" || fail 'relocated resource bundle at app root'
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$relocated"
 /usr/bin/codesign --verify --strict --verbose=2 "$relocated/Contents/Helpers/muxhaven-hook"
+/usr/bin/codesign --verify --strict --verbose=2 "$relocated/Contents/Helpers/muxhaven-agent"
 test -x "$relocated/Contents/Helpers/muxhaven-observe" || fail 'missing relocated observation helper'
 /usr/bin/codesign --verify --strict --verbose=2 "$relocated/Contents/Helpers/muxhaven-observe"
 relocated_support="$relocated/Contents/Helpers/MuxHavenHostRuntime.app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$relocated_support"
 /usr/bin/codesign --verify --strict --verbose=2 "$relocated_support/Contents/Helpers/muxhaven-hook"
+/usr/bin/codesign --verify --strict --verbose=2 "$relocated_support/Contents/Helpers/muxhaven-agent"
 /usr/bin/codesign --verify --strict --verbose=2 "$relocated_support/Contents/MacOS/muxhaven-host"
 /usr/bin/diff -r "$app/Contents/Resources" "$relocated/Contents/Resources"
 /usr/bin/diff -r "$support/Contents" "$relocated_support/Contents"
@@ -146,6 +159,9 @@ test "$(stat -f %Lp "$relocated_support/Contents/Info.plist")" = 600 || fail 're
 test "$(stat -f %Lp "$relocated_support/Contents/Resources/host-build.json")" = 600 || fail 'relocated support manifest mode'
 test "$(stat -f %Lp "$relocated_support/Contents/MacOS/muxhaven-host")" = 700 || fail 'relocated support Host mode'
 test "$(stat -f %Lp "$relocated_support/Contents/Helpers/muxhaven-hook")" = 700 || fail 'relocated support hook mode'
+test "$(stat -f %Lp "$relocated_support/Contents/Helpers/muxhaven-agent")" = 700 || fail 'relocated support agent helper mode'
+test "$(stat -f %Lp "$relocated_support/Contents/Resources/MuxHaven_MuxHavenIngress.bundle")" = 700 || fail 'relocated support prompt bundle mode'
+test "$(stat -f %Lp "$relocated_support/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md")" = 600 || fail 'relocated support prompt mode'
 
 # Exercise the owner's actual Strings resolver in a Foundation-only executable,
 # not the app entry point, with only the relocated resources available to it.

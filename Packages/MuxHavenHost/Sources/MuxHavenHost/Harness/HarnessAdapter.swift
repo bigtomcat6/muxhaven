@@ -15,6 +15,13 @@ public struct HarnessLaunchContext: Sendable {
     /// (`--resume <uuid>`) with startup arguments, so the generated launch must
     /// not add a fresh `--session-id`.
     public var claudeResumesSession: Bool = false
+    /// Fresh ephemeral orchestration data for this exact process start or
+    /// restore. The Host creates it immediately before launch; it is never a
+    /// launch-spec or catalogue field and must not be persisted.
+    public var claudeOrchestration: ClaudeAgentOrchestrationLaunch?
+    /// User options appended after the generated Claude arguments. They are
+    /// checked for ambiguity with the generated settings and prompt.
+    public var claudeUserArguments: [String] = []
     /// Only a local-controlled managed Claude launch with a bound messaging
     /// listener enables the private skill and its one narrow Bash rule.
     public var claudeAgentMessaging: Bool = false
@@ -33,6 +40,8 @@ public struct HarnessLaunchContext: Sendable {
             terminalDirectory: runtimeDirectory, hookExecutable: hookExecutable, codexNotify: codexNotifyConfiguration,
             openCodeBridge: kind == .opencode, environment: environment, openCodeProfile: openCodeProfile,
             claudeResumesSession: kind == .claudeCode && claudeResumesSession,
+            claudeOrchestration: claudeOrchestration,
+            claudeUserArguments: claudeUserArguments,
             claudeAgentMessaging: kind == .claudeCode && claudeAgentMessaging)
         if kind == .opencode, result.environment["MUXHAVEN_OPENCODE_BRIDGE_UNAVAILABLE"] != nil {
             throw TerminalHostError.launchFailed(OpenCodeLaunchIssue.preparationFailed.rawValue)
@@ -95,6 +104,19 @@ enum HarnessLaunchEnvironment {
         // A Host identity is launch-owned and never inherited by a child Host,
         // a shell, a saved environment or any OpenCode surface.
         ClaudePermissionIngress.hostIdentityEnvironmentKey,
+        // Orchestration values belong to one Claude main process. A Host that
+        // was itself started from such a terminal must not leak them into
+        // ordinary terminals, other harnesses or child shells.
+        MuxHavenEnvironment.agent, MuxHavenEnvironment.agentCredential,
+        MuxHavenEnvironment.agentSocket,
+    ]
+
+    /// Ephemeral orchestration values are owned by this launch's
+    /// `HarnessLaunchContext`. A saved spec or recovery record containing one
+    /// is a leak, not an override.
+    private static let orchestrationKeys: Set<String> = [
+        MuxHavenEnvironment.agent, MuxHavenEnvironment.agentCredential,
+        MuxHavenEnvironment.agentSocket,
     ]
 
     static func make(_ spec: TerminalLaunchSpec, base: [String: String]) -> [String: String] {
@@ -107,6 +129,7 @@ enum HarnessLaunchEnvironment {
         }
         environment.merge(spec.environment) { _, new in new }
         if let configuration = spec.openCodeConfiguration { environment["OPENCODE_CONFIG"] = configuration.path }
+        for key in orchestrationKeys { environment.removeValue(forKey: key) }
         return environment
     }
 
@@ -134,6 +157,7 @@ enum HarnessLaunchEnvironment {
         if let saved { environment.merge(saved) { _, new in new } }
         if let configuration { environment["OPENCODE_CONFIG"] = configuration.path }
         environment.removeValue(forKey: ClaudePermissionIngress.hostIdentityEnvironmentKey)
+        for key in orchestrationKeys { environment.removeValue(forKey: key) }
         return environment
     }
 }

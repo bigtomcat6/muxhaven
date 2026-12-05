@@ -87,8 +87,9 @@ import Darwin
                         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     }))
                 let hostEnvironment = ProcessInfo.processInfo.environment
+                let hookExecutable = HookExecutableLocator.locate(for: Bundle.main.executableURL)
                 let configuration = HostConfiguration(
-                    hookExecutable: HookExecutableLocator.locate(for: Bundle.main.executableURL),
+                    hookExecutable: hookExecutable,
                     shellIntegration: true, agentMessaging: true,
                     runtimeBase: runtimeBase)
                 let directoryStore: HostDirectoryStore? = if managed.build != nil {
@@ -124,7 +125,9 @@ import Darwin
                                               preferences: preferences)
                 let host = try makeHost(local: local, store: store, generation: generation,
                                         launchPreferences: preferences, policy: policy,
-                                        allowsUnmanagedSurfaces: options.socketBase != nil && options.storagePath != nil)
+                                        allowsUnmanagedSurfaces: options.socketBase != nil && options.storagePath != nil,
+                                        agentSocket: endpoints.primary.socket,
+                                        agentHelper: locateAgentHelper(nextTo: hookExecutable))
                 try await host.replayEndAndForget()
                 // The Host owns the power assertion so it stays effective after
                 // the GUI quits. It follows the same shared preference file the
@@ -166,11 +169,35 @@ import Darwin
     /// The service keeps the same `LocalTerminalHost` it hands to the keep-awake observer.
     static func makeHost(local: LocalTerminalHost, store: SessionStore, generation: UUID,
                          launchPreferences: PreferencesStore?, policy: ManagedHostPolicy?,
-                         allowsUnmanagedSurfaces: Bool = true) throws -> PersistentTerminalHost {
-        try PersistentTerminalHost(local: local, store: store, generation: generation,
-                                   launchPreferences: launchPreferences, policy: policy,
-                                   allowsUnmanagedSurfaces: allowsUnmanagedSurfaces)
+                         allowsUnmanagedSurfaces: Bool = true, agentSocket: URL? = nil,
+                         agentHelper: URL? = nil) throws -> PersistentTerminalHost {
+        let configured = store.supportsAgentOrchestration && agentSocket != nil && agentHelper != nil
+        let launch: AgentClaudeLaunchAdapter = { spec, id, orchestration in
+            guard let orchestration else { throw AgentOrchestrationError.unsupported }
+            return try await local.create(spec, id: id, claudeOrchestration: orchestration)
+        }
+        return try PersistentTerminalHost(local: local, store: store, generation: generation,
+            launchPreferences: launchPreferences, policy: policy,
+            allowsUnmanagedSurfaces: allowsUnmanagedSurfaces,
+            agentLaunchAdapter: configured ? launch : nil,
+            agentControlPerformer: configured ? local.agentControlPerformer(store: store, policy: policy) : nil,
+            agentSocketURL: agentSocket, agentHelperExecutable: agentHelper)
     }
+
+    #if canImport(Darwin)
+    // Both helpers are siblings in Contents/Helpers (or in SwiftPM products).
+    // The resolved hook already proved the containing path is binary-relative.
+    private static func locateAgentHelper(nextTo hook: URL?) -> URL? {
+        guard let helper = hook?.deletingLastPathComponent().appendingPathComponent("muxhaven-agent") else {
+            return nil
+        }
+        var info = stat()
+        guard lstat(helper.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid() || info.st_uid == 0, info.st_mode & 0o022 == 0,
+              access(helper.path, X_OK) == 0 else { return nil }
+        return helper
+    }
+    #endif
 }
 
 #if canImport(Darwin)
