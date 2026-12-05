@@ -51,6 +51,9 @@ struct LocalWorkspaceCommandRoutingTests {
             #expect(!model.performLocalWorkspaceCommand(remoteOrUnknown) {
                 await model.newShell()
             })
+            #expect(!model.performLocalWorkspaceCommand(remoteOrUnknown) {
+                await model.newAgentMain()
+            })
             #expect(model.launchError == nil)
             #expect(model.sessions.isEmpty)
         }

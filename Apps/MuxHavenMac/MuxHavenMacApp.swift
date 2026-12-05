@@ -35,7 +35,12 @@ struct MuxHavenMacApp: App {
             }
             CommandGroup(replacing: .newItem) {
                 if appDelegate.model.agentOrchestrationSupport {
-                    Button(Strings.newMainSession) { Task { await appDelegate.model.newAgentMain() } }
+                    Button(Strings.newMainSession) {
+                        appDelegate.model.performLocalWorkspaceCommand {
+                            await appDelegate.model.newAgentMain()
+                        }
+                    }
+                    .disabled(!appDelegate.model.localWorkspaceCommandsFocused)
                     Divider()
                 }
                 Button(Strings.newSessionMenu) {
