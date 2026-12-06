@@ -124,12 +124,15 @@ Do not create a release tag manually. A single dispatch completes these stages:
 3. Archive `MuxHavenRelease.xcworkspace` on `macos-26` with Xcode 26.3. The
    archive is built from the reserved source SHA; it does not follow a newer
    `main`.
-4. Run `scripts/release/package-dmg.sh`. It signs nested Hook, observation
-   helper, Host and support app inside-out, then the desktop app, using the
-   personal Developer ID identity from a temporary keychain. It notarizes and
-   staples the app and DMG with the Team API key, verifies signatures, stapler
-   tickets, `spctl` assessment and the mounted app, and writes the manifest and
-   checksums.
+4. Run `scripts/release/package-dmg.sh`. It signs the legacy Hook, agent helper,
+   observation helper and Host, then the nested support Hook, agent helper, Host
+   and support app, then the desktop app, using the personal Developer ID
+   identity from a temporary keychain. It notarizes and staples the app and DMG
+   with the Team API key, verifies signatures, stapler tickets, `spctl`
+   assessment and the mounted app, and writes the manifest and checksums. The
+   archive validator requires the orchestration prompt in the desktop and nested
+   `MuxHaven_MuxHavenIngress.bundle` resources and the exact eight-Mach-O
+   distribution inventory.
 5. Upload exactly the DMG, `release-manifest.json` and `SHA256SUMS` to the owned
    draft using `GITHUB_TOKEN`. No extra asset is accepted.
 6. Re-read the reservation, archive source, tag/draft association, exact

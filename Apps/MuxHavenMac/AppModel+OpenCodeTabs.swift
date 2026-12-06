@@ -123,6 +123,7 @@ extension AppModel {
         withdrawOpenCodeTabs(id)
         openCodeTabsAttachments[id] = attachmentID
         publishOpenCodeTabsAttachmentChange()
+        if attachmentID != nil { reconcileAgentApprovalNavigation() }
         // A mounted candidate can precede its first canonical frame. A disconnect clears
         // mounted readiness, so reconnection cannot inherit an earlier ready bit.
         if attachmentID != nil, firstAttachment, let mounted {
@@ -233,6 +234,7 @@ extension AppModel {
         openCodeTabsControlGrants[id] = (attachmentID, controlling)
         if !controlling, openCodeTabIntent?.terminalID == id, openCodeTabIntentTask != nil { cancelOpenCodeTabIntent() }
         else { resumeOpenCodeTabIntent() }
+        reconcileAgentApprovalNavigation()
     }
 
     func reconcileOpenCodeTabIntent() {

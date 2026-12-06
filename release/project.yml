@@ -11,7 +11,8 @@ options:
   defaultConfig: Release
   postGenCommand: python3 normalize-project.py
 
-# Xcode Cloud opens the checked-in project; XcodeGen is only a maintenance tool.
+# The hosted release build opens the checked-in project; XcodeGen is only a
+# maintenance tool.
 packages:
   MuxHaven:
     path: ..
@@ -86,6 +87,12 @@ targets:
         copy:
           destination: wrapper
           subpath: Contents/Helpers
+      - target: muxhaven-agent
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - target: MuxHaven_MuxHavenMac
         link: false
         embed: true
@@ -101,13 +108,16 @@ targets:
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns
       - name: Assemble Host support app and pinned observation helper
-        path: assemble-support-app.sh
+        # XcodeGen's `path` inlines the script; run the checkout copy to avoid drift.
+        script: exec /bin/bash "${SRCROOT}/assemble-support-app.sh"
         shell: /bin/bash
         showEnvVars: false
         basedOnDependencyAnalysis: false
         inputFiles:
+          - $(SRCROOT)/assemble-support-app.sh
           - $(SRCROOT)/../Apps/MuxHavenHostService
           - $(SRCROOT)/../Apps/MuxHavenHook
+          - $(SRCROOT)/../Apps/MuxHavenAgent
           - $(SRCROOT)/../Packages/MuxHavenCore
           - $(SRCROOT)/../Packages/MuxHavenHost
           - $(SRCROOT)/../Packages/MuxHavenIngress
@@ -171,6 +181,24 @@ targets:
         product: MuxHavenCore
       - package: MuxHaven
         product: MuxHavenIngress
+
+  muxhaven-agent:
+    type: tool
+    platform: macOS
+    sources: [../Apps/MuxHavenAgent]
+    settings:
+      base:
+        PRODUCT_NAME: muxhaven-agent
+        PRODUCT_MODULE_NAME: MuxHavenAgent
+        PRODUCT_BUNDLE_IDENTIFIER: org.muxhaven.local.app.agent
+        SKIP_INSTALL: true
+        GENERATE_INFOPLIST_FILE: false
+        OTHER_SWIFT_FLAGS: $(inherited) -parse-as-library
+    dependencies:
+      - package: MuxHaven
+        product: MuxHavenCore
+      - package: MuxHaven
+        product: MuxHavenHost
 
   MuxHaven_MuxHavenMac:
     type: bundle

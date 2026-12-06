@@ -187,6 +187,10 @@ struct OpenCodeConversationStatus {
     /// to distinguish an in-flight resynchronization from a real integrity failure.
     var isHealthy: Bool { healthy }
 
+    mutating func clearPermission(id: String, session: HarnessSessionID) -> Bool {
+        requests.remove(.init(kind: .permission, sessionID: session.rawValue, id: id)) != nil
+    }
+
     /// `completeOverride` lets the client publish a real gap/failure immediately while
     /// its current-generation barrier is still open. A forced-incomplete report keeps
     /// its pending requests and observed outcome, and only the completeness flags change.

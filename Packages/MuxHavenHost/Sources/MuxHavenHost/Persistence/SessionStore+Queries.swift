@@ -51,19 +51,28 @@ extension SessionStore {
                                           restoration: restoration, draft: draft))
     }
 
-    static func operationIntent(for request: OpenCodeConversationRequest) throws -> String {
+    static func operationIntent(for request: OpenCodeConversationRequest,
+                                agentChildMain: SessionRecordID? = nil) throws -> String {
         guard HostDirectoryStore.isSafeDirectory(request.workingDirectory),
               request.configuration.map({ HostDirectoryStore.isSafeDirectory($0.path) }) ?? true else {
             throw SessionStoreError.invalidRecord
         }
-        return try executionDigest(request)
+        // Ordinary requests keep the pre-orchestration fingerprint. A child
+        // intent binds its exact stable parent and cannot be used as an ordinary create.
+        guard let agentChildMain else { return try executionDigest(request) }
+        struct ChildIntent: Encodable {
+            let request: OpenCodeConversationRequest
+            let agentChildMain: SessionRecordID
+        }
+        return try executionDigest(ChildIntent(request: request, agentChildMain: agentChildMain))
     }
 
     func beginConversationCreate(id: UUID, recordID: SessionRecordID, terminalID: TerminalSessionID,
-                                 request: OpenCodeConversationRequest) throws -> CatalogueOperation {
+                                 request: OpenCodeConversationRequest,
+                                 agentChildMain: SessionRecordID? = nil) throws -> CatalogueOperation {
         guard managed, schemaVersion == 3 else { throw SessionStoreError.incompatibleSchema }
         return try beginOperation(id: id, recordID: recordID, terminalID: terminalID,
-                                   intent: Self.operationIntent(for: request))
+                                   intent: Self.operationIntent(for: request, agentChildMain: agentChildMain))
     }
 
     enum ConversationCreateStartAdmission: Sendable {
@@ -73,9 +82,11 @@ extension SessionStore {
 
     /// Only the winner of the catalogue CAS may attempt acquisition. Retained
     /// unknown/started operations join/repair; neither is permission to respawn.
-    func admitConversationCreateStart(id: UUID, request: OpenCodeConversationRequest) throws -> ConversationCreateStartAdmission {
-        try journalTransaction {
-            guard let operation = try operation(id: id), operation.intent == (try Self.operationIntent(for: request)) else {
+    func admitConversationCreateStart(id: UUID, request: OpenCodeConversationRequest,
+                                      agentChildMain: SessionRecordID? = nil) throws -> ConversationCreateStartAdmission {
+        let intent = try Self.operationIntent(for: request, agentChildMain: agentChildMain)
+        return try journalTransaction {
+            guard let operation = try operation(id: id), operation.intent == intent else {
                 throw SessionStoreError.invalidRecord
             }
             guard operation.state == .reserved else { return .retained(operation) }
@@ -89,9 +100,11 @@ extension SessionStore {
     /// operation in unknown/started state authorizes acquiring a second lifetime.
     func recordConversationCreateStarted(id: UUID, request: OpenCodeConversationRequest,
                                           session: TerminalSession, owner: HostReference,
-                                          restoration: HostConversationRestoration) throws {
+                                          restoration: HostConversationRestoration,
+                                          agentChildMain: SessionRecordID? = nil) throws {
+        let intent = try Self.operationIntent(for: request, agentChildMain: agentChildMain)
         try journalTransaction {
-            guard let operation = try operation(id: id), operation.intent == (try Self.operationIntent(for: request)),
+            guard let operation = try operation(id: id), operation.intent == intent,
                   operation.terminalID == session.id, session.surface == .conversation,
                   session.process.isLive, owner.hostID == hostID,
                   request.workingDirectory == restoration.launch.workingDirectory,
@@ -115,10 +128,11 @@ extension SessionStore {
     /// Historical acknowledgement only: nil is never start admission or proof of
     /// cleanup. The caller must match the directory allocation and live Local
     /// commitment separately before publishing a currently running client.
-    func conversationCreateAcknowledgement(id: UUID, request: OpenCodeConversationRequest) throws -> HostedTerminalReference? {
+    func conversationCreateAcknowledgement(id: UUID, request: OpenCodeConversationRequest,
+                                           agentChildMain: SessionRecordID? = nil) throws -> HostedTerminalReference? {
         try lock.withLock {
             guard managed, schemaVersion == 3 else { throw SessionStoreError.incompatibleSchema }
-            let intent = try Self.operationIntent(for: request)
+            let intent = try Self.operationIntent(for: request, agentChildMain: agentChildMain)
             // One SQLite snapshot also prevents a second store connection from
             // interleaving operation and context reads underneath this owner's lock.
             return try row("""
@@ -160,20 +174,40 @@ extension SessionStore {
     /// Caller supplies the authenticated, committed current directory route.
     /// This is conditional catalogue publication, not a cross-DB transaction.
     @discardableResult
-    func publishConversationCreate(id: UUID, currentRoute: HostRecordRoute) throws -> RetainedSession {
-        try journalTransaction {
-            guard let operation = try operation(id: id), operation.state == .started, let session = operation.session,
+    func publishConversationCreate(id: UUID, request: OpenCodeConversationRequest, currentRoute: HostRecordRoute,
+                                   agentChildMain: SessionRecordID? = nil) throws -> RetainedSession {
+        let intent = try Self.operationIntent(for: request, agentChildMain: agentChildMain)
+        return try journalTransaction {
+            guard let operation = try operation(id: id), operation.intent == intent,
+                  operation.state == .started, let session = operation.session,
                   operation.recordID == currentRoute.recordID, operation.terminalID == currentRoute.current.terminalID,
                   currentRoute.current.host.hostID == hostID, currentRoute.revision == 1,
                   try conversationGeneration(terminalID: session.id) == currentRoute.current.host.generation,
                   try conversationRestoration(terminalID: session.id) != nil else { throw SessionStoreError.invalidRecord }
+            // A publication never changes an existing record's agent role. Only
+            // the matching creator may publish its record, and a child's exact
+            // family/member row commits atomically with the record itself.
+            let member = try agentMember(recordID: operation.recordID)
             if let existing = try record(id: operation.recordID) {
                 guard existing.terminal.id == operation.terminalID,
                       existing.generation == currentRoute.current.host.generation else { throw SessionStoreError.invalidRecord }
+                if let agentChildMain {
+                    guard member?.role == .child, member?.mainID == agentChildMain,
+                          member?.parentID == agentChildMain, member?.oneShot == true else {
+                        throw SessionStoreError.invalidRecord
+                    }
+                } else if member != nil {
+                    throw SessionStoreError.invalidRecord
+                }
                 return existing
             }
+            guard member == nil else { throw SessionStoreError.invalidRecord }
             let result = RetainedSession(id: operation.recordID, generation: currentRoute.current.host.generation, terminal: session)
             try saveRecord(result, replacementPublication: nil)
+            if let agentChildMain {
+                try recordAgentChildMember(mainID: agentChildMain, childID: operation.recordID,
+                                           title: session.title, at: Date())
+            }
             return result
         }
     }
@@ -654,6 +688,11 @@ extension SessionStore {
                 }
                 persisted.terminal.surface = nil
             }
+            var agentObservation: (mainID: SessionRecordID, previous: TerminalSession?)?
+            if managed, schemaVersion == 3, agentSchemaPresent,
+               let mainID = try agentChildMain(record.id) {
+                agentObservation = (mainID, try self.record(id: record.id)?.terminal)
+            }
             persisted.terminal.openCodeResume?.launch.bridgeID = nil
             let bytes = try JSONEncoder().encode(persisted)
             guard bytes.count <= 1_048_576 else { throw SessionStoreError.invalidRecord }
@@ -713,6 +752,12 @@ extension SessionStore {
                 }
                 if processEndObserved, managed {
                     try writeObservedProcessEndLocked(record)
+                }
+                if let agentObservation {
+                    try recordAgentObservation(
+                        mainID: agentObservation.mainID, childID: record.id,
+                        previous: agentObservation.previous, current: record,
+                        at: record.terminal.lastActivityAt)
                 }
                 if ownsTransaction { try execute("COMMIT") }
             } catch {

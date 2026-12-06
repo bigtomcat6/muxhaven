@@ -38,6 +38,10 @@ actor OpenCodeServiceRegistry {
         let generation = UUID()
         let key: OpenCodeServiceKey
         let workingDirectory: String
+        /// A generation created only for managed orchestration children. It has
+        /// no peer credential and never accepts ordinary TUI/conversation pins
+        /// or becomes an ordinary automation target.
+        let agentChildOnly: Bool
         let start: Task<OpenCodeServiceProcess, any Error>
         let deadline = ContinuousClock.now + .seconds(30)
         /// A fresh credential belongs to this exact service generation. It is
@@ -49,9 +53,11 @@ actor OpenCodeServiceRegistry {
         var leases: Set<UUID> = []
         init(snapshot: OpenCodeServiceSnapshot,
              agentMessageSocket: URL?,
+             agentChildOnly: Bool,
              resultHandoff: (@Sendable () async -> Void)?) {
             key = snapshot.key
             workingDirectory = snapshot.workingDirectory
+            self.agentChildOnly = agentChildOnly
             let token = agentMessageSocket.map { _ in OpenCodeAgentMessageToken.make() }
             agentMessageToken = token
             let binding = agentMessageSocket.flatMap { socket in
@@ -94,6 +100,10 @@ actor OpenCodeServiceRegistry {
     private let agentMessageSocket: URL?
     private var entries: [UUID: Entry] = [:]
     private var reuse: [OpenCodeServiceKey: UUID] = [:]
+    /// Managed orchestration children get a generation without a peer-messaging
+    /// credential. They never share the ordinary reuse generation, even when the
+    /// launch environment happens to be identical.
+    private var agentChildReuse: [OpenCodeServiceKey: UUID] = [:]
     private var pins: [TerminalSessionID: UUID] = [:]
     private var tuiRoots: [TerminalSessionID: OpenCodeGenerationEvents.Root] = [:]
     private var leases: [UUID: Lease] = [:]
@@ -233,6 +243,7 @@ actor OpenCodeServiceRegistry {
         let entry: Entry
         if let generation = pins[acquire.launch.terminalID] {
             guard let pinned = entries[generation], pinned.state == .starting || pinned.state == .ready else { throw OpenCodeServiceError.unavailable }
+            guard !pinned.agentChildOnly else { throw OpenCodeServiceError.invalidRequest }
             guard pinned.key.executable == acquire.executablePath, pinned.key.version == acquire.reportedVersion else { throw OpenCodeServiceError.invalidRequest }
             entry = pinned
         } else if let generation = reuse[snapshot.key], let existing = entries[generation], existing.state == .starting || existing.state == .ready {
@@ -240,6 +251,7 @@ actor OpenCodeServiceRegistry {
         } else {
             entry = Entry(snapshot: snapshot,
                           agentMessageSocket: agentMessageSocket,
+                          agentChildOnly: false,
                           resultHandoff: entryStartResultHandoffForTesting)
             entries[entry.generation] = entry; reuse[snapshot.key] = entry.generation
             let start = entry.start, generation = entry.generation
@@ -258,24 +270,37 @@ actor OpenCodeServiceRegistry {
     }
 
     func reserveConversation(terminalID: TerminalSessionID, surfaceID: UUID, snapshot: OpenCodeServiceSnapshot,
-                             pinned: UUID?, at instant: ContinuousClock.Instant) async throws -> OpenCodeServiceTicket {
+                             pinned: UUID?, agentChild: Bool = false,
+                             at instant: ContinuousClock.Instant) async throws -> OpenCodeServiceTicket {
         guard !stopping else { throw OpenCodeServiceError.unavailable }
         guard leases.count < 32, !leases.values.contains(where: { $0.ticket.launch.terminalID == terminalID }) else {
             throw OpenCodeServiceError.invalidRequest
         }
+        let reuseGeneration = agentChild ? agentChildReuse[snapshot.key] : reuse[snapshot.key]
         let entry: Entry
         if let pinned {
             guard let existing = entries[pinned], existing.state == .starting || existing.state == .ready else { throw OpenCodeServiceError.unavailable }
             guard existing.key.executable == snapshot.runtime.executable.path,
                   existing.key.version == snapshot.runtime.version else { throw OpenCodeServiceError.invalidRequest }
+            // An ordinary surface joins only an ordinary generation and a child
+            // only a child-only generation. Neither direction may hitch its
+            // lifetime to the other role's service.
+            guard existing.agentChildOnly == agentChild else { throw OpenCodeServiceError.invalidRequest }
+            // A child surface must never inherit a credential-bearing service
+            // generation through a pin or a matching ordinary environment.
+            guard !agentChild || existing.agentMessageToken == nil else { throw OpenCodeServiceError.invalidRequest }
             entry = existing
-        } else if let generation = reuse[snapshot.key], let existing = entries[generation], existing.state == .starting || existing.state == .ready {
+        } else if let generation = reuseGeneration,
+                  let existing = entries[generation], existing.state == .starting || existing.state == .ready {
             entry = existing
         } else {
             entry = Entry(snapshot: snapshot,
-                          agentMessageSocket: agentMessageSocket,
+                          agentMessageSocket: agentChild ? nil : agentMessageSocket,
+                          agentChildOnly: agentChild,
                           resultHandoff: entryStartResultHandoffForTesting)
-            entries[entry.generation] = entry; reuse[snapshot.key] = entry.generation
+            entries[entry.generation] = entry
+            if agentChild { agentChildReuse[snapshot.key] = entry.generation }
+            else { reuse[snapshot.key] = entry.generation }
             let start = entry.start, generation = entry.generation
             Task { [weak self] in
                 switch await start.result {
@@ -291,6 +316,7 @@ actor OpenCodeServiceRegistry {
 
     func pin(_ terminalID: TerminalSessionID, to generation: UUID) throws {
         guard let entry = entries[generation], entry.state == .starting || entry.state == .ready else { throw OpenCodeServiceError.unavailable }
+        guard !entry.agentChildOnly else { throw OpenCodeServiceError.invalidRequest }
         pins[terminalID] = generation
     }
 
@@ -301,6 +327,7 @@ actor OpenCodeServiceRegistry {
              executable: String, version: String) throws {
         guard !stopping, let entry = entries[generation],
               entry.state == .starting || entry.state == .ready else { throw OpenCodeServiceError.unavailable }
+        guard !entry.agentChildOnly else { throw OpenCodeServiceError.invalidRequest }
         guard entry.key.executable == executable, entry.key.version == version else { throw OpenCodeServiceError.invalidRequest }
         pins[terminalID] = generation
     }
@@ -329,7 +356,8 @@ actor OpenCodeServiceRegistry {
     func automationServiceRuntimes() -> [OpenCodeAutomationServiceRuntime] {
         guard !stopping else { return [] }
         return entries.values.compactMap { entry in
-            guard entry.state == .ready, let process = entry.process, process.isLive else { return nil }
+            guard !entry.agentChildOnly,
+                  entry.state == .ready, let process = entry.process, process.isLive else { return nil }
             return OpenCodeAutomationServiceRuntime(
                 generation: entry.generation, version: entry.key.version,
                 workingDirectory: entry.workingDirectory, endpoint: process.endpoint)
@@ -341,8 +369,8 @@ actor OpenCodeServiceRegistry {
     }
 
     func automationServiceRuntime(_ generation: UUID) -> OpenCodeAutomationServiceRuntime? {
-        guard !stopping, let entry = entries[generation], entry.state == .ready,
-              let process = entry.process, process.isLive else { return nil }
+        guard !stopping, let entry = entries[generation], !entry.agentChildOnly,
+              entry.state == .ready, let process = entry.process, process.isLive else { return nil }
         return OpenCodeAutomationServiceRuntime(
             generation: generation, version: entry.key.version,
             workingDirectory: entry.workingDirectory, endpoint: process.endpoint)
@@ -359,7 +387,7 @@ actor OpenCodeServiceRegistry {
     /// than the folder the caller selected.
     func automationRoot(serviceGeneration: UUID,
                         session: HarnessSessionID) async -> OpenCodeAutomationJumpTarget? {
-        guard let entry = entries[serviceGeneration], entry.state == .ready,
+        guard let entry = entries[serviceGeneration], !entry.agentChildOnly, entry.state == .ready,
               let process = entry.process, process.isLive, !stopping else { return nil }
         var roots: [(TerminalSessionID, OpenCodeGenerationEvents.Root)] = []
         for leaseID in Array(entry.leases) {
@@ -383,7 +411,7 @@ actor OpenCodeServiceRegistry {
     /// never evidence for a managed jump.
     func automationJump(serviceGeneration: UUID, session: HarnessSessionID,
                         directory: String) async -> OpenCodeAutomationJumpTarget? {
-        guard let entry = entries[serviceGeneration], entry.state == .ready,
+        guard let entry = entries[serviceGeneration], !entry.agentChildOnly, entry.state == .ready,
               let process = entry.process, process.isLive, !stopping,
               let wanted = Self.canonicalDirectory(directory) else { return nil }
         var matches: [OpenCodeAutomationJumpTarget] = []
@@ -414,7 +442,7 @@ actor OpenCodeServiceRegistry {
     /// live local process. Listing never creates a lease, session or service.
     func automationCreatorCandidates(serviceGeneration: UUID) async
         -> [OpenCodeAutomationJumpTarget] {
-        guard let entry = entries[serviceGeneration], entry.state == .ready,
+        guard let entry = entries[serviceGeneration], !entry.agentChildOnly, entry.state == .ready,
               let process = entry.process, process.isLive, !stopping,
               let events = entry.events else { return [] }
         let tickets = boundTickets(in: entry)
@@ -1121,6 +1149,12 @@ actor OpenCodeServiceRegistry {
         leases.values.contains { $0.ticket.launch.terminalID == terminalID }
     }
 
+    /// Read-only proof for messaging-isolation tests. A managed agent child
+    /// generation has no peer-messaging credential.
+    func agentMessageTokenForTesting(generation: UUID) -> String? {
+        entries[generation]?.agentMessageToken
+    }
+
     func cancel(requestID: UUID) async {
         guard let reservation = requests[requestID], leases[reservation.ticket.leaseID]?.bound == false else { return }
         do { try await release(reservation.ticket) } catch { Self.cleanupFailure() }
@@ -1355,6 +1389,7 @@ actor OpenCodeServiceRegistry {
         // A terminal pin is terminal state. Keep it until explicit unpin so a later
         // acquisition fails for the gone generation instead of starting a new core.
         if reuse[entry.key] == entry.generation { reuse.removeValue(forKey: entry.key) }
+        if agentChildReuse[entry.key] == entry.generation { agentChildReuse.removeValue(forKey: entry.key) }
         entries.removeValue(forKey: entry.generation)
         peerAnswerClaims = peerAnswerClaims.filter { $0.key.generation != entry.generation }
         let start = entry.start
@@ -1382,6 +1417,7 @@ actor OpenCodeServiceRegistry {
             if let ticket = leases[id]?.ticket { claimStore.monitoringLost(terminalID: ticket.launch.terminalID, bridgeID: ticket.launch.bridgeID) }
         }
         if reuse[entry.key] == generation { reuse.removeValue(forKey: entry.key) }
+        if agentChildReuse[entry.key] == generation { agentChildReuse.removeValue(forKey: entry.key) }
     }
 
     private func expire(_ ticket: OpenCodeServiceTicket) async {

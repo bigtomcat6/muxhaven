@@ -83,7 +83,8 @@ public actor LocalTerminalHost: TerminalHost {
         }
         guard !credential.isEmpty else { return .failure(.missingCredential) }
         let terminalID = TerminalSessionID(uuid)
-        guard let owner = agentMessagingCredentials.terminal(for: credential), owner == terminalID,
+        guard !agentChildTerminals.contains(terminalID),
+              let owner = agentMessagingCredentials.terminal(for: credential), owner == terminalID,
               let record = records[terminalID], record.process.isLive,
               agentMessagingSession(terminalID)?.process.isLive == true else {
             return .failure(.invalidCredential)
@@ -130,6 +131,9 @@ public actor LocalTerminalHost: TerminalHost {
                     token: credential, sessionID: HarnessSessionID(sessionID),
                     until: .now + .seconds(2)) else {
                 return .receipt(.refused("Not sent — the OpenCode service identity could not be verified."))
+            }
+            guard !agentChildTerminals.contains(resolved.terminalID) else {
+                return .receipt(.refused("Not sent — managed agent children do not participate in peer messaging."))
             }
             guard records[resolved.terminalID]?.process.isLive == true else {
                 return .receipt(.refused("Not sent — the sender terminal is no longer live."))
@@ -775,7 +779,7 @@ public actor LocalTerminalHost: TerminalHost {
 
     private func agentMessagingEntries(excluding sender: TerminalSessionID?,
                                        includePending: Bool = true) async -> [AgentMessagingCatalogueEntry] {
-        let sessions = sessions()
+        let sessions = sessions().filter { !agentChildTerminals.contains($0.id) }
         let branches = await agentMessagingBranches(for: sessions)
         var availability: [TerminalSessionID: AgentMessagingAvailability] = [:]
         var openCodePending: [TerminalSessionID: (request: AgentMessagingPending, root: AgentMessagingOpenCodeRoot,
@@ -839,7 +843,8 @@ public actor LocalTerminalHost: TerminalHost {
     private func agentMessagingTargetState(for id: TerminalSessionID,
                                            delivery: AgentMessagingDeliveryGate.Root? = nil,
                                            includePending: Bool = true) async -> AgentMessagingTargetState? {
-        guard let session = agentMessagingSession(id), session.process.isLive else { return nil }
+        guard !agentChildTerminals.contains(id),
+              let session = agentMessagingSession(id), session.process.isLive else { return nil }
         var root: AgentMessagingOpenCodeRoot?
         #if canImport(Darwin)
         if (session.recoveryHarness ?? session.activity?.harness ?? session.harness) == .opencode,
@@ -999,6 +1004,22 @@ public actor LocalTerminalHost: TerminalHost {
         var contextStamp: UInt64 = 0
     }
     private var conversations: [TerminalSessionID: ConversationSurface] = [:]
+    /// The agent action ledger is keyed by the caller's operation identity, not by a UI
+    /// attachment. Duplicate in-flight attempts are refused; completed outcomes replay
+    /// to an exact retry so a lost reply cannot duplicate a permission grant.
+    private struct AgentActionLedger {
+        let terminalID: TerminalSessionID
+        let action: OpenCodeConversationAction
+        let requiredRoot: HarnessSessionID?
+        let requiredPermission: OpenCodeAttentionKey?
+        var outcome: AgentActionOutcome?
+    }
+    private enum AgentActionOutcome {
+        case applied(OpenCodeAgentActionResult)
+        case failed(any Error)
+    }
+    private var agentActions: [UUID: AgentActionLedger] = [:]
+    private var agentActionOrder: [UUID] = []
     private struct ConversationStopOperation {
         let identity: HostConversationStopIdentity
         let task: Task<HostConversationStopReceipt, any Error>
@@ -1106,6 +1127,11 @@ public actor LocalTerminalHost: TerminalHost {
     /// have no actionable peer ID in the catalogue; this only lets a late
     /// answer report "unavailable" instead of the generic already-handled state.
     private var expiredClaudeRequests: Set<String> = []
+    /// Managed orchestration children are Host-owned agent surfaces, not peer
+    /// terminals. The set is populated before a child record becomes visible so
+    /// creation-before-publication cannot expose it, and is removed with the
+    /// exact terminal lifetime.
+    private var agentChildTerminals: Set<TerminalSessionID> = []
     /// The dedicated listener path is published only after a successful bind.
     /// A bind failure leaves the Host and every terminal healthy without
     /// advertising a dead endpoint.
@@ -1668,11 +1694,14 @@ public actor LocalTerminalHost: TerminalHost {
               var queued = claudeMessageQueues[terminalID],
               queued.queue.count > 0, queued.binding.session == event.session else { return }
         // The Host actor owns the FIFO; the terminal queue owns rebind and
-        // permission state. Hold both through the continuation submission.
-        let result = owner.withCurrentClaudeStopSession(event, binding: queued.binding) {
+        // permission state. Hold both through the continuation submission. The
+        // orchestration main retains every delivered Stop prompt for this live
+        // session; an ordinary managed Claude terminal keeps the #114 guard.
+        let result = owner.withCurrentClaudeStopSession(event, binding: queued.binding) { isOrchestrationMain in
             guard acknowledge() else { return false }
             guard let message = queued.queue.dequeue(for: event, terminal: terminalID,
-                                              isLiveLaunch: true, hasPendingRequest: false) else {
+                                              isLiveLaunch: true, hasPendingRequest: false,
+                                              isOrchestrationMain: isOrchestrationMain) else {
                 ingress.revoke(request.requestID, attempt: attempt)
                 return false
             }
@@ -1753,8 +1782,17 @@ public actor LocalTerminalHost: TerminalHost {
         try await create(spec, id: TerminalSessionID())
     }
 
+    /// Ephemeral managed-Claude main launch. `claudeOrchestration` is forwarded straight
+    /// to the `HostedTerminal` process seam and never enters the launch spec, catalogue
+    /// record or recovery descriptor; the ordinary `create` path supplies nil.
+    package func create(_ spec: TerminalLaunchSpec, id: TerminalSessionID,
+                        claudeOrchestration: ClaudeAgentOrchestrationLaunch) async throws -> TerminalSession {
+        guard spec.startup?.harness == .claudeCode else { throw AgentOrchestrationError.invalidRequest }
+        return try await create(spec, id: id, pinned: nil, claudeOrchestration: claudeOrchestration)
+    }
+
     func create(_ spec: TerminalLaunchSpec, id: TerminalSessionID,
-                pinned: UUID? = nil) async throws -> TerminalSession {
+                pinned: UUID? = nil, claudeOrchestration: ClaudeAgentOrchestrationLaunch? = nil) async throws -> TerminalSession {
         guard !stopped, !stoppingIfIdle else { throw TerminalHostError.launchFailed("Host has shut down") }
         guard !retirementGate else {
             throw TerminalHostError.launchFailed(HostLifecycleIssue.cleanupIncomplete.rawValue)
@@ -1876,6 +1914,7 @@ public actor LocalTerminalHost: TerminalHost {
                                           resolvedStartup: resolvedStartup, openCodeRuntime: openCodeRuntime, startupArguments: startupArguments,
                                           launchHook: launchHook, monitorSession: monitorSession, onOpenCodeReport: report,
                                           onOpenCodeMonitoringLost: lost, baseEnvironment: baseEnvironment, control: control, controlRoutes: controlRoutes,
+                                          claudeOrchestration: claudeOrchestration,
                                           agentMessaging: messagingLaunch,
                                           agentMessagingSkill: messagingLaunch == nil ? nil : agentMessagingSkillURL) }
         catch {
@@ -1928,7 +1967,8 @@ public actor LocalTerminalHost: TerminalHost {
     /// Validation and capture only: no service reservation, lease or client exists yet.
     func prepareConversation(_ request: OpenCodeConversationRequest,
                              environment: [String: String]? = nil,
-                             launchContext providedLaunchContext: OpenCodeLaunchContext? = nil) async throws -> PreparedConversation {
+                             launchContext providedLaunchContext: OpenCodeLaunchContext? = nil,
+                             agentChild: Bool = false) async throws -> PreparedConversation {
         #if canImport(Darwin)
         guard !stopped, !stoppingIfIdle else { throw TerminalHostError.launchFailed("Host has shut down") }
         guard openCodeServices != nil else {
@@ -1968,9 +2008,10 @@ public actor LocalTerminalHost: TerminalHost {
                 base: baseEnvironment, saved: nil, configuration: request.configuration
             )
         }
-        if let agentMessagingSkillURL {
+        if !agentChild, let agentMessagingSkillURL {
             // Inject before the snapshot so the service key includes the stable
             // Host-owned skill path and concurrent terminals keep sharing a core.
+            // Managed agent children are not peers and never receive the skill.
             OpenCodeAgentMessageConfiguration.injectSkill(
                 path: agentMessagingSkillURL.path, into: &executionEnvironment)
         }
@@ -2054,13 +2095,18 @@ public actor LocalTerminalHost: TerminalHost {
                             environment: [String: String]? = nil,
                             launchContext providedLaunchContext: OpenCodeLaunchContext? = nil,
                             pinned: UUID? = nil,
-                            prepared: PreparedConversation? = nil) async throws -> TerminalSession {
+                            prepared: PreparedConversation? = nil,
+                            agentChild: Bool = false,
+                            freshAgentRoot: Bool = true) async throws -> TerminalSession {
         #if canImport(Darwin)
+        if agentChild { agentChildTerminals.insert(id) }
+        var installed = false
+        defer { if agentChild && !installed { agentChildTerminals.remove(id) } }
         let preparation: PreparedConversation
         if let prepared { preparation = prepared }
         else {
             preparation = try await prepareConversation(request, environment: environment,
-                launchContext: providedLaunchContext)
+                launchContext: providedLaunchContext, agentChild: agentChild)
         }
         guard !stopped, !stoppingIfIdle, !Task.isCancelled else {
             throw TerminalHostError.launchFailed("Launch cancelled or Host has shut down")
@@ -2079,9 +2125,9 @@ public actor LocalTerminalHost: TerminalHost {
 
         let surfaceID = UUID()
         let ticket = try await services.reserveConversation(
-            terminalID: id, surfaceID: surfaceID, snapshot: snapshot, pinned: pinned, at: .now
+            terminalID: id, surfaceID: surfaceID, snapshot: snapshot, pinned: pinned,
+            agentChild: agentChild, at: .now
         )
-        var installed = false
         do {
             let endpoint = try await services.bindConversation(ticket)
             let generationEvents = try await services.generationEvents(ticket)
@@ -2168,6 +2214,10 @@ public actor LocalTerminalHost: TerminalHost {
             conversations[id] = surface
             do {
                 try await client.start(tabs: tabs, selected: selected)
+                if agentChild, freshAgentRoot {
+                    let (root, stamp) = try await client.initializeAgentRoot()
+                    conversationTabsChanged(id, surfaceID: surfaceID, tabs: [root], selected: root, stamp: stamp)
+                }
             } catch {
                 await client.stop()
                 queue.sync { router.terminalEnded() }
@@ -2615,8 +2665,77 @@ public actor LocalTerminalHost: TerminalHost {
 
     public func performConversationAction(_ id: TerminalSessionID, attachmentID: UUID,
                                           requestSequence: UInt64, action: OpenCodeConversationAction) async throws {
+        try await performConversationAction(id, attachmentID: attachmentID, requestSequence: requestSequence,
+                                            action: action, admitSend: nil)
+    }
+
+    func performConversationAction(_ id: TerminalSessionID, attachmentID: UUID, requestSequence: UInt64,
+                                   action: OpenCodeConversationAction,
+                                   admitSend: (@Sendable () throws -> Void)?) async throws {
         guard let surface = conversations[id] else { throw HostFailureDiagnostics.notRunning("conversationAction.surfaceMissing", terminal: id, attachment: attachmentID) }
-        try await surface.client.perform(action, requestSequence: requestSequence, attachmentID: attachmentID)
+        if admitSend != nil, surface.callbacksClosed { throw TerminalHostError.notRunning }
+        try await surface.client.perform(action, requestSequence: requestSequence, attachmentID: attachmentID,
+                                         admitSend: admitSend)
+    }
+
+    /// A credential-scoped caller with no UI attachment. `authorize` belongs to the
+    /// owning Host's takeover admission. For permission/form replies the client invokes it
+    /// only after the live provider read, then rechecks the exact request and ownership
+    /// state once more before dispatch. The UI action path above is intentionally
+    /// unchanged and keeps its existing `allowAlways` behavior.
+    public func performAgentAction(
+        _ action: OpenCodeConversationAction,
+        for terminalID: TerminalSessionID,
+        operationID: UUID,
+        requiredRoot: HarnessSessionID? = nil,
+        requiredPermission: OpenCodeAttentionKey? = nil,
+        authorize: @escaping @Sendable () async throws -> Void
+    ) async throws -> OpenCodeAgentActionResult {
+        guard !stopped, !retirementGate else { throw TerminalHostError.stillRunning }
+        guard let surface = conversations[terminalID], !surface.callbacksClosed else {
+            throw HostFailureDiagnostics.notRunning("conversationAgentAction.surfaceMissing", terminal: terminalID)
+        }
+        if let existing = agentActions[operationID] {
+            guard existing.terminalID == terminalID, existing.action == action,
+                  existing.requiredRoot == requiredRoot,
+                  existing.requiredPermission == requiredPermission else {
+                throw OpenCodeAgentActionError.operationMismatch
+            }
+            guard let outcome = existing.outcome else {
+                throw OpenCodeAgentActionError.operationInFlight
+            }
+            switch outcome {
+            case .applied(let result): return result
+            case .failed(let error): throw error
+            }
+        }
+        agentActions[operationID] = AgentActionLedger(
+            terminalID: terminalID, action: action,
+            requiredRoot: requiredRoot, requiredPermission: requiredPermission, outcome: nil
+        )
+        agentActionOrder.append(operationID)
+        trimAgentActionLedger()
+        do {
+            let result = try await surface.client.performAgentAction(
+                action, requiredRoot: requiredRoot, requiredPermission: requiredPermission, authorize: authorize)
+            agentActions[operationID]?.outcome = .applied(result)
+            return result
+        } catch {
+            agentActions[operationID]?.outcome = .failed(error)
+            throw error
+        }
+    }
+
+    /// Bounds replay state without evicting an operation that is still awaiting its
+    /// provider boundary. In-flight records are few and leave as soon as they settle.
+    private func trimAgentActionLedger() {
+        while agentActionOrder.count > 64 {
+            guard let index = agentActionOrder.firstIndex(where: { agentActions[$0]?.outcome != nil }) else {
+                return
+            }
+            let expired = agentActionOrder.remove(at: index)
+            agentActions[expired] = nil
+        }
     }
 
     public func conversationToolDetail(_ id: TerminalSessionID, session: HarnessSessionID,
@@ -3041,6 +3160,7 @@ public actor LocalTerminalHost: TerminalHost {
     /// shared-service release was confirmed.
     @discardableResult
     func discardConversation(_ id: TerminalSessionID) async -> Bool {
+        agentChildTerminals.remove(id)
         guard let surface = conversations.removeValue(forKey: id) else { return true }
         await surface.client.stop()
         surface.queue.sync { surface.router.terminalEnded() }
@@ -3576,6 +3696,7 @@ public actor LocalTerminalHost: TerminalHost {
     }
 
     private func remove(_ id: TerminalSessionID) {
+        agentChildTerminals.remove(id)
         agentMessagingCredentials.revoke(id)
         claudeMessageQueues.removeValue(forKey: id)
         peerClaudePending.removeValue(forKey: id)

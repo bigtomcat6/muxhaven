@@ -694,6 +694,14 @@ actor BackgroundHostSwitch: TerminalHost, HostRuntimeSummariesProviding {
         guard let host = try? await target() else { return nil }
         return await host.runtimeInfo(for: terminal)
     }
+    func createAgentMain(_ request: AgentMainLaunchRequest, operationID: UUID) async throws -> TerminalSession {
+        let host = try await target()
+        return try await host.createAgentMain(request, operationID: operationID)
+    }
+    func agentUI(_ request: AgentUIRequest) async throws -> AgentFamilySnapshot {
+        let host = try await target()
+        return try await host.agentUI(request)
+    }
     func create(_ spec: TerminalLaunchSpec) async throws -> TerminalSession {
         let host = try await target()
         return try await host.create(spec)

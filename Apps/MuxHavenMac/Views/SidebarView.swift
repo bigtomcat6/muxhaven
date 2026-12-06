@@ -70,11 +70,15 @@ struct SidebarView: View {
                         .sidebarSelection(false)
                     if !model.collapsedGroups.contains(section.key) {
                         let ids = section.sessions + section.ended
-                        ForEach(ids, id: \.self) { id in
+                        let visibleIDs = ids.filter { id in
+                            guard let session = model.session(id) else { return false }
+                            return !model.isPlacedAgentChild(session)
+                        }
+                        ForEach(visibleIDs, id: \.self) { id in
                             if let session = model.session(id) {
                                 row(session)
                                     .padding(.leading, childIndent)
-                                    .treeGuide(id == ids.last ? .lastBranch : .branch,
+                                    .treeGuide(id == visibleIDs.last ? .lastBranch : .branch,
                                                iconColumnWidth: iconColumnWidth, indent: childIndent)
                                     .sessionDragSource(model: model, session: session)
                                     .sessionDropTarget(model: model, group: section.key, target: id)
@@ -82,6 +86,14 @@ struct SidebarView: View {
                                     .tag(AppModel.Route.session(id))
                                     .listRowInsets(rowInsets)
                                     .sidebarSelection(model.route == .session(id))
+                                ForEach(model.agentChildren(of: session), id: \.childID) { child in
+                                    AgentChildSidebarRow(model: model, child: child)
+                                        .padding(.leading, childIndent + 18)
+                                        .listRowInsets(rowInsets)
+                                        .sidebarSelection(model.agentTerminalSession(for: child).map {
+                                            model.route == .session($0.id)
+                                        } ?? false)
+                                }
                             }
                         }
                         if ids.isEmpty {

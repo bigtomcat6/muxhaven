@@ -23,12 +23,17 @@ private actor ConversationSwitchPeer: TerminalHost {
     private(set) var detached: [UUID] = []
     private(set) var ended: [TerminalSessionID] = []
     private(set) var automationRequests: [OpenCodeAutomationRequest] = []
+    private(set) var agentMainLaunches: [(request: AgentMainLaunchRequest, operationID: UUID)] = []
     private var automationResponse: OpenCodeAutomationResponse = .failure(.unavailable)
     private var continuation: AsyncStream<OpenCodeConversationUpdate>.Continuation?
     func setAutomationResponse(_ response: OpenCodeAutomationResponse) { automationResponse = response }
     func openCodeAutomation(_ request: OpenCodeAutomationRequest) async -> OpenCodeAutomationResponse {
         automationRequests.append(request)
         return automationResponse
+    }
+    func createAgentMain(_ request: AgentMainLaunchRequest, operationID: UUID) async throws -> TerminalSession {
+        agentMainLaunches.append((request, operationID))
+        return terminal
     }
     func createConversation(_ request: OpenCodeConversationRequest) async throws -> TerminalSession { terminal }
     func createConversation(_ request: OpenCodeConversationRequest, operationID: UUID) async throws -> TerminalSession {
@@ -515,6 +520,55 @@ struct HostLifecycleConnectionTests {
             #expect(await peer.automationRequests == [.catalogue(.all), .pause(reference)])
             await host.disconnect()
             await facade.disconnect()
+        } catch {
+            await fixture.shutdown()
+            throw error
+        }
+        await fixture.shutdown()
+    }
+
+    /// The GUI's agent client wraps this production switch. A new main must
+    /// reach the selected endpoint with the caller's exact request and
+    /// operation ID instead of stopping at the protocol's `unsupported`
+    /// default. A selected legacy endpoint without orchestration keeps its own
+    /// unsupported failure.
+    @Test func selectedEndpointForwardsAgentMainCreationWithoutProtocolDefault() async throws {
+        let fixture = try await HostMaintenanceFixture.make()
+        do {
+            let peer = ConversationSwitchPeer()
+            let facade = MultiplexedTerminalHost(directory: fixture.directory, catalogueBase: fixture.root,
+                                                 connect: { _ in throw TerminalHostError.notRunning })
+            let host = BackgroundHostSwitch(
+                controller: fixture.controller(probe: MaintenanceProbe()), facade: facade, legacy: peer,
+                bundledSupport: fixture.targetVerified.published.bundleURL,
+                deployment: HostRuntimeDeployment(baseDirectory: fixture.baseDirectory),
+                desktopNamespace: fixture.namespace, initialLegacySelectionForTesting: true)
+            let client = HostAgentOrchestrationClient(host: host)
+            let request = AgentMainLaunchRequest(workingDirectory: "/tmp", firstPrompt: "fix")
+            let operationID = UUID()
+            let created = try await client.createMain(request, operationID: operationID)
+            #expect(created.id == peer.terminal.id)
+            let launches = await peer.agentMainLaunches
+            let launch = try #require(launches.first)
+            #expect(launch.request == request)
+            #expect(launch.operationID == operationID)
+            await host.disconnect()
+            await facade.disconnect()
+
+            let legacyFacade = MultiplexedTerminalHost(
+                directory: fixture.directory, catalogueBase: fixture.root,
+                connect: { _ in throw TerminalHostError.notRunning })
+            let legacyHost = BackgroundHostSwitch(
+                controller: fixture.controller(probe: MaintenanceProbe()), facade: legacyFacade,
+                legacy: UnavailableTerminalHost(),
+                bundledSupport: fixture.targetVerified.published.bundleURL,
+                deployment: HostRuntimeDeployment(baseDirectory: fixture.baseDirectory),
+                desktopNamespace: fixture.namespace, initialLegacySelectionForTesting: true)
+            await #expect(throws: AgentOrchestrationError.unsupported) {
+                _ = try await legacyHost.createAgentMain(request, operationID: operationID)
+            }
+            await legacyHost.disconnect()
+            await legacyFacade.disconnect()
         } catch {
             await fixture.shutdown()
             throw error

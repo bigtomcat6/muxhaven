@@ -580,6 +580,173 @@ public actor MultiplexedTerminalHost: TerminalHost {
         return created
     }
 
+    // MARK: - Local agent orchestration
+
+    /// Creation is new work and always goes to the active runtime. Commands
+    /// without a child address the active runtime's main; commands that name a
+    /// child return to that child's durable record owner. UI acknowledgements
+    /// are resolved through the owner that reports the notice.
+    public func createAgentMain(_ request: AgentMainLaunchRequest, operationID: UUID) async throws -> TerminalSession {
+        let peer = try await newWorkPeer()
+        guard await peer.runtimeInfo()?.supportsAgentOrchestration == true else {
+            throw AgentOrchestrationError.unsupported
+        }
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        do {
+            let created = try await peer.createAgentMain(request, operationID: operationID)
+            await catalogueChanged()
+            return created
+        } catch {
+            recordNewWorkFailure(error)
+            throw error
+        }
+    }
+
+    public func agentCommand(_ command: AgentCommand, credential: String,
+                             operationID: UUID) async throws -> AgentCommandReply {
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        let peer: any HostLifecyclePeer
+        switch command {
+        case .send(let child, _), .answer(let child, _, _), .permit(let child, _, _),
+             .stop(let child), .status(let child):
+            peer = try await agentChildOwner(for: child)
+        case .spawn, .list, .wait, .acknowledgeEvent, .notifyUser:
+            peer = try await agentMainPeer()
+        }
+        let reply = try await peer.agentCommand(command, credential: credential, operationID: operationID)
+        switch command {
+        case .spawn, .stop:
+            await catalogueChanged()
+        default:
+            break
+        }
+        return reply
+    }
+
+    public func agentUI(_ request: AgentUIRequest) async throws -> AgentFamilySnapshot {
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        switch request {
+        case .snapshot:
+            return try await mergedAgentSnapshot()
+        case .returnControl(let child):
+            let peer = try await agentChildOwner(for: child)
+            return try await peer.agentUI(request)
+        case .acknowledgeNotice(let id):
+            return try await acknowledgeAgentNotice(id)
+        }
+    }
+
+    private func agentMainPeer() async throws -> any HostLifecyclePeer {
+        let peer = try await newWorkPeer()
+        guard await peer.runtimeInfo()?.supportsAgentOrchestration == true else {
+            throw AgentOrchestrationError.unsupported
+        }
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        return peer
+    }
+
+    private func agentChildOwner(for child: SessionRecordID) async throws -> any HostLifecyclePeer {
+        let route: HostRecordRoute?
+        do { route = try await directory.route(child) }
+        catch { throw AgentOrchestrationError.unavailable }
+        guard let route else { throw AgentOrchestrationError.notOwned }
+        let peer = try await routedPeer(for: route.current.terminalID, access: .currentLive)
+        guard await peer.runtimeInfo()?.supportsAgentOrchestration == true else {
+            throw AgentOrchestrationError.unsupported
+        }
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        return peer
+    }
+
+    /// Use the directory's live owners; a family read must not wake a build.
+    private func agentSnapshotOwners() async throws -> [HostRuntimeRecord] {
+        let snapshot = try await directory.snapshot()
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        return snapshot.runtimes.filter {
+            $0.phase != .retired && ($0.key == snapshot.active || $0.phase == .draining || connected[$0.key] != nil)
+        }.sorted { $0.key.rawValue < $1.key.rawValue }
+    }
+
+    private func agentSnapshot(for record: HostRuntimeRecord) async throws
+        -> (family: AgentFamilySnapshot, peer: any HostLifecyclePeer) {
+        guard let entry = connected[record.key], let info = await healthyInfo(for: record, entry: entry) else {
+            throw AgentOrchestrationError.unavailable
+        }
+        // A verified old hello with no feature is not the same as a missing
+        // hello, an unrecognized revision, or a failed supported request.
+        if info.agentOrchestrationRevision == nil { return (AgentFamilySnapshot(), entry.peer) }
+        guard info.supportsAgentOrchestration else { throw AgentOrchestrationError.unsupported }
+        let family = try await entry.peer.agentUI(.snapshot)
+        guard let after = await healthyInfo(for: record, entry: entry),
+              after.generation == info.generation, after.supportsAgentOrchestration else {
+            throw AgentOrchestrationError.unavailable
+        }
+        return (family, entry.peer)
+    }
+
+    private func mergedAgentSnapshot() async throws -> AgentFamilySnapshot {
+        // Capture routes before any family request: a child appearing during
+        // the read must not be classified using an earlier family reply.
+        let catalogue = latestMerge?.merged
+        var merged = AgentFamilySnapshot()
+        var classified = Set<TerminalSessionID>()
+        var unavailable = catalogue?.problem != nil
+        var mainIDs = Set<SessionRecordID>()
+        var children = Set<SessionRecordID>()
+        var notices = Set<UUID>()
+        var rowsByOwner: [HostBuildKey: [TerminalSessionID]] = [:]
+        if let catalogue, catalogue.problem == nil {
+            for session in catalogue.sessions where session.process != .unavailable {
+                if let key = catalogue.owners[session.id], catalogue.problems[key] == nil {
+                    rowsByOwner[key, default: []].append(session.id)
+                }
+            }
+        }
+        for record in try await agentSnapshotOwners() {
+            guard !stopped else { throw AgentOrchestrationError.unavailable }
+            if catalogue?.problems[record.key] != nil { unavailable = true }
+            let snapshot: AgentFamilySnapshot
+            do { snapshot = try await agentSnapshot(for: record).family }
+            catch {
+                try Task.checkCancellation()
+                unavailable = true
+                continue
+            }
+            classified.formUnion(rowsByOwner[record.key] ?? [])
+            for id in snapshot.mainIDs where mainIDs.insert(id).inserted {
+                merged.mainIDs.append(id)
+            }
+            for child in snapshot.children where children.insert(child.childID).inserted {
+                merged.children.append(child)
+            }
+            for notice in snapshot.notices where notices.insert(notice.id).inserted {
+                merged.notices.append(notice)
+            }
+        }
+        guard !stopped else { throw AgentOrchestrationError.unavailable }
+        merged.classifiedTerminalIDs = classified
+        merged.hasUnavailableOwners = unavailable
+        merged.notices.sort { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+        return merged
+    }
+
+    private func acknowledgeAgentNotice(_ id: UUID) async throws -> AgentFamilySnapshot {
+        var unavailable = false
+        for record in try await agentSnapshotOwners() {
+            let owner: (family: AgentFamilySnapshot, peer: any HostLifecyclePeer)
+            do { owner = try await agentSnapshot(for: record) }
+            catch {
+                try Task.checkCancellation()
+                unavailable = true
+                continue
+            }
+            guard !stopped else { throw AgentOrchestrationError.unavailable }
+            guard owner.family.notices.contains(where: { $0.id == id }) else { continue }
+            return try await owner.peer.agentUI(.acknowledgeNotice(id: id))
+        }
+        throw unavailable ? AgentOrchestrationError.unavailable : AgentOrchestrationError.invalidRequest
+    }
+
     public func conversationToolDetail(_ id: TerminalSessionID, session: HarnessSessionID,
                                        messageID: String, toolID: String) async throws -> OpenCodeToolDetail {
         let owner = try await conversationOwner(for: id)

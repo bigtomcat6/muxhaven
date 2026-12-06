@@ -73,6 +73,24 @@ public struct HostServicePaths: Sendable {
         try Self.validateSocketPath(socket)
     }
 
+    /// Resolves an already-provisioned launch-scoped endpoint from its exact
+    /// socket path. The directory must be a private owner-only runtime
+    /// directory and the socket must be its `c` entry; nothing is created,
+    /// replaced or resolved from a namespace or ambient Host location.
+    public init(agentSocket: URL) throws(StatusIngressError) {
+        guard agentSocket.isFileURL, agentSocket.path.hasPrefix("/"),
+              !agentSocket.path.utf8.contains(0),
+              agentSocket.lastPathComponent == "c" else {
+            throw .unsafeDirectory
+        }
+        let directory = try IngressDirectory(
+            agentSocket.deletingLastPathComponent(), create: false)
+        self.namespace = "agent-helper"
+        self.directory = directory.url
+        do { try Self.validateSocketPath(socket) }
+        catch { throw .socketPathTooLong }
+    }
+
     /// Paths for one managed namespace/build runtime.
     public static func managed(namespace: String, build: HostBuildKey,
                                base: URL? = nil) throws -> HostServicePaths {

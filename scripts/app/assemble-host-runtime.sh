@@ -48,6 +48,10 @@ case "$namespace" in
 esac
 test -x "$products/muxhaven-host" && test ! -L "$products/muxhaven-host" || fail 'a missing Host executable'
 test -x "$products/muxhaven-hook" && test ! -L "$products/muxhaven-hook" || fail 'a missing hook executable'
+test -x "$products/muxhaven-agent" && test ! -L "$products/muxhaven-agent" || fail 'a missing agent executable'
+ingress_bundle="$products/MuxHaven_MuxHavenIngress.bundle"
+test -d "$ingress_bundle" && test ! -L "$ingress_bundle" || fail 'a missing Ingress resource bundle'
+/bin/bash "$root/scripts/app/stage-ingress-bundle.sh" --source "$ingress_bundle" --check
 template_info="$root/scripts/app/HostRuntime-Info.plist"
 template_agent="$root/scripts/app/MuxHavenHost.plist"
 test -f "$template_info" && test ! -L "$template_info" || fail 'a missing Host runtime Info.plist template'
@@ -60,7 +64,14 @@ mkdir -m 700 "$output/Contents" "$output/Contents/MacOS" "$output/Contents/Helpe
     "$output/Contents/Resources" "$output/Contents/Library" "$output/Contents/Library/LaunchAgents"
 cp "$products/muxhaven-host" "$output/Contents/MacOS/muxhaven-host"
 cp "$products/muxhaven-hook" "$output/Contents/Helpers/muxhaven-hook"
-chmod 700 "$output/Contents/MacOS/muxhaven-host" "$output/Contents/Helpers/muxhaven-hook"
+cp "$products/muxhaven-agent" "$output/Contents/Helpers/muxhaven-agent"
+chmod 700 "$output/Contents/MacOS/muxhaven-host" "$output/Contents/Helpers/muxhaven-hook" \
+    "$output/Contents/Helpers/muxhaven-agent"
+/bin/bash "$root/scripts/app/stage-ingress-bundle.sh" \
+    --source "$ingress_bundle" \
+    --destination "$output/Contents/Resources/MuxHaven_MuxHavenIngress.bundle"
+/usr/bin/find "$output/Contents/Resources/MuxHaven_MuxHavenIngress.bundle" -type d -exec /bin/chmod 700 {} +
+/usr/bin/find "$output/Contents/Resources/MuxHaven_MuxHavenIngress.bundle" -type f -exec /bin/chmod 600 {} +
 cp "$template_info" "$output/Contents/Info.plist"
 chmod 600 "$output/Contents/Info.plist"
 
@@ -125,4 +136,9 @@ test "$(stat -f %Lp "$host_manifest")" = 600 || fail 'public Host runtime manife
 test "$(stat -f %Lp "$agent")" = 600 || fail 'public Host runtime agent'
 test "$(stat -f %Lp "$output/Contents/MacOS/muxhaven-host")" = 700 || fail 'non-private Host executable'
 test "$(stat -f %Lp "$output/Contents/Helpers/muxhaven-hook")" = 700 || fail 'non-private hook executable'
+test "$(stat -f %Lp "$output/Contents/Helpers/muxhaven-agent")" = 700 || fail 'non-private agent executable'
+test "$(stat -f %Lp "$output/Contents/Resources/MuxHaven_MuxHavenIngress.bundle")" = 700 \
+    || fail 'non-private Ingress resource bundle'
+test "$(stat -f %Lp "$output/Contents/Resources/MuxHaven_MuxHavenIngress.bundle/Contents/Resources/ClaudeAgentOrchestrationPrompt.md")" = 600 \
+    || fail 'public agent orchestration prompt'
 printf 'Assembled %s key=%s\n' "$output" "$key"

@@ -162,6 +162,13 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
     public var supportsEndAndForget: Bool {
         endAndForgetRevision == Self.currentEndAndForgetRevision && supportsHostLifecycle
     }
+    /// Exactly revision 1 is the local agent-orchestration contract. A missing
+    /// or unrecognized value keeps every agent frame off the wire.
+    public static let currentAgentOrchestrationRevision = 1
+    public let agentOrchestrationRevision: Int?
+    public var supportsAgentOrchestration: Bool {
+        agentOrchestrationRevision == Self.currentAgentOrchestrationRevision
+    }
     public let buildIdentity: RuntimeBuildIdentity?
     public let hostID: UUID?
     public let generation: UUID?
@@ -181,6 +188,7 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
                 maintenanceRevision: Int? = nil, surfaceLifecycleRevision: Int? = nil,
                 endAndForgetRevision: Int? = nil, claudeRecoveryRevision: Int? = nil,
                 claudePermissionRevision: Int? = nil,
+                agentOrchestrationRevision: Int? = nil,
                 agentMessagingRevision: Int? = nil,
                 openCodeAutomationsRevision: Int? = nil,
                 pinnedAutomationDraftRevision: Int? = nil) {
@@ -196,6 +204,7 @@ public struct HostRuntimeInfo: Codable, Equatable, Sendable {
         self.endAndForgetRevision = endAndForgetRevision
         self.claudeRecoveryRevision = claudeRecoveryRevision
         self.claudePermissionRevision = claudePermissionRevision
+        self.agentOrchestrationRevision = agentOrchestrationRevision
         self.agentMessagingRevision = agentMessagingRevision
         self.openCodeAutomationsRevision = openCodeAutomationsRevision
         self.pinnedAutomationDraftRevision = pinnedAutomationDraftRevision

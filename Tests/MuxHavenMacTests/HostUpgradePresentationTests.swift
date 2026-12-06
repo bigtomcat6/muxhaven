@@ -1941,15 +1941,28 @@ private actor CandidatePeer: HostLifecyclePeer {
 
 /// A catalogue-only peer used to exercise the real facade merge and UI model.
 /// It performs no PTY, socket or service work.
-private actor StubPeer: HostLifecyclePeer {
+actor StubPeer: HostLifecyclePeer {
     let info: HostRuntimeInfo
     let rows: [TerminalSession]
     let problem: String?
+    private var family: AgentFamilySnapshot?
 
-    init(info: HostRuntimeInfo, rows: [TerminalSession], problem: String? = nil) {
+    init(info: HostRuntimeInfo, rows: [TerminalSession], problem: String? = nil,
+         family: AgentFamilySnapshot? = nil) {
         self.info = info
         self.rows = rows
         self.problem = problem
+        self.family = family
+    }
+
+    func setFamily(_ family: AgentFamilySnapshot) { self.family = family }
+    func agentUI(_ request: AgentUIRequest) throws -> AgentFamilySnapshot {
+        guard var family else { throw AgentOrchestrationError.unavailable }
+        if case .acknowledgeNotice(let id) = request {
+            family.notices.removeAll { $0.id == id }
+            self.family = family
+        }
+        return family
     }
 
     func runtimeInfo() async -> HostRuntimeInfo? { info }
@@ -2204,12 +2217,14 @@ private final class UpgradeFixture: @unchecked Sendable {
         let created = try await sourceHost.create(TerminalLaunchSpec(
             executable: "/bin/sleep", arguments: ["20"], workingDirectory: directory,
             title: "Source", harness: harness))
+        // The App assigns the first-display group and persists it asynchronously
+        // once it observes the catalogue. A test that reviews and confirms right
+        // after `apply` would otherwise race that write: the group lands after
+        // the review, advances the source context revision, and the confirm
+        // correctly rejects the now-stale plan before any source end. Seed the
+        // settled owner value through the Host before the AppModel sees the row.
         var metadata = metadata ?? SessionMetadata()
         if metadata.group == nil {
-            // The App assigns this group when it first presents the session and
-            // persists it asynchronously. Seed the settled owner state here so a
-            // review/confirm cannot race that write and invalidate its own
-            // reviewed context revision.
             metadata.group = GroupAssigner.assign(
                 launchDirectory: URL(fileURLWithPath: directory),
                 repository: nil, chosenWorkspace: nil, workspaces: [])
@@ -2323,7 +2338,7 @@ private final class UpgradeFixture: @unchecked Sendable {
 /// production route writes are owned by the exact lifecycle transaction that
 /// performs the transition; these fixtures seed catalogue-only owners and a
 /// defensive retained-state branch instead of inventing a live effect.
-private extension HostDirectoryStore {
+extension HostDirectoryStore {
     func publishCurrentRouteForTesting(recordID: SessionRecordID,
                                        current: HostedTerminalReference,
                                        revision: UInt64) throws {
