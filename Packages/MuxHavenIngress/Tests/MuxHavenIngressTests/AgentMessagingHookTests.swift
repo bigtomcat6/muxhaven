@@ -271,7 +271,8 @@ struct AgentMessagingHookTests {
             let result = try run(["agents", "answer", "Build API", "permission-1", flag],
                                  environment: environment(socket: socket))
 
-            #expect(result.status == 0, "\(flag)")
+            #expect(result.status == 0,
+                    "\(flag): \(String(decoding: result.error, as: UTF8.self))")
             #expect(server.requests.first?.operation == .answer(
                 target: "Build API", requestID: "permission-1", answer: answer))
         }
