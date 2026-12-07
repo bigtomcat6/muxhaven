@@ -727,10 +727,63 @@ struct OpenCodeServiceServerTests {
         }
     }
 
+    /// Best-effort service identity from the fixture's own event channel plus
+    /// the kernel's actual argv. It only reads fixture files: an unreadable
+    /// channel or identity remains a diagnostic gap and never changes the test
+    /// result.
+    private func observeService(_ fixture: OpenCodeServiceFixture, label: String,
+                                trace: TestStageTrace, deadline: TestProcessDeadline) {
+        let events: [String]
+        do { events = try fixture.events() }
+        catch {
+            trace.mark("\(label):service:identity", "events=unreadable error=\(String(reflecting: error))")
+            return
+        }
+        let pid = events.reversed().compactMap { line -> pid_t? in
+            guard line.hasPrefix("pid:"), let value = Int32(line.dropFirst(4)) else { return nil }
+            return value
+        }.first
+        let recordedArgv = events.reversed().first { $0.hasPrefix("argv:") } ?? "argv=missing"
+        guard let pid else {
+            trace.mark("\(label):service:identity", "pid=missing events=\(events.suffix(6).joined(separator: "|"))")
+            return
+        }
+        deadline.own(pid: pid, expectedArgument: fixture.root.path)
+        trace.mark("\(label):service:identity", "pid=\(pid) \(recordedArgv) \(TestProcessIdentity.read(pid: pid)?.description ?? "actual=unavailable")")
+    }
+
+    /// Diagnostic self-check only. When the operator names this stage, block
+    /// without a Swift concurrency suspension or cancellation check until the
+    /// process deadline fires. A healthy run never takes this branch.
+    private func stallForDiagnosticIfRequested(_ stage: String, _ trace: TestStageTrace) {
+        guard ProcessInfo.processInfo.environment["MUXHAVEN_TEST_RETIRE_STALL_AT"] == stage else { return }
+        trace.mark("forced-stall:begin", "stage=\(stage) mechanism=DispatchSemaphore.wait")
+        DispatchSemaphore(value: 0).wait()
+    }
+
     @Test func retireRemovesEveryBridgeWatcherBeforeReleasing() async throws {
+        let trace = TestStageTrace("OpenCodeServiceServerTests.retireRemovesEveryBridgeWatcherBeforeReleasing")
+        // The synchronous child joins below cannot be released by Swift Testing
+        // cancellation, so a hung helper needs its own process-level bound.
+        let deadline = TestProcessDeadline(trace: trace)
+        deadline.arm()
+        defer {
+            deadline.disarm()
+            trace.mark("end")
+        }
+        trace.mark("begin")
+        trace.mark("fixture-a:make:begin")
         let fixtureA = try OpenCodeServiceFixture.make(mode: "ignore-eof")
+        trace.mark("fixture-a:make:completed", "root=\(fixtureA.root.path)")
+        trace.mark("fixture-b:make:begin")
         let fixtureB = try OpenCodeServiceFixture.make(mode: "ignore-eof")
-        let snapshotA = try fixtureA.snapshot(), snapshotB = try fixtureB.snapshot()
+        trace.mark("fixture-b:make:completed", "root=\(fixtureB.root.path)")
+        trace.mark("fixture-a:snapshot:begin")
+        let snapshotA = try fixtureA.snapshot()
+        trace.mark("fixture-a:snapshot:completed")
+        trace.mark("fixture-b:snapshot:begin")
+        let snapshotB = try fixtureB.snapshot()
+        trace.mark("fixture-b:snapshot:completed")
         let generation = UUID(), terminalID = TerminalSessionID()
         let registry = OpenCodeServiceRegistry(hostGeneration: generation)
         let path = fixtureA.root.appendingPathComponent("g")
@@ -740,60 +793,140 @@ struct OpenCodeServiceServerTests {
             if acquire.executablePath == snapshotB.runtime.executable.path { return snapshotB }
             throw OpenCodeServiceError.invalidRequest
         }
+        trace.mark("server:start:begin")
         try server.start()
+        trace.mark("server:start:completed")
         let ticketAFile = fixtureA.root.appendingPathComponent("ticket-a")
         let ticketBFile = fixtureB.root.appendingPathComponent("ticket-b")
+        trace.mark("client-a:launch:begin")
         let clientA = try startBoundClient(path: path, root: fixtureA.root, acquire: acquire(snapshotA, generation, terminalID: terminalID),
                                           ticketFile: ticketAFile)
+        deadline.own(pid: clientA.child.processIdentifier, expectedArgument: clientA.gate.path)
+        trace.mark("client-a:launch:completed", "pid=\(clientA.child.processIdentifier) \(TestProcessIdentity.read(pid: clientA.child.processIdentifier)?.description ?? "actual=unavailable")")
+        trace.mark("client-b:launch:begin")
         let clientB = try startBoundClient(path: path, root: fixtureB.root, acquire: acquire(snapshotB, generation, terminalID: terminalID),
                                           ticketFile: ticketBFile)
+        deadline.own(pid: clientB.child.processIdentifier, expectedArgument: clientB.gate.path)
+        trace.mark("client-b:launch:completed", "pid=\(clientB.child.processIdentifier) \(TestProcessIdentity.read(pid: clientB.child.processIdentifier)?.description ?? "actual=unavailable")")
         var survivor: OpenCodeServiceTicket?
         do {
+            trace.mark("client-a:gate:begin")
             try await waitForGate(clientA.gate, child: clientA.child)
+            trace.mark("client-a:gate:completed")
+            observeService(fixtureA, label: "fixture-a", trace: trace, deadline: deadline)
+            trace.mark("client-b:gate:begin")
             try await waitForGate(clientB.gate, child: clientB.child)
+            trace.mark("client-b:gate:completed")
+            observeService(fixtureB, label: "fixture-b", trace: trace, deadline: deadline)
+            stallForDiagnosticIfRequested("after-gates", trace)
+            trace.mark("tickets:read:begin")
             let ticketA = try readTicket(ticketAFile), ticketB = try readTicket(ticketBFile)
+            trace.mark("tickets:read:completed")
+            trace.mark("publish-alpha:begin")
             await publish(ticketA, root: "alpha", to: registry)
+            trace.mark("publish-alpha:completed")
+            trace.mark("publish-beta:begin")
             await publish(ticketB, root: "beta", to: registry)
+            trace.mark("publish-beta:completed")
+            trace.mark("retire:task:start")
             let retiring = Task { try await server.retire(terminalID: terminalID) }
+            trace.mark("drain:begin")
             let drained = try await waitForDrain([(fixtureA, ticketA), (fixtureB, ticketB)])
+            trace.mark("drain:completed", "drained=\(drained.fixture.root.lastPathComponent)")
             // The other bridge is still watched during the first release. Give it a
             // different-root survivor on its own generation so a leaked End would
             // have exclusive work to interrupt.
             let remaining = drained.ticket == ticketA ? (ticket: ticketB, fixture: fixtureB, snapshot: snapshotB)
                                                       : (ticket: ticketA, fixture: fixtureA, snapshot: snapshotA)
+            trace.mark("survivor:reserve:begin")
             let lease = try await registry.reserveConversation(terminalID: TerminalSessionID(), surfaceID: UUID(),
                                                               snapshot: remaining.snapshot, pinned: remaining.ticket.serviceGeneration, at: .now)
             survivor = lease
+            trace.mark("survivor:reserve:completed")
+            trace.mark("survivor:bind:begin")
             let endpoint = try await registry.bindConversation(lease)
+            trace.mark("survivor:bind:completed")
+            trace.mark("survivor:publish:begin")
             await publish(lease, root: "survivor", to: registry)
+            trace.mark("survivor:publish:completed")
+            trace.mark("client-a:stdin-close:begin")
             try clientA.input.fileHandleForWriting.close()
+            trace.mark("client-a:stdin-close:completed")
+            trace.mark("client-b:stdin-close:begin")
             try clientB.input.fileHandleForWriting.close()
+            trace.mark("client-b:stdin-close:completed")
+            trace.mark("client-a:join:begin")
             clientA.child.waitUntilExit()
+            trace.mark("client-a:join:completed")
+            trace.mark("client-b:join:begin")
             clientB.child.waitUntilExit()
+            trace.mark("client-b:join:completed")
+            trace.mark("client-a:status:begin")
             #expect(clientA.child.terminationStatus == 0)
+            trace.mark("client-a:status:completed")
+            trace.mark("client-b:status:begin")
             #expect(clientB.child.terminationStatus == 0)
+            trace.mark("client-b:status:completed")
+            trace.mark("retire:join:begin")
             try await retiring.value
+            trace.mark("retire:join:completed")
+            trace.mark("watchers:check")
             #expect(try !fixtureA.events().contains(where: { $0.hasPrefix("interrupt:") }))
             #expect(try !fixtureB.events().contains(where: { $0.hasPrefix("interrupt:") }))
+            trace.mark("survivor:health:begin")
             _ = try await OpenCodeServiceProcess.request(endpoint: endpoint, path: "/api/info", until: .now + .seconds(2))
+            trace.mark("survivor:health:completed")
+            trace.mark("survivor:release:begin")
             try await registry.release(lease)
             survivor = nil
-            #expect(try await waitForEvent(fixtureA, "eof"))
-            #expect(try await waitForEvent(fixtureB, "eof"))
+            trace.mark("survivor:release:completed")
+            trace.mark("eof-a:begin")
+            let sawEofA = try await waitForEvent(fixtureA, "eof")
+            trace.mark("eof-a:completed", "observed=\(sawEofA)")
+            #expect(sawEofA)
+            trace.mark("eof-b:begin")
+            let sawEofB = try await waitForEvent(fixtureB, "eof")
+            trace.mark("eof-b:completed", "observed=\(sawEofB)")
+            #expect(sawEofB)
         } catch {
+            trace.mark("catch:begin", "error=\(String(reflecting: error))")
+            trace.mark("catch:close-a:begin")
             try? clientA.input.fileHandleForWriting.close()
+            trace.mark("catch:close-a:completed")
+            trace.mark("catch:close-b:begin")
             try? clientB.input.fileHandleForWriting.close()
+            trace.mark("catch:close-b:completed")
+            trace.mark("catch:terminate-a:begin", "running=\(clientA.child.isRunning)")
             if clientA.child.isRunning { clientA.child.terminate() }
+            trace.mark("catch:terminate-a:completed")
+            trace.mark("catch:terminate-b:begin", "running=\(clientB.child.isRunning)")
             if clientB.child.isRunning { clientB.child.terminate() }
+            trace.mark("catch:terminate-b:completed")
+            trace.mark("catch:join-a:begin")
             clientA.child.waitUntilExit()
+            trace.mark("catch:join-a:completed")
+            trace.mark("catch:join-b:begin")
             clientB.child.waitUntilExit()
-            if let survivor { try? await registry.release(survivor) }
+            trace.mark("catch:join-b:completed")
+            if let survivor {
+                trace.mark("catch:release-survivor:begin")
+                try? await registry.release(survivor)
+                trace.mark("catch:release-survivor:completed")
+            }
+            trace.mark("catch:server-stop:begin")
             await server.stop()
+            trace.mark("catch:server-stop:completed")
+            trace.mark("catch:registry-shutdown:begin")
             await registry.shutdown()
+            trace.mark("catch:registry-shutdown:completed")
             throw error
         }
+        trace.mark("server:stop:begin")
         await server.stop()
+        trace.mark("server:stop:completed")
+        trace.mark("registry:shutdown:begin")
         await registry.shutdown()
+        trace.mark("registry:shutdown:completed")
     }
 
     @Test func acquireRacingRetireIsRejectedWithoutLease() async throws {
