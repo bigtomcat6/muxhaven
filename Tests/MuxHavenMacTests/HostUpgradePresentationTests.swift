@@ -817,7 +817,9 @@ struct HostUpgradePresentationTests {
         #expect(try await fixture.directory.snapshot().runtimes
             .first { $0.key == fixture.targetKey }?.phase == .ready)
         let blocked = try #require(model.hostRuntimeSettings.newWorkProblem)
-        #expect(!blocked.isEmpty)
+        #expect(blocked == Strings.hostLifecycleIssue(.unavailable),
+                "a failed candidate must block new work with its concrete failed issue, not approvalRequired; got \(blocked)")
+        #expect(fixture.managedKeys.isEmpty, "a failed readiness attempt must not publish the candidate")
         await #expect(throws: (any Error).self) {
             _ = try await facade.create(TerminalLaunchSpec(
                 executable: "/bin/sleep", arguments: ["20"], workingDirectory: "/tmp",
@@ -855,7 +857,10 @@ struct HostUpgradePresentationTests {
 
         #expect(try await fixture.directory.snapshot().active == fixture.sourceKey)
         #expect(model.hostRuntimeSettings.candidates.map(\.runtime.key) == [fixture.targetKey])
-        #expect(model.hostRuntimeSettings.newWorkProblem != nil)
+        let blocked = try #require(model.hostRuntimeSettings.newWorkProblem)
+        #expect(blocked == Strings.hostCandidateApproval,
+                "a missing distribution order requires explicit approval, not a failed-readiness issue; got \(blocked)")
+        #expect(fixture.managedKeys.isEmpty, "approvalRequired must precede candidate readiness")
 
         await model.activateCurrentHostCandidate()
 
@@ -1051,18 +1056,27 @@ struct HostUpgradePresentationTests {
             let failed = try #require(model.hostUpgradeProgress)
             #expect(failed.operationID == review.plan.id)
             try #require(failed.phase == .failed)
+            let firstFailureIssue = failed.issue
+            let firstFailureImports = await fixture.targetPeer.importCallCount
+            #expect(firstFailureIssue == .targetOutcomeUnknown,
+                    "first confirm must reach the isolated target import failure; issue=\(String(describing: firstFailureIssue)) imports=\(firstFailureImports)")
             #expect(failed.canRetry)
             try #require(try await fixture.directory.upgrade(review.plan.id)?.phase == .failed)
-            let receipt = try #require(try await fixture.directory.sourceEnd(operationID: review.plan.id))
+            let receipt = try #require(
+                try await fixture.directory.sourceEnd(operationID: review.plan.id),
+                "an import-only failure must retain the exact acknowledged source-end receipt")
             #expect(receipt.source.terminalID == source.id)
             try #require(await fixture.targetPeer.importCallCount == 1)
             #expect(await fixture.targetHost.sessions().isEmpty)
 
             await model.retryHostUpgrade()
 
-            #expect(model.hostUpgradeProgress?.operationID == review.plan.id)
-            #expect(model.hostUpgradeProgress?.phase == .committed)
-            #expect(await fixture.targetPeer.importCallCount == 2)
+            let retried = model.hostUpgradeProgress
+            let retryImports = await fixture.targetPeer.importCallCount
+            #expect(retried?.operationID == review.plan.id)
+            #expect(retried?.phase == .committed,
+                    "retry must reuse the exact operation and commit; phase=\(String(describing: retried?.phase)) issue=\(String(describing: retried?.issue)) imports=\(retryImports)")
+            #expect(retryImports == 2)
             #expect(await fixture.sourcePeer.endCallCount == 1)
             #expect(await fixture.targetHost.sessions().count == 1)
             #expect(await fixture.targetHost.upgradeSubmissionCountsForTesting().importSpawn == 1)
@@ -1086,7 +1100,11 @@ struct HostUpgradePresentationTests {
             let failed = try #require(first.hostUpgradeProgress)
             #expect(failed.operationID == review.plan.id)
             #expect(failed.phase == .failed)
-            #expect(await fixture.targetPeer.importCallCount == 1)
+            let firstFailureIssue = failed.issue
+            let firstFailureImports = await fixture.targetPeer.importCallCount
+            #expect(firstFailureIssue == .targetOutcomeUnknown,
+                    "first confirm must reach the isolated target import failure; issue=\(String(describing: firstFailureIssue)) imports=\(firstFailureImports)")
+            #expect(firstFailureImports == 1)
 
             // Closing the failed sheet loses only the presentation handle. A new
             // model and coordinator over the same durable directory must resolve
@@ -1111,9 +1129,12 @@ struct HostUpgradePresentationTests {
 
             await second.retryHostUpgrade()
 
-            #expect(second.hostUpgradeProgress?.operationID == review.plan.id)
-            #expect(second.hostUpgradeProgress?.phase == .committed)
-            #expect(await fixture.targetPeer.importCallCount == 2)
+            let retried = second.hostUpgradeProgress
+            let retryImports = await fixture.targetPeer.importCallCount
+            #expect(retried?.operationID == review.plan.id)
+            #expect(retried?.phase == .committed,
+                    "retry must reuse the exact operation and commit; phase=\(String(describing: retried?.phase)) issue=\(String(describing: retried?.issue)) imports=\(retryImports)")
+            #expect(retryImports == 2)
             #expect(await fixture.sourcePeer.endCallCount == 1)
         }
     }
@@ -2212,6 +2233,8 @@ private final class UpgradeFixture: @unchecked Sendable {
         guard let stored = try sourceStore.record(terminalID: created.id) else {
             throw TerminalHostError.unknownTerminal
         }
+        #expect(stored.terminal.metadata?.group != nil,
+                "the source fixture must precede the App's asynchronous first-display group write")
         return stored.terminal
     }
 

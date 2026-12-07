@@ -112,6 +112,43 @@ struct AgentMessagingClientTests {
         }
         #expect(server.requests.isEmpty)
     }
+
+    @Test func replyFixtureCompletesInterruptedAndShortWrites() {
+        let frame = Data("reply frame\n".utf8)
+        var written = Data(), attempts = 0
+        let complete = AgentMessagingTestServer.writeAll(frame, to: -1) { _, base, count in
+            attempts += 1
+            switch attempts {
+            case 1:
+                errno = EINTR
+                return -1
+            case 2:
+                let partial = min(2, count)
+                written.append(Data(bytes: base!, count: partial))
+                return partial
+            case 3:
+                errno = EINTR
+                return -1
+            default:
+                written.append(Data(bytes: base!, count: count))
+                return count
+            }
+        }
+        #expect(complete)
+        #expect(attempts == 4)
+        #expect(written == frame)
+    }
+
+    @Test func replyFixtureStopsOnAFatalSendErrorInsteadOfRetrying() {
+        var attempts = 0
+        let complete = AgentMessagingTestServer.writeAll(Data("reply\n".utf8), to: -1) { _, _, _ in
+            attempts += 1
+            errno = EPIPE
+            return -1
+        }
+        #expect(!complete)
+        #expect(attempts == 1)
+    }
 }
 
 /// A bounded same-process peer for client tests. It accepts exactly one
@@ -196,7 +233,7 @@ final class AgentMessagingTestServer: @unchecked Sendable {
                 case let .success(response):
                     write(response: response, to: peer)
                 case let .raw(data):
-                    _ = data.withUnsafeBytes { Darwin.send(peer, $0.baseAddress, $0.count, 0) }
+                    _ = Self.writeAll(data, to: peer)
                 case .closeWithoutReply:
                     break
                 }
@@ -226,7 +263,31 @@ final class AgentMessagingTestServer: @unchecked Sendable {
     private func write(response: AgentMessagingResponse, to fd: Int32) {
         guard var data = try? JSONEncoder().encode(response) else { return }
         data.append(0x0A)
-        _ = data.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+        _ = Self.writeAll(data, to: fd)
+    }
+
+    /// Writes every byte of `data` before returning. One POSIX `send` may be
+    /// interrupted by a signal or complete only partially; the client treats a
+    /// truncated reply as an unknown outcome, so this bounded peer must frame
+    /// the whole reply exactly like the Host does. `call` is injected so the
+    /// interrupted/short-write paths are covered deterministically.
+    @discardableResult
+    static func writeAll(_ data: Data, to fd: Int32,
+                         call: (Int32, UnsafeRawPointer?, Int) -> Int = { Darwin.send($0, $1, $2, 0) }) -> Bool {
+        var offset = 0
+        return data.withUnsafeBytes { raw in
+            while offset < raw.count {
+                let sent = call(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if sent > 0 {
+                    offset += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
     }
 }
 #endif
