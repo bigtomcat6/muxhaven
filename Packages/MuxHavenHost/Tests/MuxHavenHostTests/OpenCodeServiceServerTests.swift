@@ -37,7 +37,7 @@ struct OpenCodeServiceServerTests {
     private func ticket(_ response: OpenCodeServiceResponse) throws -> OpenCodeServiceTicket {
         guard case .reserved(let ticket) = response.body else { throw OpenCodeServiceError.invalidRequest }; return ticket
     }
-    private func startBoundClient(path: URL, root: URL, ownershipLock: URL, acquire: OpenCodeServiceAcquire,
+    private func startBoundClient(path: URL, root: URL, ownershipLock: URL? = nil, acquire: OpenCodeServiceAcquire,
                                   ticketFile: URL? = nil) throws -> (child: Process, input: Pipe, gate: URL) {
         let inputFile = root.appendingPathComponent("request-" + UUID().uuidString + ".json")
         let gate = root.appendingPathComponent("bound-" + UUID().uuidString)
@@ -46,18 +46,9 @@ struct OpenCodeServiceServerTests {
               let body = object["body"] else { throw OpenCodeServiceError.invalidRequest }
         let directory = try IngressDirectory(root, create: false)
         try directory.writePrivateFile(.init(url: inputFile, contents: JSONSerialization.data(withJSONObject: body)), until: .now + .seconds(1))
+        let watcher = ownershipLock == nil ? "" : "\n" + OpenCodeServiceFixture.ownershipWatcher
         let program = #"""
-        import socket,struct,json,uuid,sys,os,fcntl,threading
-        ownership_lock=os.environ.get('FAKE_OWNERSHIP_LOCK')
-        if ownership_lock:
-            def watch_owner():
-                try:
-                    owner=os.open(ownership_lock, os.O_RDWR)
-                    fcntl.flock(owner, fcntl.LOCK_EX)
-                except Exception:
-                    return
-                os._exit(70)
-            threading.Thread(target=watch_owner,daemon=True).start()
+        import socket,struct,json,uuid,sys,os\#(watcher)
         def rpc(kind,body):
             s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
             data=json.dumps({'revision':1,'id':str(uuid.uuid4()),'type':kind,'body':body}).encode()
@@ -84,7 +75,9 @@ struct OpenCodeServiceServerTests {
         let child = Process(), input = Pipe()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         child.arguments = ["-c", program, path.path, inputFile.path, gate.path] + (ticketFile.map { [$0.path] } ?? [])
-        child.environment = ["PATH":"/usr/bin:/bin", "FAKE_OWNERSHIP_LOCK": ownershipLock.path]
+        var environment = ["PATH":"/usr/bin:/bin"]
+        if let ownershipLock { environment["FAKE_OWNERSHIP_LOCK"] = ownershipLock.path }
+        child.environment = environment
         child.standardInput = input
         child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
         try child.run()
@@ -642,17 +635,7 @@ struct OpenCodeServiceServerTests {
             let directory = try IngressDirectory(f.root, create: false)
             try directory.writePrivateFile(.init(url: inputFile, contents: JSONSerialization.data(withJSONObject: object["body"]!)), until: .now + .seconds(1))
             let program = #"""
-            import socket,struct,json,uuid,sys,os,fcntl,threading
-            ownership_lock=os.environ.get('FAKE_OWNERSHIP_LOCK')
-            if ownership_lock:
-                def watch_owner():
-                    try:
-                        owner=os.open(ownership_lock, os.O_RDWR)
-                        fcntl.flock(owner, fcntl.LOCK_EX)
-                    except Exception:
-                        return
-                    os._exit(70)
-                threading.Thread(target=watch_owner,daemon=True).start()
+            import socket,struct,json,uuid,sys,os
             def rpc(kind,body):
                 s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
                 data=json.dumps({'revision':1,'id':str(uuid.uuid4()),'type':kind,'body':body}).encode()
@@ -676,8 +659,7 @@ struct OpenCodeServiceServerTests {
             let child = Process(), input = Pipe()
             child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             child.arguments = ["-c", program, path.path, inputFile.path, gate.path]
-            child.environment = ["PATH":"/usr/bin:/bin", "FAKE_OWNERSHIP_LOCK": f.ownershipLock.path]
-            child.standardInput = input
+            child.environment = ["PATH":"/usr/bin:/bin"]; child.standardInput = input
             child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
             try child.run()
             // Avoid waitUntilExit's run-loop join after an executor hop; cleanup must also join when cancelled.
@@ -719,7 +701,7 @@ struct OpenCodeServiceServerTests {
     @Test func retireThenClientExitDoesNotCallEnd() async throws {
         try await run { f, snapshot, generation, path, _, server in
             let terminalID = TerminalSessionID()
-            let client = try startBoundClient(path: path, root: f.root, ownershipLock: f.ownershipLock, acquire: acquire(snapshot, generation, terminalID: terminalID))
+            let client = try startBoundClient(path: path, root: f.root, acquire: acquire(snapshot, generation, terminalID: terminalID))
             var waitedForExit = false
             defer {
                 try? client.input.fileHandleForWriting.close()
@@ -807,10 +789,10 @@ struct OpenCodeServiceServerTests {
         }
         trace.mark("begin")
         trace.mark("fixture-a:make:begin")
-        let fixtureA = try OpenCodeServiceFixture.make(mode: "ignore-eof")
+        let fixtureA = try OpenCodeServiceFixture.make(mode: "ignore-eof", watchOwnership: true)
         trace.mark("fixture-a:make:completed", "root=\(fixtureA.root.path)")
         trace.mark("fixture-b:make:begin")
-        let fixtureB = try OpenCodeServiceFixture.make(mode: "ignore-eof")
+        let fixtureB = try OpenCodeServiceFixture.make(mode: "ignore-eof", watchOwnership: true)
         trace.mark("fixture-b:make:completed", "root=\(fixtureB.root.path)")
         trace.mark("fixture-a:snapshot:begin")
         let snapshotA = try fixtureA.snapshot()
@@ -1046,7 +1028,7 @@ struct OpenCodeServiceServerTests {
 
     @Test func clientExitWithoutRetireStillEnds() async throws {
         try await run { f, snapshot, generation, path, _, _ in
-            let client = try startBoundClient(path: path, root: f.root, ownershipLock: f.ownershipLock, acquire: acquire(snapshot, generation))
+            let client = try startBoundClient(path: path, root: f.root, acquire: acquire(snapshot, generation))
             // waitUntilExit can miss an exit that races its run-loop join, so poll the
             // borrowed child from a cooperative task instead. Both success and cleanup
             // use the deadline; the join must never hang the suite.

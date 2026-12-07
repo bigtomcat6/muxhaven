@@ -90,12 +90,25 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
     let environment: [String: String]
     let sseGate: URL?
     let turnGate: URL?
-    /// Test-only lifetime link. This process holds the exclusive lock with
-    /// CLOEXEC set; every fixture client and service watches the file with a
+    /// Opt-in lifetime link. This process holds the exclusive lock with
+    /// CLOEXEC set; the opted-in fixture client and service watch the file with a
     /// blocking flock. A whole-helper failure releases the lock and the
     /// fixture children exit without the test identifying or signalling PIDs.
-    let ownershipLock: URL
-    private let ownershipFD: Int32
+    let ownershipLock: URL?
+    private let ownershipFD: Int32?
+    static let ownershipWatcher = """
+    import fcntl, threading
+    ownership_lock=os.environ.get('FAKE_OWNERSHIP_LOCK')
+    if ownership_lock:
+        def watch_owner():
+            try:
+                owner=os.open(ownership_lock, os.O_RDWR)
+                fcntl.flock(owner, fcntl.LOCK_EX)
+            except Exception:
+                return
+            os._exit(70)
+        threading.Thread(target=watch_owner,daemon=True).start()
+    """
     private let retentionLock = NSLock()
     private var rootRetainedForUnresolvedOwnership = false
     private static let unresolvedRetention = OpenCodeServiceFixtureRetention()
@@ -112,7 +125,8 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                      controlRejectKinds: [String] = [], slowInterpreterStartup: Bool = false,
                      startupGate: Bool = false, sessionParents: [String: String] = [:],
                      pendingForm: String? = nil, pendingPermission: String? = nil,
-                     formReplyStatus: String = "204", permissionReplyStatus: String = "204") throws -> OpenCodeServiceFixture {
+                     formReplyStatus: String = "204", permissionReplyStatus: String = "204",
+                     watchOwnership: Bool = false) throws -> OpenCodeServiceFixture {
         try .init(mode: mode, version: version, wireTextBytes: wireTextBytes, tuiReport: tuiReport,
                   tuiTabs: tuiTabs, tuiSelected: tuiSelected, activeSessionID: activeSessionID,
                   tuiReportDelay: tuiReportDelay, tuiOutcome: tuiOutcome, tuiChild: tuiChild,
@@ -124,7 +138,8 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                    controlRejectKinds: controlRejectKinds, slowInterpreterStartup: slowInterpreterStartup,
                    startupGate: startupGate, sessionParents: sessionParents,
                    pendingForm: pendingForm, pendingPermission: pendingPermission,
-                   formReplyStatus: formReplyStatus, permissionReplyStatus: permissionReplyStatus)
+                   formReplyStatus: formReplyStatus, permissionReplyStatus: permissionReplyStatus,
+                   watchOwnership: watchOwnership)
     }
     private init(mode: String, version: String, wireTextBytes: Int?, tuiReport: Bool,
                  tuiTabs: [String], tuiSelected: String?, activeSessionID: String?, tuiReportDelay: Double,
@@ -136,30 +151,36 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
                   controlRejectKinds: [String], slowInterpreterStartup: Bool,
                    startupGate: Bool, sessionParents: [String: String],
                    pendingForm: String?, pendingPermission: String?,
-                   formReplyStatus: String, permissionReplyStatus: String) throws {
+                   formReplyStatus: String, permissionReplyStatus: String, watchOwnership: Bool) throws {
         root = try PrivateRuntimeDirectory.prepare(at: FileManager.default.temporaryDirectory.appendingPathComponent("srv-" + UUID().uuidString.prefix(8)))
         executable = root.appendingPathComponent("opencode")
-        ownershipLock = root.appendingPathComponent("helper-lock")
-        let lockFD = Darwin.open(ownershipLock.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard lockFD >= 0 else { throw POSIXError(.EIO) }
-        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
-            let code = errno
-            Darwin.close(lockFD)
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        if watchOwnership {
+            let lock = root.appendingPathComponent("helper-lock")
+            let lockFD = Darwin.open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+            guard lockFD >= 0 else { throw POSIXError(.EIO) }
+            guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+                let code = errno
+                Darwin.close(lockFD)
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            ownershipLock = lock
+            ownershipFD = lockFD
+        } else {
+            ownershipLock = nil
+            ownershipFD = nil
         }
-        ownershipFD = lockFD
         let gate = sseHold ? root.appendingPathComponent("sse-gate") : nil
         sseGate = gate
         let activeTurnGate = sseTurnHold
             ? root.appendingPathComponent("sse-turn-gate") : nil
         turnGate = activeTurnGate
         var values = ["HOME":root.path, "PATH":"/usr/bin:/bin", "FAKE_MODE":mode, "FAKE_VERSION":version,
-                      "FAKE_OWNERSHIP_LOCK":ownershipLock.path,
                       "FAKE_EVENTS":root.appendingPathComponent("events").path,
                       "FAKE_OPTIONS_GATE":root.appendingPathComponent("options-gate").path,
                       "FAKE_STAGES":root.appendingPathComponent("stages").path,
                       "FAKE_INTERRUPT_RELEASE":root.appendingPathComponent("interrupt-release").path,
                       "MUXHAVEN_TERMINAL_ID":"must-not-leak", "OPENCODE_CLI_CONFIG_CONTENT":"must-not-leak"]
+        if let ownershipLock { values["FAKE_OWNERSHIP_LOCK"] = ownershipLock.path }
         if let wireTextBytes { values["FAKE_WIRE_TEXT_BYTES"] = String(wireTextBytes) }
         if !sessionParents.isEmpty {
             values["FAKE_SESSION_PARENTS"] = String(
@@ -214,18 +235,9 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
         esac
         exec /usr/bin/python3 "$dir/service.py" "$@"
         """
+        let watcher = ownershipLock == nil ? "" : "\n" + Self.ownershipWatcher
         let python = #"""
-        import sys, os, time, fcntl, threading
-        ownership_lock=os.environ.get('FAKE_OWNERSHIP_LOCK')
-        if ownership_lock:
-            def watch_owner():
-                try:
-                    owner=os.open(ownership_lock, os.O_RDWR)
-                    fcntl.flock(owner, fcntl.LOCK_EX)
-                except Exception:
-                    return
-                os._exit(70)
-            threading.Thread(target=watch_owner,daemon=True).start()
+        import sys, os, time\#(watcher)
         if sys.argv[1:3] == ['debug','paths'] and len(sys.argv) > 3 and sys.argv[3] == 'db':
             print(os.environ.get('OPENCODE_DB','')); sys.exit(0)
         stage_path=os.environ.get('FAKE_STAGES')
@@ -686,7 +698,7 @@ final class OpenCodeServiceFixture: @unchecked Sendable {
     deinit {
         let retained = retentionLock.withLock { rootRetainedForUnresolvedOwnership }
         if !retained { try? FileManager.default.removeItem(at: root) }
-        Darwin.close(ownershipFD)
+        if let ownershipFD { Darwin.close(ownershipFD) }
     }
     func events() throws -> [String] {
         try lines(in: "events")
