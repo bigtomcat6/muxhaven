@@ -8,6 +8,7 @@ import Darwin
 struct TestProcessIdentity: Sendable {
     let executable: String
     let arguments: [String]
+    let parent: pid_t?
 
     var description: String {
         let encoded: String
@@ -20,7 +21,7 @@ struct TestProcessIdentity: Sendable {
         let capped = encoded.count > 4096
             ? String(encoded.prefix(4096)) + "...(truncated; \(encoded.count) characters)"
             : encoded
-        return "exec=\(executable) argv=\(capped)"
+        return "exec=\(executable) ppid=\(parent.map(String.init) ?? "unavailable") argv=\(capped)"
     }
 
     static func read(pid: pid_t) -> TestProcessIdentity? {
@@ -65,38 +66,39 @@ struct TestProcessIdentity: Sendable {
             arguments.append(String(decoding: buffer[start..<offset], as: UTF8.self))
             offset += 1
         }
-        return .init(executable: executable, arguments: arguments)
-    }
-
-    static func isAlive(pid: pid_t) -> Bool {
-        guard pid > 0 else { return false }
-        if kill(pid, 0) == 0 { return true }
-        return errno == EPERM
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let read = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize)
+        return .init(executable: executable, arguments: arguments,
+                     parent: read == bsdSize ? pid_t(bsd.pbi_ppid) : nil)
     }
 }
 
-/// Failure-only last-resort deadline for one test. Swift task cancellation
-/// cannot release a synchronous `waitUntilExit` or an await that ignores
-/// cancellation, so expiry instead writes the last named stage, kills only
-/// still-identifiable children this test registered, and exits the helper.
+/// Failure-only last-resort deadline for one test. A synchronous
+/// `waitUntilExit` or an await that ignores cancellation cannot be released by
+/// Swift Testing, so expiry fails the shared helper immediately. That is
+/// deliberate: a timed-out case fails the whole run and later cases in the same
+/// helper do not start. A healthy run disarms the timer before returning, so
+/// ordinary filtering, serial ordering, scope and assertions are unchanged.
 ///
-/// This is not a synchronization primitive: a healthy test disarms it before
-/// returning, and it is armed only to bound a hang that would otherwise consume
-/// the whole CI job. The environment override can only shorten the default so a
-/// forced-stall self-check stays bounded; it cannot extend it.
+/// The final path is independent of diagnostics. It takes no trace lock,
+/// performs no stderr write and inspects or signals no child. A separate queue
+/// gets a short finite head start to flush the last stage, then `_exit` runs
+/// even if that best-effort write is blocked on a full pipe. Fixture processes
+/// watch the helper's own lifetime lock, so the helper does not need to find,
+/// identify or kill them here.
+///
+/// 540 s is a test-only observation window, not a CI timeout: the unchanged CI
+/// sampler still reports every 150 s and its historical first usable sample at
+/// ~468 s, so at least three samples remain available before the helper fails.
 final class TestProcessDeadline: @unchecked Sendable {
-    static let defaultSeconds = 120
-
-    private struct Owned {
-        let pid: pid_t
-        let expectedArgument: String
-    }
+    static let defaultSeconds = 540
 
     private let trace: TestStageTrace
     private let seconds: Int
     private let queue = DispatchQueue(label: "MuxHaven.tests.process-deadline")
+    private static let diagnosticQueue = DispatchQueue(label: "MuxHaven.tests.process-deadline.diagnostics")
     private let lock = NSLock()
-    private var owned: [Owned] = []
     private var timer: DispatchSourceTimer?
     private var disarmed = false
 
@@ -104,16 +106,6 @@ final class TestProcessDeadline: @unchecked Sendable {
         self.trace = trace
         let requested = seconds ?? Self.configuredSeconds()
         self.seconds = min(max(requested, 1), Self.defaultSeconds)
-    }
-
-    /// Records a child whose actual argv contains `expectedArgument`. The
-    /// identity is checked again at expiry so a recycled PID is never signalled.
-    func own(pid: pid_t, expectedArgument: String) {
-        guard pid > 0, !expectedArgument.isEmpty, pid != getpid() else { return }
-        lock.withLock {
-            guard !owned.contains(where: { $0.pid == pid }) else { return }
-            owned.append(Owned(pid: pid, expectedArgument: expectedArgument))
-        }
     }
 
     func arm() {
@@ -146,30 +138,19 @@ final class TestProcessDeadline: @unchecked Sendable {
 
     private func expire() {
         guard lock.withLock({ !disarmed }) else { return }
-        trace.mark("deadline:expired", "limit=\(seconds)s last-stage=\(trace.lastStage)")
-        let children = lock.withLock { owned }
-        for child in children { terminate(child) }
-        trace.mark("deadline:exit", "status=\(EXIT_FAILURE) helper=\(getpid())")
+        let trace = self.trace
+        let seconds = self.seconds
+        let flushed = DispatchSemaphore(value: 0)
+        Self.diagnosticQueue.async {
+            trace.mark("deadline:expired", "limit=\(seconds)s last-stage=\(trace.lastStage)")
+            trace.mark("deadline:exit", "status=\(EXIT_FAILURE) helper=\(getpid())")
+            flushed.signal()
+        }
+        // A brief bounded diagnostic grace is not synchronization for the test:
+        // a healthy run disarms the timer and never reaches this path. Expiry
+        // must not wait on trace state, a full stderr pipe or child inspection.
+        _ = flushed.wait(timeout: .now() + .milliseconds(250))
         _exit(EXIT_FAILURE)
-    }
-
-    private func terminate(_ child: Owned) {
-        let pid = child.pid
-        guard pid != getpid() else { return }
-        guard let identity = TestProcessIdentity.read(pid: pid) else {
-            trace.mark("deadline:child", "pid=\(pid) identity=unavailable alive=\(TestProcessIdentity.isAlive(pid: pid)) action=skip")
-            return
-        }
-        let matches = identity.arguments.contains {
-            $0 == child.expectedArgument || $0.hasPrefix(child.expectedArgument + "/")
-        }
-        guard matches else {
-            trace.mark("deadline:child", "pid=\(pid) action=skip reason=identity-mismatch expected=\(child.expectedArgument) \(identity.description)")
-            return
-        }
-        let result = kill(pid, SIGKILL)
-        let savedErrno = errno
-        trace.mark("deadline:child", "pid=\(pid) action=kill signal=SIGKILL result=\(result == 0 ? "sent" : "errno=\(savedErrno)") \(identity.description)")
     }
 
     private static func configuredSeconds() -> Int {

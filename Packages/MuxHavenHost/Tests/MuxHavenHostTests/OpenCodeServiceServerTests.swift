@@ -37,7 +37,7 @@ struct OpenCodeServiceServerTests {
     private func ticket(_ response: OpenCodeServiceResponse) throws -> OpenCodeServiceTicket {
         guard case .reserved(let ticket) = response.body else { throw OpenCodeServiceError.invalidRequest }; return ticket
     }
-    private func startBoundClient(path: URL, root: URL, acquire: OpenCodeServiceAcquire,
+    private func startBoundClient(path: URL, root: URL, ownershipLock: URL, acquire: OpenCodeServiceAcquire,
                                   ticketFile: URL? = nil) throws -> (child: Process, input: Pipe, gate: URL) {
         let inputFile = root.appendingPathComponent("request-" + UUID().uuidString + ".json")
         let gate = root.appendingPathComponent("bound-" + UUID().uuidString)
@@ -47,7 +47,17 @@ struct OpenCodeServiceServerTests {
         let directory = try IngressDirectory(root, create: false)
         try directory.writePrivateFile(.init(url: inputFile, contents: JSONSerialization.data(withJSONObject: body)), until: .now + .seconds(1))
         let program = #"""
-        import socket,struct,json,uuid,sys,os
+        import socket,struct,json,uuid,sys,os,fcntl,threading
+        ownership_lock=os.environ.get('FAKE_OWNERSHIP_LOCK')
+        if ownership_lock:
+            def watch_owner():
+                try:
+                    owner=os.open(ownership_lock, os.O_RDWR)
+                    fcntl.flock(owner, fcntl.LOCK_EX)
+                except Exception:
+                    return
+                os._exit(70)
+            threading.Thread(target=watch_owner,daemon=True).start()
         def rpc(kind,body):
             s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
             data=json.dumps({'revision':1,'id':str(uuid.uuid4()),'type':kind,'body':body}).encode()
@@ -74,7 +84,8 @@ struct OpenCodeServiceServerTests {
         let child = Process(), input = Pipe()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         child.arguments = ["-c", program, path.path, inputFile.path, gate.path] + (ticketFile.map { [$0.path] } ?? [])
-        child.environment = ["PATH":"/usr/bin:/bin"]; child.standardInput = input
+        child.environment = ["PATH":"/usr/bin:/bin", "FAKE_OWNERSHIP_LOCK": ownershipLock.path]
+        child.standardInput = input
         child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
         try child.run()
         return (child, input, gate)
@@ -631,7 +642,17 @@ struct OpenCodeServiceServerTests {
             let directory = try IngressDirectory(f.root, create: false)
             try directory.writePrivateFile(.init(url: inputFile, contents: JSONSerialization.data(withJSONObject: object["body"]!)), until: .now + .seconds(1))
             let program = #"""
-            import socket,struct,json,uuid,sys,os
+            import socket,struct,json,uuid,sys,os,fcntl,threading
+            ownership_lock=os.environ.get('FAKE_OWNERSHIP_LOCK')
+            if ownership_lock:
+                def watch_owner():
+                    try:
+                        owner=os.open(ownership_lock, os.O_RDWR)
+                        fcntl.flock(owner, fcntl.LOCK_EX)
+                    except Exception:
+                        return
+                    os._exit(70)
+                threading.Thread(target=watch_owner,daemon=True).start()
             def rpc(kind,body):
                 s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
                 data=json.dumps({'revision':1,'id':str(uuid.uuid4()),'type':kind,'body':body}).encode()
@@ -655,7 +676,8 @@ struct OpenCodeServiceServerTests {
             let child = Process(), input = Pipe()
             child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             child.arguments = ["-c", program, path.path, inputFile.path, gate.path]
-            child.environment = ["PATH":"/usr/bin:/bin"]; child.standardInput = input
+            child.environment = ["PATH":"/usr/bin:/bin", "FAKE_OWNERSHIP_LOCK": f.ownershipLock.path]
+            child.standardInput = input
             child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
             try child.run()
             // Avoid waitUntilExit's run-loop join after an executor hop; cleanup must also join when cancelled.
@@ -697,7 +719,7 @@ struct OpenCodeServiceServerTests {
     @Test func retireThenClientExitDoesNotCallEnd() async throws {
         try await run { f, snapshot, generation, path, _, server in
             let terminalID = TerminalSessionID()
-            let client = try startBoundClient(path: path, root: f.root, acquire: acquire(snapshot, generation, terminalID: terminalID))
+            let client = try startBoundClient(path: path, root: f.root, ownershipLock: f.ownershipLock, acquire: acquire(snapshot, generation, terminalID: terminalID))
             var waitedForExit = false
             defer {
                 try? client.input.fileHandleForWriting.close()
@@ -732,7 +754,7 @@ struct OpenCodeServiceServerTests {
     /// channel or identity remains a diagnostic gap and never changes the test
     /// result.
     private func observeService(_ fixture: OpenCodeServiceFixture, label: String,
-                                trace: TestStageTrace, deadline: TestProcessDeadline) {
+                                trace: TestStageTrace) {
         let events: [String]
         do { events = try fixture.events() }
         catch {
@@ -748,16 +770,26 @@ struct OpenCodeServiceServerTests {
             trace.mark("\(label):service:identity", "pid=missing events=\(events.suffix(6).joined(separator: "|"))")
             return
         }
-        deadline.own(pid: pid, expectedArgument: fixture.root.path)
         trace.mark("\(label):service:identity", "pid=\(pid) \(recordedArgv) \(TestProcessIdentity.read(pid: pid)?.description ?? "actual=unavailable")")
     }
 
     /// Diagnostic self-check only. When the operator names this stage, block
     /// without a Swift concurrency suspension or cancellation check until the
-    /// process deadline fires. A healthy run never takes this branch.
+    /// process deadline fires. A healthy run never takes this branch. The
+    /// optional stderr fill deliberately wedges the diagnostic pipe so expiry
+    /// must reach its independent exit without waiting for trace output.
     private func stallForDiagnosticIfRequested(_ stage: String, _ trace: TestStageTrace) {
-        guard ProcessInfo.processInfo.environment["MUXHAVEN_TEST_RETIRE_STALL_AT"] == stage else { return }
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["MUXHAVEN_TEST_RETIRE_STALL_AT"] == stage else { return }
         trace.mark("forced-stall:begin", "stage=\(stage) mechanism=DispatchSemaphore.wait")
+        if environment["MUXHAVEN_TEST_RETIRE_STALL_FILL_STDERR"] == "1" {
+            DispatchQueue.global().async {
+                let chunk = [UInt8](repeating: 0x78, count: 64 * 1024)
+                for _ in 0..<64 {
+                    _ = chunk.withUnsafeBytes { Darwin.write(STDERR_FILENO, $0.baseAddress, $0.count) }
+                }
+            }
+        }
         DispatchSemaphore(value: 0).wait()
     }
 
@@ -765,6 +797,8 @@ struct OpenCodeServiceServerTests {
         let trace = TestStageTrace("OpenCodeServiceServerTests.retireRemovesEveryBridgeWatcherBeforeReleasing")
         // The synchronous child joins below cannot be released by Swift Testing
         // cancellation, so a hung helper needs its own process-level bound.
+        // Expiry fails this shared helper, which deliberately means later cases
+        // do not run; a healthy run disarms it and keeps the original ordering.
         let deadline = TestProcessDeadline(trace: trace)
         deadline.arm()
         defer {
@@ -799,25 +833,27 @@ struct OpenCodeServiceServerTests {
         let ticketAFile = fixtureA.root.appendingPathComponent("ticket-a")
         let ticketBFile = fixtureB.root.appendingPathComponent("ticket-b")
         trace.mark("client-a:launch:begin")
-        let clientA = try startBoundClient(path: path, root: fixtureA.root, acquire: acquire(snapshotA, generation, terminalID: terminalID),
+        let clientA = try startBoundClient(path: path, root: fixtureA.root, ownershipLock: fixtureA.ownershipLock, acquire: acquire(snapshotA, generation, terminalID: terminalID),
                                           ticketFile: ticketAFile)
-        deadline.own(pid: clientA.child.processIdentifier, expectedArgument: clientA.gate.path)
         trace.mark("client-a:launch:completed", "pid=\(clientA.child.processIdentifier) \(TestProcessIdentity.read(pid: clientA.child.processIdentifier)?.description ?? "actual=unavailable")")
         trace.mark("client-b:launch:begin")
-        let clientB = try startBoundClient(path: path, root: fixtureB.root, acquire: acquire(snapshotB, generation, terminalID: terminalID),
+        let clientB = try startBoundClient(path: path, root: fixtureB.root, ownershipLock: fixtureB.ownershipLock, acquire: acquire(snapshotB, generation, terminalID: terminalID),
                                           ticketFile: ticketBFile)
-        deadline.own(pid: clientB.child.processIdentifier, expectedArgument: clientB.gate.path)
         trace.mark("client-b:launch:completed", "pid=\(clientB.child.processIdentifier) \(TestProcessIdentity.read(pid: clientB.child.processIdentifier)?.description ?? "actual=unavailable")")
         var survivor: OpenCodeServiceTicket?
         do {
+            stallForDiagnosticIfRequested("before-gates", trace)
             trace.mark("client-a:gate:begin")
             try await waitForGate(clientA.gate, child: clientA.child)
             trace.mark("client-a:gate:completed")
-            observeService(fixtureA, label: "fixture-a", trace: trace, deadline: deadline)
+            // The first service has started but has not been observed yet: the
+            // exact window where an expiry used to leave an unregistered child.
+            stallForDiagnosticIfRequested("before-service-registration", trace)
+            observeService(fixtureA, label: "fixture-a", trace: trace)
             trace.mark("client-b:gate:begin")
             try await waitForGate(clientB.gate, child: clientB.child)
             trace.mark("client-b:gate:completed")
-            observeService(fixtureB, label: "fixture-b", trace: trace, deadline: deadline)
+            observeService(fixtureB, label: "fixture-b", trace: trace)
             stallForDiagnosticIfRequested("after-gates", trace)
             trace.mark("tickets:read:begin")
             let ticketA = try readTicket(ticketAFile), ticketB = try readTicket(ticketBFile)
@@ -1010,7 +1046,7 @@ struct OpenCodeServiceServerTests {
 
     @Test func clientExitWithoutRetireStillEnds() async throws {
         try await run { f, snapshot, generation, path, _, _ in
-            let client = try startBoundClient(path: path, root: f.root, acquire: acquire(snapshot, generation))
+            let client = try startBoundClient(path: path, root: f.root, ownershipLock: f.ownershipLock, acquire: acquire(snapshot, generation))
             // waitUntilExit can miss an exit that races its run-loop join, so poll the
             // borrowed child from a cooperative task instead. Both success and cleanup
             // use the deadline; the join must never hang the suite.
